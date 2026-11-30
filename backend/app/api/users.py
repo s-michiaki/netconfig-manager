@@ -23,7 +23,7 @@ from app.models.api_token import ApiToken
 from app.models.device import CredentialProfile
 from app.models.notification import NotificationSetting, UserGroupMember
 from app.models.user import User
-from app.services import api_tokens
+from app.services import api_tokens, user_activity
 from app.services.audit import Audit, get_audit
 
 logger = logging.getLogger(__name__)
@@ -65,6 +65,10 @@ class UserResponse(BaseModel):
     created_at: datetime | None
     mfa_enabled: bool = False
     api_tokens: int = 0  # 有効な API トークンの数
+    last_login_at: datetime | None = None  # 最後にログインが完了した日時（一度も無ければ None）
+    last_login_ip: str | None = None
+    # 有効なアカウントが、最後のログイン（無ければ作成）から USER_INACTIVE_DAYS 日を過ぎている（0 のときは常に false）
+    inactive: bool = False
 
 
 class ForceLogoutResponse(BaseModel):
@@ -89,6 +93,8 @@ def _to_response(u: User, tokens: int = 0) -> UserResponse:
     return UserResponse(
         id=u.id, username=u.username, role=u.role, role_label=label, is_active=u.is_active, created_at=u.created_at,
         mfa_enabled=bool(u.mfa_enabled), api_tokens=tokens,
+        last_login_at=u.last_login_at, last_login_ip=u.last_login_ip,
+        inactive=user_activity.inactive_days(u) is not None,
     )
 
 

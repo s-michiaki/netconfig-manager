@@ -51,7 +51,7 @@ printf 'podman %s\n' "$*" >> "$FAKE_LOG"
 IFS='|' read -ra pats <<<"${FAKE_FAIL:-}"
 for p in "${pats[@]}"; do [ -n "$p" ] && [[ "$*" == *"$p"* ]] && { echo "fake podman: 失敗させました" >&2; exit 1; }; done
 case "$1" in
-  ps) for s in db backend worker beat frontend; do [[ "$*" == *"service=$s"* ]] && echo "${s}ct"; done ;;
+  ps) for s in db redis backend worker beat frontend; do [[ "$*" == *"service=$s"* ]] && echo "${s}ct"; done ;;
   start|stop) echo "$2" ;;
   volume) echo "$FAKE_VOLROOT/${*: -1}" ;;
   exec)
@@ -668,6 +668,59 @@ def test_keys_mode_reads_keys_written_with_export(ev):
     assert not [x for x in after if "secretA" in x or KEY_A in x]
 
 
+KEY_C = "cXV4Zm9vYmFyYmF6MDEyMzQ1Njc4OWFiY2RlZmdoaWo="   # 暗号鍵の入れ替えの前の鍵（DEVICE_ENCRYPTION_KEY_OLD）
+
+
+def test_backup_taken_during_key_rotation_restores_old_keys(ev):
+    """暗号鍵の入れ替えの途中で取ったバックアップ（古い鍵のデータが残っている）: 今の鍵が同じでも、
+    DEVICE_ENCRYPTION_KEY_OLD が違えば .env を合わせる（keys でも古い鍵を戻す。カンマ区切りの値も 1 行で）"""
+    env = ENV_A + f"DEVICE_ENCRYPTION_KEY_OLD={KEY_C},{KEY_B}\n"
+    f = make_archive(ev.tmp / "netconfig-backup-20990101-000000.tar.gz", base_members(env=env.encode()))
+    ev.env_file.write_text(ENV_A + "HTTP_PORT=8080\n")   # 入れ替えが終わって古い鍵を外した今の .env
+    r = ev.restore(f, RESTORE_ENV="keys")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "DEVICE_ENCRYPTION_KEY・DEVICE_ENCRYPTION_KEY_OLD がバックアップと違います" in r.stdout
+    assert "バックアップにだけあるキー : DEVICE_ENCRYPTION_KEY_OLD" in r.stdout
+    assert KEY_C not in r.stdout + r.stderr   # 値は表示しない
+    after = ev.env_file.read_text().splitlines()
+    assert f"DEVICE_ENCRYPTION_KEY_OLD={KEY_C},{KEY_B}" in after and f"DEVICE_ENCRYPTION_KEY={KEY_A}" in after
+    assert "HTTP_PORT=8080" in after
+    # rotate_key の最後の結果（戻す前のデータを数えたもの）は消す
+    calls = ev.calls()
+    assert "podman exec redisct redis-cli DEL netconfig:system:key_rotation" in calls
+    assert calls.index("podman exec redisct redis-cli DEL netconfig:system:key_rotation") > next(
+        i for i, c in enumerate(calls) if c.startswith("pg_restore-stdin"))
+
+
+def test_redis_result_failure_does_not_stop_restore(ev):
+    """Redis の結果を消せなくても、復元は止めない（注意だけ）"""
+    f = make_archive(ev.tmp / "netconfig-backup-20990101-000000.tar.gz", base_members())
+    r = ev.restore(f, FAKE_FAIL="redis-cli DEL")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "rotate_key の最後の結果を消せませんでした" in r.stdout
+
+
+def test_redis_container_lookup_failure_does_not_stop_restore(ev):
+    """Redis のコンテナを探す podman ps が失敗しても、DB を流し込んだあとで止めず、最後まで進む"""
+    f = make_archive(ev.tmp / "netconfig-backup-20990101-000000.tar.gz", base_members())
+    r = ev.restore(f, FAKE_FAIL="service=redis")
+    assert r.returncode == 0, r.stdout + r.stderr
+    calls = ev.calls()
+    assert not [c for c in calls if "redis-cli" in c]
+    assert any(c.startswith("podman-compose") and "up -d" in c for c in calls)  # ボリュームの入れ替え・起動まで進んだ
+    assert (ev.vol / "ncm_config_repo" / "dev1" / "running.txt").is_file()
+
+
+def test_empty_old_key_is_same_as_missing(ev):
+    """DEVICE_ENCRYPTION_KEY_OLD が無いのと空は同じ（入れ替えていない環境で、.env の扱いを聞かない）"""
+    f = make_archive(ev.tmp / "netconfig-backup-20990101-000000.tar.gz", base_members())
+    current = ENV_A + "DEVICE_ENCRYPTION_KEY_OLD=\nHTTP_PORT=8080\n"
+    ev.env_file.write_text(current)
+    r = ev.restore(f)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "がバックアップと違います" not in r.stdout and ev.env_file.read_text() == current
+
+
 # 突き合わせ: bash の読み方（restore.sh の parse_env）と python-dotenv（podman-compose が使うもの）
 DOTENV_CASES_OK = [   # bash で python-dotenv と同じに読めるもの（「言い切れない行」にしない）
     "A=1", "export B=x", "  C=y", "D = z", "E='q # w'", "G=val # comment", "H=val#nocomment", 'M=a "b #c"', "N=  spaced  ",
@@ -746,6 +799,7 @@ ADDED_DANGER_KEYS = [
     "LOGIN_MAX_FAILURES", "LOGIN_LOCK_MIN", "API_TOKENS_ENABLED", "API_TOKEN_MAX_DAYS", "COMMAND_RUN_ENABLED", "HTTP_PORT",
     "HTTPS_PORT", "AUDIT_LOG_RETENTION_DAYS", "TERMINAL_LOG_RETENTION_DAYS", "PING_HISTORY_DAYS", "SYSTEM_WATCHDOG_ENABLED",
     "ADMIN_PASSWORD", "VULN_ENABLED", "VULN_SOURCES", "IDLE_TIMEOUT_MIN",
+    "USER_INACTIVE_DAYS",
 ]
 OLD_V, NEW_V = "Vq7OldValue", "Vq7NewValue"   # 値の目印（画面に出てはいけない）
 

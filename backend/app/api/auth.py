@@ -42,7 +42,7 @@ from app.core.security import (
 )
 from app.core.timeutil import utcnow
 from app.models.user import User
-from app.services import api_tokens, idle, login_limit, sessions
+from app.services import api_tokens, idle, login_limit, sessions, user_activity
 from app.services.audit import client_ip, make_log, record_now
 
 logger = logging.getLogger(__name__)
@@ -158,7 +158,9 @@ async def login(
         return {"mfa_required": True, "mfa_token": create_mfa_token(user.id, user.hashed_password, user.token_version)}
     await login_limit.record_success(form_data.username, ip)
     await record_now(db, make_log("auth.login", user=user, ip=ip))
-    return {"access_token": await _issue(user), "token_type": "bearer"}
+    token = await _issue(user)
+    await user_activity.record_login(user.id, ip)
+    return {"access_token": token, "token_type": "bearer"}
 
 
 class MfaVerify(BaseModel):
@@ -214,7 +216,9 @@ async def mfa_verify(request: Request, payload: MfaVerify, db: AsyncSession = De
         else {"mfa": "ワンタイムパスワード"}
     db.add(make_log("auth.login", user=user, ip=ip, detail=detail))
     await db.commit()
-    return {"access_token": await _issue(user), "token_type": "bearer"}
+    token = await _issue(user)
+    await user_activity.record_login(user.id, ip)
+    return {"access_token": token, "token_type": "bearer"}
 
 
 class MfaSetup(BaseModel):

@@ -67,6 +67,13 @@ TOKEN_ALLOWED: frozenset[str] = frozenset({
     "DELETE /api/schedules/{schedule_id}",
     "PATCH /api/schedules/{schedule_id}/toggle",
     "GET /api/tasks/{task_id}",
+    # メンテナンス時間帯
+    "GET /api/maintenance-windows/",
+    "GET /api/maintenance-windows/active",
+    "POST /api/maintenance-windows/",
+    "PUT /api/maintenance-windows/{window_id}",
+    "PATCH /api/maintenance-windows/{window_id}",
+    "DELETE /api/maintenance-windows/{window_id}",
     # 構成図
     "GET /api/topology/maps",
     "POST /api/topology/maps",

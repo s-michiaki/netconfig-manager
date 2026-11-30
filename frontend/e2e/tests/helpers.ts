@@ -8,7 +8,7 @@ export const USERS = {
 
 /** サイドメニューから開ける全画面（navigation.spec.ts・csp.spec.ts で使う） */
 export const PAGES = ["/dashboard", "/devices", "/topology", "/jump-hosts", "/credential-profiles", "/commands", "/collect", "/ping", "/history", "/reviews", "/search", "/terminal", "/schedules",
-  "/compliance", "/ignore-rules", "/notifications", "/activity", "/audit", "/users", "/system", "/vulns"];
+  "/compliance", "/ignore-rules", "/notifications", "/maintenance", "/activity", "/audit", "/users", "/system", "/vulns"];
 
 /** サイドメニューの大項目ごとの小項目（App.tsx の NAV_GROUPS と合わせる） */
 const NAV_GROUP_OF: Record<string, string> = {
@@ -16,7 +16,7 @@ const NAV_GROUP_OF: Record<string, string> = {
   "/collect": "コンフィグ", "/schedules": "コンフィグ", "/history": "コンフィグ", "/reviews": "コンフィグ",
   "/search": "コンフィグ", "/compliance": "コンフィグ", "/ignore-rules": "コンフィグ",
   "/ping": "監視", "/monitoring": "監視", "/vulns": "監視", "/activity": "監視",
-  "/notifications": "管理", "/users": "管理", "/audit": "管理", "/system": "管理",
+  "/notifications": "管理", "/maintenance": "管理", "/users": "管理", "/audit": "管理", "/system": "管理",
 };
 
 /** そのパスを含む大項目が閉じていれば開いてから、サイドメニューのリンクを押す */

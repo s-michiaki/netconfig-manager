@@ -108,6 +108,13 @@ ROUTES = {
     "DELETE /api/schedules/{schedule_id}": T,
     "PATCH /api/schedules/{schedule_id}/toggle": T,
     "GET /api/tasks/{task_id}": T,
+    # メンテナンス時間帯
+    "GET /api/maintenance-windows/": T,
+    "GET /api/maintenance-windows/active": T,
+    "POST /api/maintenance-windows/": T,
+    "PUT /api/maintenance-windows/{window_id}": T,
+    "PATCH /api/maintenance-windows/{window_id}": T,
+    "DELETE /api/maintenance-windows/{window_id}": T,
     # 構成図・コマンド実行・コンプライアンス・無視する行
     "GET /api/topology/maps": T,
     "POST /api/topology/maps": T,

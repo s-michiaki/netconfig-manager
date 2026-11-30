@@ -16,6 +16,11 @@ on_system（システムの異常）は機器に結び付かないため、対�
   メールは宛先ごとに 1 通（ほかの宛先を見せない）。送信の設定（SMTP・OAuth 2.0）は services/mail.py。
   メンバーがいない・全員が個別設定のグループの Webhook には送らない。
 
+メンテナンス時間帯（services/maintenance.py）の中にある機器に関する通知（変更・違反・収集の失敗・機器情報の変化・
+基準からのずれ・保存し忘れ）は mute_filter で止め、アクティビティ（notify.muted）に残す。
+Ping 監視は services/ping_monitor.py で止める。
+止めないもの: システムの異常・脆弱性・定期レポート・テスト通知・認証情報プロファイルの所有者への通知（機器の状態ではない）
+
 通知内容は要約と画面へのリンクのみ（差分の中身はパスワードのハッシュ等を含みうるため載せない）。
 """
 import asyncio
@@ -27,7 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -37,9 +42,10 @@ from app.core import outbound
 from app.core.config import settings
 from app.core.timeutil import utcnow
 from app.models.device import Device, DeviceGroup
+from app.models.maintenance import MaintenanceWindow
 from app.models.notification import NotificationSetting, UserGroup, UserGroupMember
 from app.models.user import User
-from app.services import inventory, mail
+from app.services import inventory, mail, maintenance
 from app.services.activity import record as record_activity
 
 logger = logging.getLogger(__name__)
@@ -162,6 +168,38 @@ def setting_targets(s: NotificationSetting) -> list[tuple[str, str]]:
 
 def has_target(s: NotificationSetting | None) -> bool:
     return bool(s and (s.discord_webhook or s.slack_webhook or s.teams_webhook or s.emails))
+
+
+# ---------------------------------------------------------------- メンテナンス時間帯
+
+
+async def record_muted(db: AsyncSession, event: str, device_id: str, device_name: str, group_id: str | None,
+                       window: MaintenanceWindow, ref: str | None = None, detail: dict | None = None,
+                       cache: dict[str | None, bool] | None = None) -> None:
+    """止めた通知をアクティビティに残す（機器・種類・時間帯の名前）。受け取る人がいない通知は残さない（commit は呼び出し側）"""
+    cache = cache if cache is not None else {}
+    if group_id not in cache:
+        cache[group_id] = bool(await resolve_destinations(db, group_id, event))
+    if not cache[group_id]:
+        return
+    record_activity(db, "notify.muted",
+                    f"メンテナンス時間帯「{window.name}」のため{EVENT_LABELS[event]}を止めました（{device_name}）",
+                    device_id=device_id, device_name=device_name, ref=ref,
+                    detail={"event": event, "window_id": window.id, "window": window.name, **(detail or {})})
+
+
+async def mute_filter(db: AsyncSession, event: str, devices: list[Device], ref: str | None = None,
+                      when: "datetime | dict[str, datetime] | None" = None) -> dict[str, MaintenanceWindow]:
+    """メンテナンス時間帯の中にある機器（通知を止める機器）→ その時間帯。止めたものはアクティビティに残して commit する"""
+    muted = await maintenance.muted_map(db, [(d.id, d.group_id) for d in devices], when)
+    if not muted:
+        return {}
+    cache: dict[str | None, bool] = {}
+    for d in devices:
+        if d.id in muted:
+            await record_muted(db, event, d.id, d.name, d.group_id, muted[d.id], ref, cache=cache)
+    await db.commit()
+    return muted
 
 
 # ---------------------------------------------------------------- 通知先の決定
@@ -464,6 +502,8 @@ async def notify_change(db: AsyncSession, device_id: str, commit_hash: str, adde
     device = await db.get(Device, device_id)
     if device is None:
         return {"sent": 0, "failed": 0}
+    if await mute_filter(db, "change", [device], ref):
+        return {"sent": 0, "failed": 0, "muted": True}
     group = await db.get(DeviceGroup, device.group_id) if device.group_id else None
     dests = await resolve_destinations(db, device.group_id, "change")
     ev = ChangeEvent(device.id, device.name, device.hostname, group.name if group else None,
@@ -574,10 +614,11 @@ async def notify_violations(db: AsyncSession, items: list[tuple[str, list[tuple[
     devices = {d.id: d for d in (await db.execute(select(Device).where(
         Device.id.in_([i for i, _ in items])))).scalars()}
     groups = {g.id: g.name for g in (await db.execute(select(DeviceGroup))).scalars()}
+    muted = await mute_filter(db, "violation", [devices[i] for i, rules in items if i in devices and rules], ref)
     per_dest: dict[tuple[str, str], tuple[Destination, list[tuple[Device, list[tuple[str, str]]]]]] = {}
     for device_id, rules in items:
         device = devices.get(device_id)
-        if device is None or not rules:
+        if device is None or not rules or device_id in muted:  # メンテナンス時間帯の機器は通知しない
             continue
         for d in await resolve_destinations(db, device.group_id, "violation"):
             entry = per_dest.setdefault((d.kind, d.url), (d, []))
@@ -728,6 +769,8 @@ async def notify_failure(db: AsyncSession, device_id: str, error: str, triggered
     device = await db.get(Device, device_id)
     if device is None:
         return {"sent": 0, "failed": 0}
+    if await mute_filter(db, "failure", [device], ref):
+        return {"sent": 0, "failed": 0, "muted": True}
     group = await db.get(DeviceGroup, device.group_id) if device.group_id else None
     dests = await resolve_destinations(db, device.group_id, "failure")
     facts = [("機器", f"{device.name}（{device.hostname}）"), ("グループ", group.name if group else "未分類"),
@@ -757,11 +800,15 @@ async def notify_failures(db: AsyncSession, items: list[dict]) -> dict:
         latest[it["device_id"]] = it  # 同じ機器が何度も失敗したら最後のものだけ
     devices = {d.id: d for d in (await db.execute(select(Device).where(Device.id.in_(list(latest))))).scalars()}
     groups = {g.id: g.name for g in (await db.execute(select(DeviceGroup))).scalars()}
+    # メンテナンス時間帯の機器は、まとめ通知からも外す（失敗した時刻で判定する。全部が中なら通知ごと出ない）
+    whens = {i: datetime.fromtimestamp(it["at"], UTC).replace(tzinfo=None) for i, it in latest.items() if it.get("at")}
+    refs_all = {it.get("ref") for it in latest.values() if it.get("ref")}
+    muted = await mute_filter(db, "failure", list(devices.values()), refs_all.pop() if len(refs_all) == 1 else None, whens)
     per_dest: dict[tuple[str, str], tuple[Destination, list[tuple[Device, dict]]]] = {}
     dests_by_group: dict[str | None, list[Destination]] = {}
     for device_id, it in latest.items():
         device = devices.get(device_id)
-        if device is None:  # まとめている間に削除された機器
+        if device is None or device_id in muted:  # まとめている間に削除された機器・メンテナンス時間帯の機器
             continue
         if device.group_id not in dests_by_group:
             dests_by_group[device.group_id] = await resolve_destinations(db, device.group_id, "failure")
@@ -806,6 +853,8 @@ async def notify_inventory(db: AsyncSession, device_id: str, changes: list[list[
     device = await db.get(Device, device_id)
     if device is None or not changes:
         return {"sent": 0, "failed": 0}
+    if await mute_filter(db, "inventory", [device], ref):
+        return {"sent": 0, "failed": 0, "muted": True}
     group = await db.get(DeviceGroup, device.group_id) if device.group_id else None
     dests = await resolve_destinations(db, device.group_id, "inventory")
     # シリアル番号・モデルが変わるのは機器の交換（または登録先の取り違え）なので、目立つ色にする
@@ -830,6 +879,8 @@ async def notify_drift(db: AsyncSession, device_id: str, added: int, removed: in
     device = await db.get(Device, device_id)
     if device is None:
         return {"sent": 0, "failed": 0}
+    if await mute_filter(db, "drift", [device], ref):
+        return {"sent": 0, "failed": 0, "muted": True}
     group = await db.get(DeviceGroup, device.group_id) if device.group_id else None
     dests = await resolve_destinations(db, device.group_id, "drift")
     facts = [("機器", f"{device.name}（{device.hostname}）"), ("グループ", group.name if group else "未分類"),
@@ -847,6 +898,8 @@ async def notify_unsaved(db: AsyncSession, device_id: str, added: int, removed: 
     device = await db.get(Device, device_id)
     if device is None:
         return {"sent": 0, "failed": 0}
+    if await mute_filter(db, "unsaved", [device], ref):
+        return {"sent": 0, "failed": 0, "muted": True}
     group = await db.get(DeviceGroup, device.group_id) if device.group_id else None
     dests = await resolve_destinations(db, device.group_id, "unsaved")
     facts = [("機器", f"{device.name}（{device.hostname}）"), ("グループ", group.name if group else "未分類"),

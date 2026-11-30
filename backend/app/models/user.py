@@ -21,6 +21,9 @@ class User(Base):
     # トークンに入れて照合する番号。強制ログアウト・無効化で 1 つ上げ、それ以前に発行したトークンを無効にする
     token_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    # 最後にログインが完了した日時と接続元（app/services/user_activity.py。一度もログインしていなければ NULL）
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_login_ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # 2 段階認証（ワンタイムパスワード。app/core/totp.py）。本人が設定し、管理者は解除だけできる
     mfa_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=sa_false())
     mfa_secret: Mapped[str | None] = mapped_column(EncryptedString(512), nullable=True)

@@ -173,6 +173,7 @@ export const commonTopics: HelpTopic[] = [
     ],
     tips: [
       "`.env` の `DEVICE_ENCRYPTION_KEY` を失うと、登録した機器の認証情報を復号できなくなります。バックアップには `.env` が含まれるので、持ち出すときの取り扱いに注意してください。",
+      "鍵（`DEVICE_ENCRYPTION_KEY`・`SECRET_KEY`）が漏れた疑いがあるときは、README の「暗号鍵の入れ替え」の手順で入れ替えます（古い鍵を先に消さないでください）。",
       "更新では、既存の `.env` の設定がそのまま使われます。",
       "古いバージョンから更新するときは、先に README の「旧バージョンからの移行」を確認してください。",
     ],
@@ -180,6 +181,7 @@ export const commonTopics: HelpTopic[] = [
       { heading: "セットアップ", note: "「自動セットアップ」「バックアップと復元」「HTTPS 化」などの節があります。" },
       { heading: "旧バージョンからの移行" },
       { heading: "セキュリティ" },
+      { heading: "暗号鍵の入れ替え" },
       { heading: "RHEL 10 本番設定" },
     ],
   },

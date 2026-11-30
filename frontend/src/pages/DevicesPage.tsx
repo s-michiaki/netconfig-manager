@@ -4,6 +4,7 @@ import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
 import { downloadCsv } from "../components/CsvButton";
 import DeviceImportModal from "../components/DeviceImportModal";
+import { type ActiveWindow, useMaintenanceActive, windowFor } from "../components/MaintenanceActive";
 import StartupDiffModal from "../components/StartupDiffModal";
 import { usePlatforms } from "../platforms";
 import type { CredentialProfile } from "./CredentialProfilesPage";
@@ -617,10 +618,11 @@ function startupChecked(d: Device): string {
 }
 
 function DeviceCard({
-  d, canWrite, canTerminal, selecting, selected, showGroup, groupColor, collectActive, collectLast,
+  d, canWrite, canTerminal, selecting, selected, showGroup, groupColor, collectActive, collectLast, maintenance,
   onToggle, onOpen, onEdit, onDelete, onShowStartup,
 }: {
   collectActive?: CollectActive; collectLast?: CollectLast;
+  maintenance?: ActiveWindow; // この機器の通知を止めている、実施中のメンテナンス時間帯
   d: Device; canWrite: boolean; canTerminal: boolean; selecting: boolean; selected: boolean; showGroup: boolean;
   groupColor: string | null; onToggle: () => void; onOpen: () => void;
   onEdit: (e: React.MouseEvent) => void; onDelete: (e: React.MouseEvent) => void;
@@ -652,6 +654,12 @@ function DeviceCard({
               <span className="badge badge-warning"
                 title={`running-config に startup-config へ保存されていない変更があります（+${d.startup_added ?? 0} / -${d.startup_removed ?? 0} 行）。${startupChecked(d)}`}>未保存</span>
             )
+          )}
+          {maintenance && (
+            <span className="badge badge-warning" data-testid="maintenance-badge"
+              title={`メンテナンス時間帯「${maintenance.name}」の間は、この機器の通知（変更・収集の失敗・違反・Ping監視など）を止めています`}>
+              メンテナンス中
+            </span>
           )}
         </div>
         {canWrite && !selecting && (
@@ -698,6 +706,7 @@ function DeviceCard({
 export default function DevicesPage() {
   const navigate = useNavigate();
   const { can } = useAuth();
+  const maintenance = useMaintenanceActive();
   const canWrite = can(PERM.DEVICE_WRITE);
   const canTerminal = can(PERM.TERMINAL);
   const canConfigRead = can(PERM.CONFIG_READ);
@@ -887,6 +896,7 @@ export default function DevicesPage() {
       key={d.id} d={d} canWrite={canWrite} canTerminal={canTerminal} selecting={selecting}
       selected={selected.has(d.id)} showGroup={showGroup} groupColor={d.group_id ? colorOf.get(d.group_id) ?? null : null}
       collectActive={collectStatus?.active[d.id]} collectLast={collectStatus?.last[d.id]}
+      maintenance={windowFor(maintenance, d.id)}
       onToggle={() => toggle(d.id)} onOpen={() => navigate(`/terminal/${d.id}`)}
       onEdit={(e) => { e.stopPropagation(); setModal({ device: d }); }} onDelete={(e) => deleteDevice(d, e)}
       onShowStartup={canConfigRead ? (e) => { e.stopPropagation(); setStartupFor(d); } : undefined}

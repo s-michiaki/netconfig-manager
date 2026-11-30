@@ -24,12 +24,15 @@
 #      絶対パス・..・デバイスなどを含むものは止める）、.env の違いの表示と確認、DB のダンプを pg_restore -l で読めるか
 #   2. 今の .env と証明書の控えを /root/netconfig-manager-backup/ に取る（取れなければここで止める）
 #   3. アプリのコンテナ（backend / worker / beat / frontend）を止める（db と redis は動かしたまま）
-#   4. DB を作り直してダンプを流し込む
+#   4. DB を作り直してダンプを流し込む（Redis の rotate_key の最後の結果も消す。戻したデータには当てはまらないため）
 #   5. コンフィグ履歴・known_hosts・ターミナルの記録のボリュームを中身ごと入れ替える
 #   6. 証明書（certs/ の server.crt・server.key・ca.crt だけ）を戻す
-#   7. .env の DEVICE_ENCRYPTION_KEY がバックアップと違えば、.env を戻す（違う鍵では機器のパスワードを復号できないため）
+#   7. .env の DEVICE_ENCRYPTION_KEY・DEVICE_ENCRYPTION_KEY_OLD（暗号鍵の入れ替えの途中の古い鍵）がバックアップと違えば、
+#      .env を戻す（違う鍵では機器のパスワードを復号できないため。入れ替えの途中で取ったバックアップには、古い鍵で
+#      暗号化したデータが残っている）。DEVICE_ENCRYPTION_KEY_OLD は、無いのと空は同じとみなす
 #        all : .env を丸ごとバックアップのものにする（別のサーバーへ移すとき。以前からの動き）
-#        keys: 今の .env のまま、DEVICE_ENCRYPTION_KEY と SECRET_KEY だけをバックアップの値にする
+#        keys: 今の .env のまま、DEVICE_ENCRYPTION_KEY・DEVICE_ENCRYPTION_KEY_OLD・SECRET_KEY だけをバックアップの値にする
+#              （バックアップに DEVICE_ENCRYPTION_KEY_OLD が無ければ、今の .env の値のまま）
 #      DB ユーザーのパスワードを（戻した）.env に合わせる
 #   8. コンテナを起動する（.env を変えたときは作り直す。起動時にマイグレーションが適用される）
 #
@@ -63,13 +66,14 @@ CERT_FILES="server.crt server.key ca.crt"
 #     ENV_BACKUP_KEEP、GIT_EXPORT_*（コンフィグを外部の Git へ送る）
 #   外への口・接続先: OUTBOUND_*、PUBLIC_URL、ALLOWED_ORIGINS、HTTP_PORT・HTTPS_PORT、VULN_ENABLED・VULN_SOURCES（外部へ取りに行く）
 #   守りを弱める: SSH_HOST_KEY_POLICY、TERMINAL_LOG_ENCRYPT・TERMINAL_LOG_TEXT、LOGIN_*（ログインの制限）、
-#     IDLE_TIMEOUT_MIN（無操作でのログアウト）、SYSTEM_*（監視・通知）、ADMIN_*（ユーザーがいないときに作る管理者）
+#     IDLE_TIMEOUT_MIN（無操作でのログアウト）、USER_INACTIVE_DAYS（0 で使われていないアカウントの注意が消える）、SYSTEM_*（監視・通知）、ADMIN_*（ユーザーがいないときに作る管理者）
 #   できることを広げる: API_TOKEN*、COMMAND_RUN_ENABLED
 #   データを消す: *_RETENTION_DAYS、PING_HISTORY_DAYS（記録を残す日数）
 #   podman・podman-compose の動き: PODMAN_*、COMPOSE_*
-DANGER_KEYS_RE='^(BACKUP_[A-Z0-9_]+|ENV_BACKUP_KEEP|GIT_EXPORT_[A-Z0-9_]+|OUTBOUND_[A-Z0-9_]+|PUBLIC_URL|ALLOWED_ORIGINS|HTTPS?_PORT|VULN_ENABLED|VULN_SOURCES|SSH_HOST_KEY_POLICY|TERMINAL_LOG_(ENCRYPT|TEXT)|LOGIN_[A-Z0-9_]+|IDLE_TIMEOUT_MIN|SYSTEM_[A-Z0-9_]+|ADMIN_[A-Z0-9_]+|API_TOKEN[A-Z0-9_]*|COMMAND_RUN_ENABLED|[A-Z0-9_]+_RETENTION_DAYS|PING_HISTORY_DAYS|PODMAN_[A-Z0-9_]+|COMPOSE_[A-Z0-9_]+)$'
-# keys のときにバックアップから戻すキー（DEVICE_ENCRYPTION_KEY: 機器のパスワードの復号。SECRET_KEY: ログインの署名）
-SECRET_KEYS="DEVICE_ENCRYPTION_KEY SECRET_KEY"
+DANGER_KEYS_RE='^(BACKUP_[A-Z0-9_]+|ENV_BACKUP_KEEP|GIT_EXPORT_[A-Z0-9_]+|OUTBOUND_[A-Z0-9_]+|PUBLIC_URL|ALLOWED_ORIGINS|HTTPS?_PORT|VULN_ENABLED|VULN_SOURCES|SSH_HOST_KEY_POLICY|TERMINAL_LOG_(ENCRYPT|TEXT)|LOGIN_[A-Z0-9_]+|IDLE_TIMEOUT_MIN|USER_INACTIVE_DAYS|SYSTEM_[A-Z0-9_]+|ADMIN_[A-Z0-9_]+|API_TOKEN[A-Z0-9_]*|COMMAND_RUN_ENABLED|[A-Z0-9_]+_RETENTION_DAYS|PING_HISTORY_DAYS|PODMAN_[A-Z0-9_]+|COMPOSE_[A-Z0-9_]+)$'
+# keys のときにバックアップから戻すキー（DEVICE_ENCRYPTION_KEY: 機器のパスワードの復号。DEVICE_ENCRYPTION_KEY_OLD: 入れ替えの
+# 途中の古い鍵（復号だけに使う）。SECRET_KEY: ログインの署名）
+SECRET_KEYS="DEVICE_ENCRYPTION_KEY DEVICE_ENCRYPTION_KEY_OLD SECRET_KEY"
 
 FILE="${1:-}"
 [ -n "$FILE" ] && [ -f "$FILE" ] || { echo "使い方: bash scripts/restore.sh <バックアップファイル>"; exit 1; }
@@ -386,7 +390,7 @@ echo "----------------------------------------"
 cat "$X/manifest.txt"
 echo "----------------------------------------"
 
-# .env: DEVICE_ENCRYPTION_KEY が違うときだけ戻す。違いはキーの名前だけを表示する（値は出さない）
+# .env: DEVICE_ENCRYPTION_KEY・DEVICE_ENCRYPTION_KEY_OLD が違うときだけ戻す。違いはキーの名前だけを表示する（値は出さない）
 #   バックアップの env と今の .env を、python-dotenv の読み方（コンテナへ渡る値）と「KEY=」の行（ホストのスクリプトが読む値）の
 #   両方で読み、どちらかで違えば「違う」とする
 ENV_MODE=""   # all / keys / 空（変えない）
@@ -404,7 +408,11 @@ same_key() { # $1 = キー
   [ "${B_DOT[$1]+x}" = "${C_DOT[$1]+x}" ] && [ "${B_DOT[$1]-}" = "${C_DOT[$1]-}" ] \
     && [ "${B_HOST[$1]+x}" = "${C_HOST[$1]+x}" ] && [ "${B_HOST[$1]-}" = "${C_HOST[$1]-}" ]
 }
-if [ -f "$X/env" ] && ! same_key DEVICE_ENCRYPTION_KEY; then
+# 値が同じか（0 = 同じ）。キーが無いのと空の値を同じとみなす（DEVICE_ENCRYPTION_KEY_OLD: 入れ替えていない環境は書かないか空）
+same_value() { # $1 = キー
+  [ "${B_DOT[$1]-}" = "${C_DOT[$1]-}" ] && [ "${B_HOST[$1]-}" = "${C_HOST[$1]-}" ]
+}
+if [ -f "$X/env" ] && { ! same_key DEVICE_ENCRYPTION_KEY || ! same_value DEVICE_ENCRYPTION_KEY_OLD; }; then
   CHANGED_KEYS=(); ONLY_BACKUP=(); ONLY_CURRENT=(); DANGER=()
   while IFS= read -r k; do
     [ -n "$k" ] || continue
@@ -415,7 +423,8 @@ if [ -f "$X/env" ] && ! same_key DEVICE_ENCRYPTION_KEY; then
     [[ "$k" =~ $DANGER_KEYS_RE ]] && DANGER+=("$k")
   done < <(printf '%s\n' "${!B_DOT[@]}" "${!B_HOST[@]}" "${!C_DOT[@]}" "${!C_HOST[@]}" | LC_ALL=C sort -u)
   echo ""
-  echo "■ .env の DEVICE_ENCRYPTION_KEY がバックアップと違います（別のサーバーから移す・.env を作り直した、など）。"
+  echo "■ .env の DEVICE_ENCRYPTION_KEY・DEVICE_ENCRYPTION_KEY_OLD がバックアップと違います（別のサーバーから移す・.env を"
+  echo "  作り直した・暗号鍵を入れ替えた、など）。"
   echo "  違う鍵のままでは機器のパスワードを復号できないため、.env をバックアップに合わせます。違い（キーの名前だけ。値は表示しません）:"
   echo "    値が変わるキー           : ${CHANGED_KEYS[*]:-（なし）}"
   echo "    バックアップにだけあるキー : ${ONLY_BACKUP[*]:-（なし）}"
@@ -445,7 +454,7 @@ if [ -f "$X/env" ] && ! same_key DEVICE_ENCRYPTION_KEY; then
   # keys: 戻す鍵の値を、KEY=値 の 1 行で書ける形で取り出せること（バックアップの書き方に左右されないよう、python-dotenv の読み方の値を書く）
   if [ "$ENV_MODE" = "keys" ]; then
     for k in $SECRET_KEYS; do
-      [ -z "${B_DOT[$k]+x}" ] || [[ "${B_DOT[$k]}" =~ ^[A-Za-z0-9._~+/=-]*$ ]] \
+      [ -z "${B_DOT[$k]+x}" ] || [[ "${B_DOT[$k]}" =~ ^[A-Za-z0-9._~+/=,-]*$ ]] \
         || die "バックアップの $k の値を 1 行の形で書けません（keys では戻せません。all を選ぶか、別のバックアップで復元してください。何も変えていません）"
     done
   fi
@@ -545,6 +554,14 @@ STAGE="DB のダンプの流し込み"
 DB_STATE="空か、流し込みの途中です（バックアップの内容は一部しか入っていません）"
 $CONTAINER_CMD exec -i "$DB" pg_restore -U netconfig -d netconfig --no-owner --exit-on-error < "$X/db.dump"
 DB_STATE="バックアップの内容に戻しました"
+# 暗号鍵の入れ替え（rotate_key）の最後の結果は、戻す前のデータを数えたもの。戻したデータには当てはまらないので消す
+# （残すと、システム状態が「古い鍵のままのデータは 0 件でした」と出しうる）。Redis が無い・消せないときは注意だけ
+# （システム状態は鍵の組み合わせの印が合う結果しか使わないので、.env の鍵が変わったときはそれでも防げる）
+REDIS=$(container_of redis || true)   # podman ps に失敗しても、復元は止めない（この後のボリュームの入れ替えへ進む）
+if [ -n "$REDIS" ]; then
+  $CONTAINER_CMD exec "$REDIS" redis-cli DEL netconfig:system:key_rotation >/dev/null 2>&1 \
+    || echo "[WARN] Redis の rotate_key の最後の結果を消せませんでした（暗号鍵を入れ替えていれば、rotate_key を実行し直してください）"
+fi
 
 # ---------------------------------------------------------------- 5. ボリュームの中身を入れ替える
 STAGE="ボリュームの入れ替え"

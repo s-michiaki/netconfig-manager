@@ -836,7 +836,8 @@ COMPOSE_LINE = ("podman run --name=netconfig-manager_backend_1 -d --label io.pod
 
 def test_redact_output_hides_secrets_in_compose_output():
     lines = [COMPOSE_LINE, f"['podman', 'run', '-e', 'SECRET_KEY=x{MARK}', '--env', 'OUTBOUND_PROXY={AUTH_URL}']",
-             f"podman run --env=ADMIN_PASSWORD={MARK} img", "exit code: 0"]
+             f"podman run --env=ADMIN_PASSWORD={MARK} img", "exit code: 0",
+             f"podman run -e DEVICE_ENCRYPTION_KEY_OLD=k1{MARK},k2{MARK} img"]  # 暗号鍵の入れ替えの古い鍵（カンマ区切り）
     r = subprocess.run(["bash", "-c", f'. "{PROXY_LIB}"; ncm_redact_output'], input="\n".join(lines) + "\n",
                        capture_output=True, text=True, timeout=30)
     assert r.returncode == 0
@@ -847,6 +848,7 @@ def test_redact_output_hides_secrets_in_compose_output():
     assert "GIT_EXPORT_URL=https://***@git.example.test/x.git --net" in out[0]
     assert out[0].endswith("localhost/netconfig-manager_backend:latest uvicorn app.main:app")  # 秘密でない引数は残る
     assert out[3] == "exit code: 0"
+    assert out[4].startswith("podman run -e DEVICE_ENCRYPTION_KEY_OLD=***")  # 値は伏せる
 
 
 @pytest.mark.skipif(shutil.which("podman-compose") is None or shutil.which("podman") is None, reason="podman-compose が必要")

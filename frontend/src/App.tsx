@@ -49,6 +49,7 @@ const SystemPage = lazyPage(() => import("./pages/SystemPage"));
 const DashboardPage = lazyPage(() => import("./pages/DashboardPage"));
 const ReviewsPage = lazyPage(() => import("./pages/ReviewsPage"));
 const IgnoreRulesPage = lazyPage(() => import("./pages/IgnoreRulesPage"));
+const MaintenancePage = lazyPage(() => import("./pages/MaintenancePage"));
 const SearchPage = lazyPage(() => import("./pages/SearchPage"));
 const HelpPage = lazyPage(() => import("./pages/HelpPage"));
 
@@ -98,6 +99,7 @@ const NAV_GROUPS: NavGroup[] = [
     id: "admin", label: "管理",
     items: [
       { path: "/notifications", label: "通知設定", icon: "🔔", perm: PERM.NOTIFY_SELF },
+      { path: "/maintenance", label: "メンテナンス時間帯", icon: "🛠", perm: PERM.MAINTENANCE_READ },
       { path: "/users", label: "ユーザー管理", icon: "👥", perm: PERM.USER_ADMIN },
       { path: "/audit", label: "監査ログ", icon: "🛡", perm: PERM.AUDIT_READ },
       { path: "/system", label: "システム状態", icon: "🩺", perm: PERM.SYSTEM_READ },
@@ -396,6 +398,7 @@ function Layout() {
           <Route path="/ignore-rules" element={<RequirePerm perm={PERM.CONFIG_IGNORE}><IgnoreRulesPage /></RequirePerm>} />
           <Route path="/compliance" element={<RequirePerm perm={PERM.COMPLIANCE_READ}><CompliancePage /></RequirePerm>} />
           <Route path="/notifications" element={<RequirePerm perm={PERM.NOTIFY_SELF}><NotificationsPage /></RequirePerm>} />
+          <Route path="/maintenance" element={<RequirePerm perm={PERM.MAINTENANCE_READ}><MaintenancePage /></RequirePerm>} />
           <Route path="/activity" element={<RequirePerm perm={PERM.ACTIVITY_READ}><ActivityPage /></RequirePerm>} />
           <Route path="/audit" element={<RequirePerm perm={PERM.AUDIT_READ}><AuditPage /></RequirePerm>} />
           <Route path="/users" element={<RequirePerm perm={PERM.USER_ADMIN}><UsersPage /></RequirePerm>} />

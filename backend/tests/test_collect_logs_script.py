@@ -74,6 +74,7 @@ def env(tmp_path):
     (install / "backend" / "app" / "main.py").write_text('app = FastAPI(title="x", version="1.42.0")\n')
     (install / ".env").write_text(
         "# コメント\nHTTP_PORT=8080\nPOSTGRES_PASSWORD=Pg-Secret-99\nDEVICE_ENCRYPTION_KEY=enc-key-value\n"
+        "DEVICE_ENCRYPTION_KEY_OLD=old-key-one,old-key-two\n"
         "SECRET_KEY=jwt-secret-value\nADMIN_PASSWORD=\nPUBLIC_URL=https://10.20.0.10\n"
         "BACKUP_POST_COMMAND=rsync -e 'ssh -i /root/.ssh/id' x nas:/b\nTIMEZONE=Asia/Tokyo\n")
     fake = tmp_path / "podman"
@@ -120,13 +121,14 @@ def test_collects_and_redacts(env):
     whole = "\n".join(f.values())
     teams_secrets = [f"{k}EXAMPLE{n}" for n in (1, 2, 3) for k in ("SIG", "WFID")]
     for secret in ("abcdefSECRETxyz", "Pg-Secret-99", "Hunter2-plain", "abcDEF123", *teams_secrets, "enc-key-value",
-                   "jwt-secret-value", "c2lnbmF0dXJlLXZhbHVl", "/root/.ssh/id"):
+                   "old-key-one", "old-key-two", "jwt-secret-value", "c2lnbmF0dXJlLXZhbHVl", "/root/.ssh/id"):
         assert secret not in whole, secret
     assert log.lower().count("powerplatform.com/***") == 3  # :443 付き・なし・大文字のホスト
     assert "hooks.slack.com/services/***" in log and "netconfig:***@db:5432" in log and "password=***" in log
     # .env: 秘密は伏せ、それ以外は読める。空の値は空と分かる。コメントは入れない
     env_txt = f["app/env.txt"]
     assert "HTTP_PORT=8080" in env_txt and "TIMEZONE=Asia/Tokyo" in env_txt and "PUBLIC_URL=https://10.20.0.10" in env_txt
+    assert "DEVICE_ENCRYPTION_KEY_OLD=***" in env_txt  # 暗号鍵の入れ替えの古い鍵も伏せる
     assert "POSTGRES_PASSWORD=***（12 文字）" in env_txt and "ADMIN_PASSWORD=（空）" in env_txt and "コメント" not in env_txt
     # 動いているコンテナに聞いたもの
     assert "[OK] worker" in f["app/selfcheck.txt"] and "0025_credential_profile_owner" in f["app/migration.txt"]

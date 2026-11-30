@@ -108,6 +108,58 @@ test("管理者のユーザーを作るときは、操作する管理者のパ�
   await expect(row).toHaveCount(0);
 });
 
+test("ユーザー管理に最終ログインを出し、長く使われていないアカウントに印を付けて絞り込める", async ({ page, browser }) => {
+  const name = `e2e-idle-${Date.now().toString(36)}`;
+  // 管理者の画面を開く前に、閲覧者に 1 度ログインしてもらう（最終ログインが記録される）
+  const other = await browser.newContext();
+  await login(await other.newPage(), USERS.viewer);
+  await other.close();
+
+  await login(page);
+  await page.goto("/users");
+  await page.getByRole("button", { name: "＋ 追加" }).click();
+  const modal = page.locator(".modal");
+  await modal.locator("input").first().fill(name);
+  await modal.locator('input[type="password"]').first().fill("password-1234");
+  await modal.getByRole("button", { name: "追加" }).click();
+
+  const viewerRow = page.locator("tr", { has: page.getByText(USERS.viewer.name, { exact: true }) });
+  const newRow = page.locator("tr", { has: page.getByText(name, { exact: true }) });
+  await expect(page.getByRole("columnheader", { name: "最終ログイン" })).toBeVisible();
+  await expect(newRow.getByTestId("user-last-login")).toHaveText("なし"); // 一度もログインしていない
+  await expect(viewerRow.getByTestId("user-last-login")).toContainText(/\d{4}\/\d{2}\/\d{2}/); // 日時
+  await expect(newRow.getByTestId("user-inactive")).toHaveCount(0);
+
+  // 並べ替えても一覧は残る
+  await page.getByTestId("users-oldest-first").check();
+  await expect(newRow).toHaveCount(1);
+
+  // 一覧の応答の inactive を書き換えて、印と絞り込みを確かめる（時刻を進められないので応答を差し替える）
+  await page.route("**/api/users/", async (route) => {
+    const res = await route.fetch();
+    const users = await res.json();
+    for (const u of users) if (u.username === name) u.inactive = true;
+    await route.fulfill({ response: res, json: users });
+  });
+  await page.reload();
+  await expect(newRow.getByTestId("user-inactive")).toContainText(/^未使用 \d+ 日$/);
+  await page.getByTestId("users-only-inactive").check();
+  await expect(newRow).toHaveCount(1);
+  await expect(viewerRow).toHaveCount(0);
+  await page.getByTestId("users-only-inactive").uncheck();
+  await expect(viewerRow).toHaveCount(1);
+  await page.unroute("**/api/users/");
+  // 未使用のアカウントが無いときは、絞り込むと「該当するアカウントはありません」を出す
+  await page.reload();
+  await page.getByTestId("users-only-inactive").check();
+  await expect(page.getByTestId("users-empty")).toHaveText("該当するアカウントはありません");
+  await page.getByTestId("users-only-inactive").uncheck();
+
+  page.once("dialog", (d) => d.accept());
+  await newRow.getByRole("button", { name: "削除" }).click();
+  await expect(newRow).toHaveCount(0);
+});
+
 test("同じブラウザの別のタブでパスワードを変更しても、元のタブはログアウトされない", async ({ page, request }) => {
   await login(page, USERS.op);
   const other = await page.context().newPage(); // 同じ storage（localStorage を共有する）

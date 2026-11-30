@@ -6,6 +6,16 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 _WEAK_SECRETS = {"change-me-in-production", "changeme", "secret", "your_jwt_secret_key_here"}
 
 
+def split_keys(value: str) -> list[str]:
+    """カンマ区切りの鍵の一覧（前後の空白・空の項目・重複を除き、書いた順）"""
+    out: list[str] = []
+    for k in (value or "").split(","):
+        k = k.strip()
+        if k and k not in out:
+            out.append(k)
+    return out
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", extra="ignore",
@@ -47,6 +57,9 @@ class Settings(BaseSettings):
 
     # --- 機器パスワードの暗号化（Fernetキー）---
     DEVICE_ENCRYPTION_KEY: str
+    # 入れ替える前の鍵（複数ならカンマ区切り）。復号だけに使う（今の鍵 → 古い鍵の順に試す。暗号化は常に今の鍵）。
+    # 入れ替えの手順は README の「暗号鍵の入れ替え」。app.tools.rotate_key で今の鍵に暗号化し直したら外す
+    DEVICE_ENCRYPTION_KEY_OLD: str = ""
 
     # カンマ区切り。フロントを同一オリジン（Viteプロキシ / nginx）で配信する場合は空でよい
     ALLOWED_ORIGINS: str = "http://localhost:3000,http://localhost:5173"
@@ -138,6 +151,9 @@ class Settings(BaseSettings):
     SEARCH_MAX_CONCURRENT: int = Field(default=4, ge=1, le=30)  # 全体
     # コンテナのイメージがこの日数より前に作られたものなら「システム状態」で注意（setup.sh で取り直していない。0 で確認しない）
     IMAGE_STALE_DAYS: int = Field(default=60, ge=0, le=3650)
+    # 有効なアカウントが、最後のログイン（無ければ作成）からこの日数を過ぎたら「未使用」の印を出す
+    # （ユーザー管理・システム状態。0 で出さない）
+    USER_INACTIVE_DAYS: int = Field(default=90, ge=0, le=3650)
 
     # --- モニタリング（試験導入中。既定は無効） ---
     # FW ルールのヒット数（PAN-OS・FortiGate を SSH で取得）とインタフェースの帯域（SNMP）
@@ -219,6 +235,27 @@ class Settings(BaseSettings):
                 "(例: python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\")"
             ) from e
         return v
+
+    @field_validator("DEVICE_ENCRYPTION_KEY_OLD")
+    @classmethod
+    def _check_old_fernet_keys(cls, v: str) -> str:
+        """形だけを確かめる（鍵の値はエラーに出さない。何番目かだけを示す）。今の鍵と同じものは app.core.crypto が外す"""
+        from cryptography.fernet import Fernet
+
+        for i, k in enumerate(split_keys(v), 1):
+            try:
+                Fernet(k.encode())
+            except Exception as e:  # noqa: BLE001
+                raise ValueError(
+                    f"DEVICE_ENCRYPTION_KEY_OLD の {i} 番目の鍵が不正です（Fernet の鍵をカンマ区切りで書きます。"
+                    "入れ替える前の DEVICE_ENCRYPTION_KEY の値をそのまま書いてください）"
+                ) from e
+        return v.strip()
+
+    @property
+    def device_old_keys(self) -> list[str]:
+        """DEVICE_ENCRYPTION_KEY_OLD の鍵（空・重複を除いた順）。今の鍵と同じものも含む（外すのは crypto 側）"""
+        return split_keys(self.DEVICE_ENCRYPTION_KEY_OLD)
 
     @field_validator("OUTBOUND_PROXY")
     @classmethod
