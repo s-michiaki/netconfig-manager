@@ -2,10 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, errorMessage } from "../api/client";
 import { useAuth } from "../auth";
+import HelpLink from "../components/HelpLink";
 
 /**
  * システムの状態: worker・スケジューラー・Redis・DB が動いているか、収集の状況、ディスク、証明書の期限、バックアップ、外部 Git への push、コンテナのイメージの新しさ、
- * 外部への接続（プロキシ・追加の CA。管理者は「接続を確かめる」で固定の宛先へ試せる）
+ * 外部への接続（プロキシ・追加の CA。管理者は「接続を確かめる」で固定の宛先へ試せる）、暗号鍵の入れ替えの途中か（DEVICE_ENCRYPTION_KEY_OLD）
  * 「止まっていることに気づけない」をなくすための画面。異常は通知設定（システムの異常）の通知先にも送られる
  *
  * 「項目」メニュー（再確認の横）: 全項目の状態を一覧で確認でき、選ぶと詳細を表示する。＋/− で画面に大きく（カードで）
@@ -36,6 +37,8 @@ interface Component {
     // 外部への接続（プロキシはホスト:ポートと認証の有無だけ。認証情報は API も返さない）
     proxy?: string | null; proxy_auth?: boolean; proxy_error?: string | null; no_proxy?: string[]; check_url?: string;
     ca?: OutboundCA | null; last_check?: OutboundCheck | null;
+    // 暗号鍵の入れ替え（古い鍵の数と、最後の rotate_key の件数。鍵の値は API も返さない）
+    old_keys?: number; rotation?: KeyRotationResult | null;
   };
 }
 /** 追加で信頼する CA（OUTBOUND_CA_FILE） */
@@ -44,6 +47,11 @@ interface OutboundCA { file: string; count: number; nearest_expiry?: string; day
 export interface OutboundCheck {
   result: "ok" | "proxy_unreachable" | "proxy_auth" | "cert" | "timeout" | "proxy_refused" | "config" | "error";
   label: string; message: string; via: "proxy" | "direct" | "-"; elapsed_ms: number; target?: string; at?: string;
+}
+/** 最後の rotate_key の結果（app/services/key_rotation.py。件数だけ） */
+interface KeyRotationResult {
+  at: string; at_text: string; // at_text: サーバーが TIMEZONE で作った日時（要約と同じ。ブラウザの時刻に変換しない）
+  apply: boolean; old: number; rotated: number; invalid: number; failed: number; skipped?: number; old_keys: number;
 }
 /** コンテナのイメージ（名前・作成日時。stale_days より前なら古い） */
 interface ImageInfo { name: string; created: string | null; age_days: number | null; }
@@ -73,7 +81,10 @@ const HELP: Record<string, string> = {
   git_export: "コンフィグ履歴を GitLab / Gitea などへ push（.env の GIT_EXPORT_URL）",
   images: "PostgreSQL・Redis と、ビルドの土台（Python・Node.js・nginx）のイメージ。setup.sh で取り直す",
   mail: "メール通知の送信（通知設定 → メールサーバー）。最後の送信の結果",
+  notes: "メールサーバー・外部 Git の設定のうち、盗み見につながるもの（暗号化なしのパスワード・証明書の未検証・http://）を注意にします。宛先のドメインの制限なしは、正常のまま文だけ出します。送信は止めず、画面に出すだけです（通知はしません）",
   vuln: "脆弱性・サポート終了日の外部からの取得（.env の VULN_ENABLED=true のときだけ）。3 日以上取得できていないと注意",
+  accounts: "有効なアカウントのうち、最後のログイン（一度もなければ作成）から長く経っているものの数（.env の USER_INACTIVE_DAYS。既定 90 日、0 で確認しない）。どのアカウントかは「ユーザー管理」の一覧（「最終ログイン」の列と「未使用 N 日」の印）で確かめ、使っていないものは無効にするか削除してください。画面に出すだけです（通知はしません）",
+  key_rotation: "機器の認証情報などを暗号化する鍵（.env の DEVICE_ENCRYPTION_KEY）の入れ替え。古い鍵（DEVICE_ENCRYPTION_KEY_OLD）が設定されている間は注意にします。画面に出すだけです（通知はしません）。手順は README の「暗号鍵の入れ替え」",
   outbound: "Webhook の送信・メールの OAuth 2.0 のトークン・脆弱性情報の取り込みで、インターネットへ出るときの経路（.env の OUTBOUND_PROXY・OUTBOUND_CA_FILE）。SMTP・機器への接続はプロキシを通しません",
 };
 
@@ -173,6 +184,15 @@ function Detail({ c }: { c: Component }) {
     );
   }
   if (c.key === "outbound") return <OutboundDetail d={d} />;
+  if (c.key === "key_rotation" && d.rotation) {
+    const r = d.rotation;
+    return (
+      <p className="sys-sub">
+        最後の rotate_key: {r.at_text}（{r.apply ? "暗号化し直し" : "確認だけ"}。古い鍵のまま {r.old} 件
+        {r.skipped ? `・飛ばした ${r.skipped} 件` : ""}{r.failed ? `・失敗 ${r.failed} 件` : ""}・復号できない {r.invalid} 件）
+      </p>
+    );
+  }
   if (c.key === "images" && d.images) {
     return (
       <ul className="sys-list">
@@ -381,7 +401,7 @@ export default function SystemPage() {
   return (
     <div className="page">
       <div className="page-header">
-        <span className="page-title">システム状態</span>
+        <span className="page-title">システム状態<HelpLink topic="system" /></span>
         {data && <span className={`badge ${BADGE[data.overall][0]}`}>{data.overall === "ok" ? "すべて正常" : `要確認 ${bad.length} 件`}</span>}
         <span style={{ flex: 1 }} />
         {data && <span className="topo-muted topo-small">確認: {fmt(data.checked_at)}（30秒ごとに更新）</span>}

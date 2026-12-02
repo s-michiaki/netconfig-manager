@@ -44,7 +44,7 @@ def test_legacy_db_is_stamped_and_upgraded(monkeypatch, with_users):
     migrate.run_migrations()  # 2回目は何もしない（冪等）
 
     con = sqlite3.connect(path)
-    assert con.execute("select version_num from alembic_version").fetchone()[0] == "0040_vuln_notify"
+    assert con.execute("select version_num from alembic_version").fetchone()[0] == "0043_maintenance_windows"
     cols = [r[1] for r in con.execute("pragma table_info(devices)")]
     assert "jump_host_id" in cols and "private_key" in cols and "credential_profile_id" in cols
     # 既存の機器はプロファイルなし・ユーザー名はそのまま（今までどおり機器側の認証情報で接続する）
@@ -55,7 +55,12 @@ def test_legacy_db_is_stamped_and_upgraded(monkeypatch, with_users):
     assert {"remediation", "reference", "category"} <= set(rule_cols)
     tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
     assert {"users", "jump_hosts", "config_comments", "credential_profiles", "command_runs", "command_results", "api_tokens",
-            "report_sends"} <= tables
+            "report_sends", "maintenance_windows"} <= tables
+    # メンテナンス時間帯: 空のテーブルが増えるだけ（既存の環境は何もしなくてよい）
+    assert con.execute("select count(*) from maintenance_windows").fetchone()[0] == 0
+    mw_cols = {r[1] for r in con.execute("pragma table_info(maintenance_windows)")}
+    assert {"scope", "group_ids_json", "device_ids_json", "kind", "starts_at", "ends_at", "weekdays_json", "start_time",
+            "duration_min", "until_date", "is_enabled"} <= mw_cols
     # 定期レポート: 通知設定の report の既定は off、送信の記録は (設定, 種類, 期間) が一意
     ns_cols = [r[1] for r in con.execute("pragma table_info(notification_settings)")]
     assert "report" in ns_cols and "report_week_since" in ns_cols and "report_month_since" in ns_cols
@@ -64,6 +69,8 @@ def test_legacy_db_is_stamped_and_upgraded(monkeypatch, with_users):
         con.execute("insert into report_sends (id, setting_id, kind, period_start, status, attempts, claimed_at) values ('r2','s','week','2026-02-23','sent',1,'2026-03-02')")
     if with_users:
         assert con.execute("select username from users").fetchall() == [("admin",)]
+        # 最終ログインの列（既存の行は NULL）
+        assert con.execute("select last_login_at, last_login_ip from users").fetchall() == [(None, None)]
 
 
 def test_empty_db_is_created(monkeypatch):
@@ -102,3 +109,70 @@ def test_0040_marks_only_notifiable_existing_matches(monkeypatch):
     assert got["m1"] and got["m3"] and got["m2"] is None and got["m4"] is None
     command.downgrade(cfg, "0039_rule_remediation")
     command.upgrade(cfg, "head")
+
+
+def test_0041_startup_diff_downgrade_drops_only_encrypted_values(monkeypatch):
+    """0041: 列の型は変わらず、既存の平文の差分は残る（アプリが平文も読める。次の比較で暗号化される）。
+    downgrade では、前の版が読めない暗号化された差分だけを消す（状態・行数は残す）"""
+    from alembic import command
+
+    path = f"{TMP}/m0041.db"
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{path}")
+    cfg = migrate._alembic_config()
+    command.upgrade(cfg, "0040_vuln_notify")
+    con = sqlite3.connect(path)
+    for did, diff in (("d1", "--- startup\n+++ running\n+plain"), ("d2", None)):
+        con.execute("insert into devices (id, name, hostname, platform, port, username, password, is_active, created_at,"
+                    " updated_at, startup_state, startup_added, startup_removed, startup_diff)"
+                    " values (?, ?, '192.0.2.1', 'cisco_ios', 22, 'u', 'p', 1, '2026-01-01', '2026-01-01', 'unsaved', 1, 0, ?)",
+                    (did, did, diff))
+    con.commit()
+    command.upgrade(cfg, "head")
+    assert con.execute("select startup_diff from devices where id='d1'").fetchone()[0].endswith("+plain")  # 平文は残る
+    con.execute("update devices set startup_diff='enc:gAAAA-x' where id='d2'")  # 新しい版が暗号化して書いた値
+    con.commit()
+    command.downgrade(cfg, "0040_vuln_notify")
+    rows = dict(con.execute("select id, startup_diff from devices").fetchall())
+    assert rows["d1"].endswith("+plain") and rows["d2"] is None
+    assert con.execute("select startup_state, startup_added from devices where id='d2'").fetchone() == ("unsaved", 1)
+    command.upgrade(cfg, "head")
+    con.close()
+
+
+def test_0042_backfills_last_login_from_audit_log(monkeypatch):
+    """0042: 監査ログの「ログインの完了」（auth.login・成功）から、利用者ごとの最新の日時と接続元を初期値にする。
+    ログインの失敗・パスワードだけの段階（auth.login ではない）の記録は拾わない。記録の無い人は NULL のまま"""
+    from alembic import command
+
+    path = f"{TMP}/m0042.db"
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{path}")
+    cfg = migrate._alembic_config()
+    command.upgrade(cfg, "0041_startup_diff_encrypted")
+    con = sqlite3.connect(path)
+    for uid in ("u1", "u2", "u3", "u4"):
+        con.execute("insert into users (id, username, hashed_password, role, is_active, created_at, token_version, mfa_enabled)"
+                    " values (?, ?, 'h', 'viewer', 1, '2026-01-01', 0, 0)", (uid, uid))
+    logs = [  # (id, at, user_id, action, success, ip)
+        ("a1", "2026-03-01 10:00:00", "u1", "auth.login", 1, "192.0.2.1"),
+        ("a2", "2026-03-05 10:00:00", "u1", "auth.login", 1, "192.0.2.2"),  # u1 の最新
+        ("a3", "2026-03-09 10:00:00", "u1", "auth.login_failed", 0, "192.0.2.9"),  # 失敗は拾わない
+        ("a4", "2026-03-09 11:00:00", "u1", "auth.password_change", 1, "192.0.2.9"),  # ログインではない
+        ("a5", "2026-03-02 10:00:00", "u2", "auth.login", 1, None),  # 接続元が無くても日時は入る
+        ("a6", "2026-03-03 10:00:00", "u3", "auth.login_failed", 0, "192.0.2.3"),  # u3 は完了の記録が無い
+        ("a7", "2026-03-03 10:00:00", None, "auth.login", 1, "192.0.2.4"),  # 利用者が分からない記録は使わない
+        ("a8", "2026-03-07 10:00:00", "u4", "auth.login", 1, "192.0.2.5"),  # u4: 同じ日時の行が 2 つ（どちらかの接続元が入る）
+        ("a9", "2026-03-07 10:00:00", "u4", "auth.login", 1, "192.0.2.6"),
+    ]
+    for i, at, uid, action, ok, ip in logs:
+        con.execute("insert into audit_logs (id, at, user_id, username, action, success, ip) values (?, ?, ?, 'x', ?, ?, ?)",
+                    (i, at, uid, action, ok, ip))
+    con.commit()
+    command.upgrade(cfg, "0042_user_last_login")
+    rows = {r[0]: r[1:] for r in con.execute("select id, last_login_at, last_login_ip from users")}
+    assert rows["u1"] == ("2026-03-05 10:00:00.000000", "192.0.2.2")
+    assert rows["u2"][0].startswith("2026-03-02 10:00:00") and rows["u2"][1] is None
+    assert rows["u3"] == (None, None)
+    assert rows["u4"][0].startswith("2026-03-07 10:00:00") and rows["u4"][1] in ("192.0.2.5", "192.0.2.6")
+    command.downgrade(cfg, "0041_startup_diff_encrypted")
+    assert "last_login_at" not in [r[1] for r in con.execute("pragma table_info(users)")]
+    con.close()

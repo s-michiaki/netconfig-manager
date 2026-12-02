@@ -5,6 +5,11 @@
 - 状態（連続して応答が無かった回数・応答なしになった時刻）は Redis に持つ。
   PING_ALERT_AFTER 回続けて応答が無ければ「応答なし」、応答が戻れば「復旧」として、アクティビティに残し通知する
   （1 回の取りこぼしで通知しないため。復旧は 1 回の応答で判定する）
+- メンテナンス時間帯（services/maintenance.py）の中にある機器（登録機器だけ。追加した IP は機器にひもづかないので対象外）
+  の通知は止める（記録は残す）。状態に「notified」（応答なしを通知したか。無ければ通知済み）を持つ:
+  - 時間帯の中で応答なしになった → 通知せず notified=False（アクティビティに ping.down と notify.muted は残す）
+  - その後 時間帯の外になって、まだ応答なし → その次の判定で応答なしを通知する（作業後に戻っていないことに気づけるように）
+  - 時間帯の中で（通知しないまま）復旧 → どちらも通知しない。通知済みの応答なしが時間帯の中で復旧 → 復旧の通知は止める
 - 応答なし・復旧は 1 回の実行ごとにまとめて通知する（ネットワーク障害で多数が同時に落ちても 1 通にする）
 """
 import json
@@ -19,6 +24,7 @@ from app.core.config import settings
 from app.core.timeutil import utcnow
 from app.models.device import Device
 from app.models.ping import PingMonitor, PingResult, PingTarget
+from app.services import maintenance, notify
 from app.services.activity import record
 from app.services.ping import ping_many, resolve
 
@@ -90,44 +96,67 @@ async def run_once(db: AsyncSession, r, now: datetime | None = None) -> dict:
     # 応答待ちは間隔より短く（次の実行と重ならないように）
     rtts = await ping_many(ips, timeout=min(settings.PING_TIMEOUT, settings.PING_MONITOR_INTERVAL_SEC / 4))
     state = load_state(r)
-    down, up, new_state = [], [], {}
+    muted = await maintenance.muted_map(db, [(it.device_id, it.group_id) for it in items if it.device_id], now)
+    down, up, new_state = [], [], {}  # down / up: 通知するもの
+    recovered, went_down, muted_events = [], [], []  # went_down: 応答なしになった（記録する）。muted_events: 通知を止めたもの
     for it in items:
         rtt = rtts.get(it.key)
         db.add(PingResult(key=it.key, at=now, rtt=rtt))
         st = state.get(it.key, {})
         info = {"key": it.key, "name": it.name, "address": it.address, "group_id": it.group_id,
                 "device_id": it.device_id}
+        window = muted.get(it.device_id) if it.device_id else None
         if rtt is None:
             fails = st.get("fails", 0) + 1
             first_fail = st.get("first_fail") or _iso(now)
             is_down = st.get("down", False)
+            notified = st.get("notified", True) if is_down else True  # 通知済みの印（印の無い古い状態は通知済み）
             if not is_down and fails >= settings.PING_ALERT_AFTER:
                 is_down = True
-                down.append({**info, "since": first_fail})
-            new_state[it.key] = {"fails": fails, "first_fail": first_fail, "down": is_down,
+                went_down.append({**info, "since": first_fail})
+                if window:
+                    notified = False
+                    muted_events.append(({**info, "since": first_fail}, "down", window))
+                else:
+                    down.append({**info, "since": first_fail})
+            elif is_down and not notified and not window:
+                # 時間帯の中で応答なしになり、時間帯が終わっても戻っていない → 通知する
+                down.append({**info, "since": st.get("since") or first_fail})
+                notified = True
+            new_state[it.key] = {"fails": fails, "first_fail": first_fail, "down": is_down, "notified": notified,
                                  "since": first_fail if is_down else None, "last_at": _iso(now), "last_rtt": None,
                                  "last_ok": st.get("last_ok")}
         else:
             if st.get("down"):
-                up.append({**info, "since": st.get("since")})
-            new_state[it.key] = {"fails": 0, "first_fail": None, "down": False, "since": None,
+                recovered.append({**info, "since": st.get("since")})
+                if not st.get("notified", True):
+                    pass  # 応答なしを通知していないので、復旧も通知しない
+                elif window:
+                    muted_events.append(({**info, "since": st.get("since")}, "up", window))
+                else:
+                    up.append({**info, "since": st.get("since")})
+            new_state[it.key] = {"fails": 0, "first_fail": None, "down": False, "notified": True, "since": None,
                                  "last_at": _iso(now), "last_rtt": rtt, "last_ok": _iso(now)}
     pipe = r.pipeline()
     for k, v in new_state.items():
         pipe.hset(STATE_KEY, k, json.dumps(v))
     pipe.execute()
 
-    for d in down:
+    for d in went_down:
         record(db, "ping.down", f"Ping監視: {d['name']}（{d['address']}）が {settings.PING_ALERT_AFTER} 回続けて応答しません",
                level="error", detail={"key": d["key"], "address": d["address"], "since": d["since"]},
                device_id=d["device_id"], device_name=d["name"] if d["device_id"] else None)
-    for u in up:
+    for u in recovered:
         span = _span(u.get("since"), now)
         record(db, "ping.up", f"Ping監視: {u['name']}（{u['address']}）の応答が戻りました" + (f"（約 {span}）" if span else ""),
                detail={"key": u["key"], "address": u["address"], "since": u.get("since")},
                device_id=u["device_id"], device_name=u["name"] if u["device_id"] else None)
+    cache: dict[str | None, bool] = {}
+    for info, state_kind, window in muted_events:
+        await notify.record_muted(db, "ping", info["device_id"], info["name"], info["group_id"], window,
+                                  detail={"state": state_kind, "address": info["address"]}, cache=cache)
     await db.commit()
-    return {"checked": len(items), "down": down, "up": up}
+    return {"checked": len(items), "down": down, "up": up, "muted": len(muted_events)}
 
 
 def _span(since: str | None, now: datetime) -> str:

@@ -7,6 +7,8 @@ x-backend-env: &backend-env
   SSH_KNOWN_HOSTS: /data/ssh/known_hosts
   SECRET_KEY: ${SECRET_KEY:?SECRET_KEY を .env に設定してください}
   DEVICE_ENCRYPTION_KEY: ${DEVICE_ENCRYPTION_KEY:?DEVICE_ENCRYPTION_KEY を .env に設定してください}
+  # 暗号鍵の入れ替えの途中だけ使う古い鍵（復号だけ。カンマ区切り。README「暗号鍵の入れ替え」）
+  DEVICE_ENCRYPTION_KEY_OLD: ${DEVICE_ENCRYPTION_KEY_OLD:-}
   ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
   ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
   SSH_HOST_KEY_POLICY: ${SSH_HOST_KEY_POLICY:-tofu}
@@ -37,7 +39,11 @@ x-backend-env: &backend-env
   LOGIN_MAX_FAILURES_PER_IP: ${LOGIN_MAX_FAILURES_PER_IP:-20}
   LOGIN_FAILURE_WINDOW_MIN: ${LOGIN_FAILURE_WINDOW_MIN:-10}
   LOGIN_LOCK_MIN: ${LOGIN_LOCK_MIN:-15}
+  # 無操作でログアウトするまでの時間（分。0 で無効）
+  IDLE_TIMEOUT_MIN: ${IDLE_TIMEOUT_MIN:-30}
   API_TOKENS_ENABLED: ${API_TOKENS_ENABLED:-true}
+  # API の一覧（http://localhost:8000/docs・/openapi.json）。開発用の構成だけ既定で有効（本番の構成には渡さない）
+  DOCS_ENABLED: ${DOCS_ENABLED:-true}
   API_TOKEN_MAX_DAYS: ${API_TOKEN_MAX_DAYS:-365}
   COMPLIANCE_REGEX_TIMEOUT: ${COMPLIANCE_REGEX_TIMEOUT:-2}
   COMPLIANCE_CHECK_CONCURRENCY: ${COMPLIANCE_CHECK_CONCURRENCY:-2}
@@ -54,6 +60,7 @@ x-backend-env: &backend-env
   SYSTEM_CERT_ENDPOINT: ${SYSTEM_CERT_ENDPOINT:-frontend:443}
   BACKUP_STALE_HOURS: ${BACKUP_STALE_HOURS:-36}
   IMAGE_STALE_DAYS: ${IMAGE_STALE_DAYS:-60}
+  USER_INACTIVE_DAYS: ${USER_INACTIVE_DAYS:-90}
   SEARCH_MAX_PER_USER: ${SEARCH_MAX_PER_USER:-2}
   SEARCH_MAX_CONCURRENT: ${SEARCH_MAX_CONCURRENT:-4}
   # 機器台帳の自動取得（収集のついでに show version などを実行）
@@ -64,6 +71,8 @@ x-backend-env: &backend-env
   COMMAND_RUN_ENABLED: ${COMMAND_RUN_ENABLED:-true}
   COMMAND_RUN_MAX_DEVICES: ${COMMAND_RUN_MAX_DEVICES:-100}
   COMMAND_RUN_CONCURRENCY: ${COMMAND_RUN_CONCURRENCY:-10}
+  # 全体で同時に機器へ接続するコマンド実行の数（worker の -c 4 より小さく）。枠は API（投入）と worker の両方が数えるので、両方に渡す
+  COMMAND_RUN_WORKER_SLOTS: ${COMMAND_RUN_WORKER_SLOTS:-2}
   COMMAND_RUN_MAX_OUTPUT: ${COMMAND_RUN_MAX_OUTPUT:-200000}
   COMMAND_RUN_MAX_RUN_OUTPUT: ${COMMAND_RUN_MAX_RUN_OUTPUT:-20000000}
   COMMAND_RUN_MAX_ACTIVE_PER_USER: ${COMMAND_RUN_MAX_ACTIVE_PER_USER:-2}
@@ -155,7 +164,8 @@ services:
       - NET_RAW
     sysctls:
       net.ipv4.ping_group_range: "0 2147483647"
-    environment: *backend-env
+    environment:
+      <<: *backend-env
     volumes:
       - ./backend:/app
       - config_repo:/app/configs

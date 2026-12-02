@@ -20,6 +20,7 @@ from app.models.device import (
 )
 from app.models.ignore_rule import ConfigIgnoreRule
 from app.models.mail import MailServer
+from app.models.maintenance import MaintenanceWindow
 from app.models.monitoring import FwHitStatus, FwRuleHit, IfSample, MonInterface, SnmpSetting
 from app.models.notification import NotificationSetting, ReportSend, UserGroup, UserGroupMember
 from app.models.ping import PingMonitor, PingResult, PingTarget
@@ -52,6 +53,7 @@ __all__ = [
     "IfSample",
     "JumpHost",
     "MailServer",
+    "MaintenanceWindow",
     "MonInterface",
     "NotificationSetting",
     "PingMonitor",

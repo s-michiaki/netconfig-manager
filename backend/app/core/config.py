@@ -6,6 +6,16 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 _WEAK_SECRETS = {"change-me-in-production", "changeme", "secret", "your_jwt_secret_key_here"}
 
 
+def split_keys(value: str) -> list[str]:
+    """カンマ区切りの鍵の一覧（前後の空白・空の項目・重複を除き、書いた順）"""
+    out: list[str] = []
+    for k in (value or "").split(","):
+        k = k.strip()
+        if k and k not in out:
+            out.append(k)
+    return out
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", extra="ignore",
@@ -37,6 +47,9 @@ class Settings(BaseSettings):
     SECRET_KEY: str
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 480
+    # 無操作でログアウトするまでの時間（分。services/idle.py）。0 で無効。ログインからの期限（上）とは別に効く。
+    # 画面は切れる 1 分前に予告するので、1 は使えない（0 か 2 以上）
+    IDLE_TIMEOUT_MIN: int = Field(default=30, le=1440)
     # ユーザーが1人もいないときに作成する初期管理者
     ADMIN_USERNAME: str = "admin"
     # 未設定の場合はランダムなパスワードを生成し、起動ログに一度だけ出力する
@@ -44,6 +57,9 @@ class Settings(BaseSettings):
 
     # --- 機器パスワードの暗号化（Fernetキー）---
     DEVICE_ENCRYPTION_KEY: str
+    # 入れ替える前の鍵（複数ならカンマ区切り）。復号だけに使う（今の鍵 → 古い鍵の順に試す。暗号化は常に今の鍵）。
+    # 入れ替えの手順は README の「暗号鍵の入れ替え」。app.tools.rotate_key で今の鍵に暗号化し直したら外す
+    DEVICE_ENCRYPTION_KEY_OLD: str = ""
 
     # カンマ区切り。フロントを同一オリジン（Viteプロキシ / nginx）で配信する場合は空でよい
     ALLOWED_ORIGINS: str = "http://localhost:3000,http://localhost:5173"
@@ -87,6 +103,9 @@ class Settings(BaseSettings):
     LOGIN_LOCK_MIN: int = 15  # 上限に達したときにログインを止める時間（分）
     # API トークン（app/services/api_tokens.py）。false にすると、発行も、発行済みのトークンでの API の利用もできない
     API_TOKENS_ENABLED: bool = True
+    # API の一覧（/docs）と OpenAPI のスキーマ（/openapi.json）を backend で出すか。既定は出さない（ログインなしで見られるため）。
+    # 開発のときだけ true にする（本番の nginx は /docs を中継しない）。本番で一覧を見るには python -m app.tools.api_list
+    DOCS_ENABLED: bool = False
     API_TOKEN_MAX_DAYS: int = Field(default=365, ge=1, le=365)  # 発行するときに選べる期限の上限（日）
     # コンプライアンスの正規表現の照合にかけられる時間（1回の評価＝ルール × 機器 あたりの合計秒数。ReDoS 対策）
     COMPLIANCE_REGEX_TIMEOUT: float = 2.0
@@ -110,6 +129,9 @@ class Settings(BaseSettings):
     COMMAND_RUN_ENABLED: bool = True
     COMMAND_RUN_MAX_DEVICES: int = Field(default=100, ge=1, le=1000)  # 1 回の実行で対象にできる機器の数
     COMMAND_RUN_CONCURRENCY: int = Field(default=10, ge=1, le=100)  # 1 回の実行の中で同時に接続する機器の数
+    # すべての実行を合わせて、同時に機器へ接続するコマンド実行の数（worker の枠）。worker の並列数（compose の -c 4）より
+    # 小さくし、Ping 監視・スケジュールの収集・通知が動ける枠を残す（既定 2 で、残り 2）。超えた分は空くまで待つ
+    COMMAND_RUN_WORKER_SLOTS: int = Field(default=2, ge=1, le=100)
     COMMAND_RUN_MAX_OUTPUT: int = Field(default=200_000, ge=1000, le=5_000_000)  # 1 コマンドの出力の上限（文字数）
     COMMAND_RUN_MAX_RUN_OUTPUT: int = Field(default=20_000_000, ge=10_000, le=500_000_000)  # 1 回の実行の出力の合計（文字）
     # 終わっていない実行（待機中・実行中）の数の上限。1 人あたりと全体。超えたら新しい実行を 429 で断る
@@ -129,6 +151,9 @@ class Settings(BaseSettings):
     SEARCH_MAX_CONCURRENT: int = Field(default=4, ge=1, le=30)  # 全体
     # コンテナのイメージがこの日数より前に作られたものなら「システム状態」で注意（setup.sh で取り直していない。0 で確認しない）
     IMAGE_STALE_DAYS: int = Field(default=60, ge=0, le=3650)
+    # 有効なアカウントが、最後のログイン（無ければ作成）からこの日数を過ぎたら「未使用」の印を出す
+    # （ユーザー管理・システム状態。0 で出さない）
+    USER_INACTIVE_DAYS: int = Field(default=90, ge=0, le=3650)
 
     # --- モニタリング（試験導入中。既定は無効） ---
     # FW ルールのヒット数（PAN-OS・FortiGate を SSH で取得）とインタフェースの帯域（SNMP）
@@ -180,6 +205,13 @@ class Settings(BaseSettings):
         # docker-compose で ${ADMIN_PASSWORD:-} のように空文字が渡された場合は未設定扱い
         return v or None
 
+    @field_validator("IDLE_TIMEOUT_MIN")
+    @classmethod
+    def _check_idle_timeout(cls, v: int) -> int:
+        if v < 0 or v == 1:
+            raise ValueError("IDLE_TIMEOUT_MIN は 0（無効）か、2 以上の分数にしてください（切れる 1 分前に予告するため）")
+        return v
+
     @field_validator("SECRET_KEY")
     @classmethod
     def _check_secret_key(cls, v: str) -> str:
@@ -203,6 +235,27 @@ class Settings(BaseSettings):
                 "(例: python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\")"
             ) from e
         return v
+
+    @field_validator("DEVICE_ENCRYPTION_KEY_OLD")
+    @classmethod
+    def _check_old_fernet_keys(cls, v: str) -> str:
+        """形だけを確かめる（鍵の値はエラーに出さない。何番目かだけを示す）。今の鍵と同じものは app.core.crypto が外す"""
+        from cryptography.fernet import Fernet
+
+        for i, k in enumerate(split_keys(v), 1):
+            try:
+                Fernet(k.encode())
+            except Exception as e:  # noqa: BLE001
+                raise ValueError(
+                    f"DEVICE_ENCRYPTION_KEY_OLD の {i} 番目の鍵が不正です（Fernet の鍵をカンマ区切りで書きます。"
+                    "入れ替える前の DEVICE_ENCRYPTION_KEY の値をそのまま書いてください）"
+                ) from e
+        return v.strip()
+
+    @property
+    def device_old_keys(self) -> list[str]:
+        """DEVICE_ENCRYPTION_KEY_OLD の鍵（空・重複を除いた順）。今の鍵と同じものも含む（外すのは crypto 側）"""
+        return split_keys(self.DEVICE_ENCRYPTION_KEY_OLD)
 
     @field_validator("OUTBOUND_PROXY")
     @classmethod

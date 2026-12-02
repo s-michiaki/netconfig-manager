@@ -8,7 +8,7 @@ export const USERS = {
 
 /** サイドメニューから開ける全画面（navigation.spec.ts・csp.spec.ts で使う） */
 export const PAGES = ["/dashboard", "/devices", "/topology", "/jump-hosts", "/credential-profiles", "/commands", "/collect", "/ping", "/history", "/reviews", "/search", "/terminal", "/schedules",
-  "/compliance", "/ignore-rules", "/notifications", "/activity", "/audit", "/users", "/system", "/vulns"];
+  "/compliance", "/ignore-rules", "/notifications", "/maintenance", "/activity", "/audit", "/users", "/system", "/vulns"];
 
 /** サイドメニューの大項目ごとの小項目（App.tsx の NAV_GROUPS と合わせる） */
 const NAV_GROUP_OF: Record<string, string> = {
@@ -16,7 +16,7 @@ const NAV_GROUP_OF: Record<string, string> = {
   "/collect": "コンフィグ", "/schedules": "コンフィグ", "/history": "コンフィグ", "/reviews": "コンフィグ",
   "/search": "コンフィグ", "/compliance": "コンフィグ", "/ignore-rules": "コンフィグ",
   "/ping": "監視", "/monitoring": "監視", "/vulns": "監視", "/activity": "監視",
-  "/notifications": "管理", "/users": "管理", "/audit": "管理", "/system": "管理",
+  "/notifications": "管理", "/maintenance": "管理", "/users": "管理", "/audit": "管理", "/system": "管理",
 };
 
 /** そのパスを含む大項目が閉じていれば開いてから、サイドメニューのリンクを押す */
@@ -52,4 +52,15 @@ export async function login(page: Page, user: { name: string; password: string }
   await expect(page.locator(".dash-tile").first()).toBeVisible();
   await openNav(page, "/devices");
   await expect(page).toHaveURL(/\/devices/);
+}
+
+/**
+ * 無操作のログアウト（idle.tsx）を、この画面では動かさない（/api/auth/me の idle_timeout_min を 0 にする）。
+ * page.clock で時計を何十分も進めるテストが、予告・ログアウトで止まらないように
+ */
+export async function disableIdle(page: Page) {
+  await page.route("**/api/auth/me", async (route) => {
+    const r = await route.fetch();
+    await route.fulfill({ response: r, json: { ...(await r.json()), idle_timeout_min: 0 } });
+  });
 }

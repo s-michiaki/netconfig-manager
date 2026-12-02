@@ -28,6 +28,8 @@ export const PERM = {
   SYSTEM_READ: "system:read",
   VULN_READ: "vuln:read",
   VULN_WRITE: "vuln:write",
+  MAINTENANCE_READ: "maintenance:read",
+  MAINTENANCE_WRITE: "maintenance:write",
 } as const;
 export type Perm = (typeof PERM)[keyof typeof PERM];
 
@@ -38,6 +40,8 @@ export interface Me {
   role_label: string;
   permissions: string[];
   mfa_enabled?: boolean;
+  /** 無操作でログアウトするまでの分（.env の IDLE_TIMEOUT_MIN。0 は無効） */
+  idle_timeout_min?: number;
 }
 
 interface AuthState {

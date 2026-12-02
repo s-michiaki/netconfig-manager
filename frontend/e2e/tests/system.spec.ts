@@ -80,3 +80,14 @@ test("システム状態: 外部への接続（プロキシはホスト:ポー�
   expect(html).not.toContain("e2e-proxy-secret");
   if (process.env.E2E_SHOT_DIR) await card.screenshot({ path: `${process.env.E2E_SHOT_DIR}/outbound.png` });
 });
+
+test("システム状態: 暗号鍵の入れ替えの項目（古い鍵が無ければ入れ替えの途中ではない）", async ({ page }) => {
+  await login(page);
+  await openNav(page, "/system");
+  await expect(page.locator(".sys-grid .sys-card").first()).toBeVisible();
+  await page.getByRole("button", { name: /^項目/ }).click();
+  const menu = page.getByRole("dialog", { name: "項目の状態と表示" });
+  await menu.getByRole("button", { name: /^暗号鍵の入れ替え (正常|注意|異常|—)$/ }).click();
+  await expect(menu.locator(".sys-menu-detail")).toContainText("入れ替えの途中ではありません");
+  await expect(menu.locator(".sys-menu-detail")).toContainText("DEVICE_ENCRYPTION_KEY_OLD");
+});

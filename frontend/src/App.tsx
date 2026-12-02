@@ -4,6 +4,7 @@ import { api, clearToken, errorMessage, getToken, setToken } from "./api/client"
 import { AuthProvider, PERM, Perm, RequirePerm, useAuth } from "./auth";
 import ApiTokenModal from "./components/ApiTokenModal";
 import MfaModal from "./components/MfaModal";
+import { IdleGuard } from "./idle";
 import DevicesPage from "./pages/DevicesPage";
 import LoginPage from "./pages/LoginPage";
 
@@ -48,7 +49,9 @@ const SystemPage = lazyPage(() => import("./pages/SystemPage"));
 const DashboardPage = lazyPage(() => import("./pages/DashboardPage"));
 const ReviewsPage = lazyPage(() => import("./pages/ReviewsPage"));
 const IgnoreRulesPage = lazyPage(() => import("./pages/IgnoreRulesPage"));
+const MaintenancePage = lazyPage(() => import("./pages/MaintenancePage"));
 const SearchPage = lazyPage(() => import("./pages/SearchPage"));
+const HelpPage = lazyPage(() => import("./pages/HelpPage"));
 
 type NavItem = { path: string; label: string; icon: string; perm: Perm; feature?: string };
 type NavGroup = { id: string; label: string; items: NavItem[] };
@@ -96,6 +99,7 @@ const NAV_GROUPS: NavGroup[] = [
     id: "admin", label: "管理",
     items: [
       { path: "/notifications", label: "通知設定", icon: "🔔", perm: PERM.NOTIFY_SELF },
+      { path: "/maintenance", label: "メンテナンス時間帯", icon: "🛠", perm: PERM.MAINTENANCE_READ },
       { path: "/users", label: "ユーザー管理", icon: "👥", perm: PERM.USER_ADMIN },
       { path: "/audit", label: "監査ログ", icon: "🛡", perm: PERM.AUDIT_READ },
       { path: "/system", label: "システム状態", icon: "🩺", perm: PERM.SYSTEM_READ },
@@ -104,6 +108,12 @@ const NAV_GROUPS: NavGroup[] = [
 ];
 
 const isOnPath = (pathname: string, path: string) => pathname.startsWith(path);
+
+/** いま開いている画面に対応するヘルプの項目へのパス（対応する画面が無ければ /help。項目の id は画面のパスの先頭の語） */
+function helpPathFor(pathname: string): string {
+  const item = [NAV_TOP, ...NAV_GROUPS.flatMap((g) => g.items)].find((i) => isOnPath(pathname, i.path));
+  return item ? `/help/${item.path.slice(1)}` : pathname.startsWith("/help") ? pathname : "/help";
+}
 
 /** いまの画面を含む大項目の id（権限・機能の条件に関係なく、定義から引く。モニタリングの有無が決まる前でも変わらない） */
 function groupOfPath(pathname: string): string | undefined {
@@ -135,16 +145,33 @@ function writeNavOpen(username: string | undefined, ids: string[]) {
 function PasswordModal({ onClose }: { onClose: () => void }) {
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
+  const [revokeTokens, setRevokeTokens] = useState(false);
   const [error, setError] = useState("");
   const [done, setDone] = useState(false);
+  const [allRevokeTokens, setAllRevokeTokens] = useState(false);
 
   const submit = async () => {
     setError("");
     try {
-      const r = await api.post("/auth/change-password", { current_password: current, new_password: next });
+      const r = await api.post("/auth/change-password", {
+        current_password: current, new_password: next, revoke_api_tokens: revokeTokens,
+      });
       // 変更前のトークンは無効になるので、返ってきた新しいトークンに差し替える
       setToken(r.data.access_token);
       setDone(true);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  };
+  // すべての端末（この画面も）からログアウトする。開いているターミナル・Ping 監視も切れる
+  const logoutAll = async () => {
+    if (!confirm("すべての端末からログアウトしますか？\nこの画面を含め、ログイン中の画面・開いているターミナルがすべて切れます。"
+      + (allRevokeTokens ? "API トークンもすべて失効します。" : ""))) return;
+    setError("");
+    try {
+      await api.post("/auth/logout-all", { revoke_api_tokens: allRevokeTokens });
+      clearToken();
+      window.location.href = "/login";
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -158,7 +185,7 @@ function PasswordModal({ onClose }: { onClose: () => void }) {
           <p style={{ marginBottom: 16 }}>パスワードを変更しました。</p>
         ) : (
           <>
-            <p className="topo-muted topo-small" style={{ marginTop: 0 }}>API トークンは失効しません（漏れた疑いがあるときは「API トークン」から失効させてください）。</p>
+            <p className="topo-muted topo-small" style={{ marginTop: 0 }}>変更すると、ほかの端末のログインは切れます（この画面はそのまま使えます）。</p>
             <div className="form-group">
               <label className="form-label">現在のパスワード</label>
               <input type="password" value={current} onChange={(e) => setCurrent(e.target.value)} />
@@ -167,9 +194,24 @@ function PasswordModal({ onClose }: { onClose: () => void }) {
               <label className="form-label">新しいパスワード（10文字以上）</label>
               <input type="password" value={next} onChange={(e) => setNext(e.target.value)} />
             </div>
+            <label className="form-check" style={{ marginBottom: 12 }}>
+              <input type="checkbox" checked={revokeTokens} onChange={(e) => setRevokeTokens(e.target.checked)} />
+              API トークンもすべて失効させる（漏れた疑いがあるとき。使っているスクリプトは止まります）
+            </label>
             {error && <p className="form-error">{error}</p>}
           </>
         )}
+        <div className="account-sessions">
+          <p className="form-label" style={{ marginBottom: 4 }}>ほかの端末のログイン</p>
+          <p className="topo-muted topo-small" style={{ marginTop: 0 }}>
+            ほかの PC などでログインしたままのときや、トークンが漏れた疑いがあるときに使います（パスワードは変わりません）。
+          </p>
+          <label className="form-check" style={{ marginBottom: 8 }}>
+            <input type="checkbox" checked={allRevokeTokens} onChange={(e) => setAllRevokeTokens(e.target.checked)} />
+            API トークンも失効させる
+          </label>
+          <button className="btn btn-danger btn-sm" onClick={logoutAll}>すべての端末からログアウト</button>
+        </div>
         <div className="btn-row">
           <button className="btn" onClick={onClose}>閉じる</button>
           {!done && (
@@ -232,7 +274,14 @@ function Layout() {
   const toggleGroup = (id: string) =>
     setNavOpen((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
 
-  const logout = () => {
+  // この画面のログインを、サーバー側でも失効させてから捨てる（ほかの端末のログインはそのまま）。
+  // サーバーに届かなくても、画面のトークンは捨ててログイン画面へ戻る
+  const logout = async () => {
+    try {
+      await api.post("/auth/logout", null, { timeout: 5000 });
+    } catch {
+      /* 期限切れ・接続できないなど。画面側では捨てる */
+    }
     clearToken();
     window.location.href = "/login";
   };
@@ -242,6 +291,8 @@ function Layout() {
       {showPassword && <PasswordModal onClose={() => setShowPassword(false)} />}
       {showMfa && me && <MfaModal enabled={!!me.mfa_enabled} onClose={() => setShowMfa(false)} onChanged={() => { reload(); }} />}
       {showTokens && <ApiTokenModal onClose={() => setShowTokens(false)} />}
+      {/* 無操作でのログアウト（切れる 1 分前の予告）。ほかのモーダルより手前に出す */}
+      <IdleGuard minutes={me?.idle_timeout_min ?? 0} />
       <aside className="sidebar">
         <div className="sidebar-header">
           <span className="sidebar-logo">⬡ NetConfig</span>
@@ -313,6 +364,7 @@ function Layout() {
                 <button className="link-btn" onClick={() => setShowTokens(true)} title="スクリプトなどから API を使うためのトークン">
                   API トークン
                 </button>
+                <Link className="link-btn" to={helpPathFor(location.pathname)} title="この画面の使い方">ヘルプ</Link>
                 <button className="link-btn" onClick={logout}>ログアウト</button>
               </div>
             </div>
@@ -346,10 +398,13 @@ function Layout() {
           <Route path="/ignore-rules" element={<RequirePerm perm={PERM.CONFIG_IGNORE}><IgnoreRulesPage /></RequirePerm>} />
           <Route path="/compliance" element={<RequirePerm perm={PERM.COMPLIANCE_READ}><CompliancePage /></RequirePerm>} />
           <Route path="/notifications" element={<RequirePerm perm={PERM.NOTIFY_SELF}><NotificationsPage /></RequirePerm>} />
+          <Route path="/maintenance" element={<RequirePerm perm={PERM.MAINTENANCE_READ}><MaintenancePage /></RequirePerm>} />
           <Route path="/activity" element={<RequirePerm perm={PERM.ACTIVITY_READ}><ActivityPage /></RequirePerm>} />
           <Route path="/audit" element={<RequirePerm perm={PERM.AUDIT_READ}><AuditPage /></RequirePerm>} />
           <Route path="/users" element={<RequirePerm perm={PERM.USER_ADMIN}><UsersPage /></RequirePerm>} />
           <Route path="/system" element={<RequirePerm perm={PERM.SYSTEM_READ}><SystemPage /></RequirePerm>} />
+          <Route path="/help" element={<HelpPage />} />
+          <Route path="/help/:topicId" element={<HelpPage />} />
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
         </Routes>
         </Suspense>

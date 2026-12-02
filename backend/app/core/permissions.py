@@ -43,15 +43,19 @@ class Perm(str, Enum):
     VULN_READ = "vuln:read"
     # 脆弱性の「確認済み」（メモ付き）・サポート終了日の手入力。オペレーター以上（外部からの取得の実行は管理者＝SYSTEM_READ）
     VULN_WRITE = "vuln:write"
+    # メンテナンス時間帯（計画作業中の通知の抑止）の閲覧。全ロール
+    MAINTENANCE_READ = "maintenance:read"
+    # メンテナンス時間帯の登録・変更・削除・有効／無効。計画作業をする人が自分で登録できるよう、オペレーター以上
+    MAINTENANCE_WRITE = "maintenance:write"
 
 
 _VIEWER = {
     Perm.DEVICE_READ, Perm.CONFIG_READ, Perm.SCHEDULE_READ, Perm.TOPOLOGY_READ, Perm.COMPLIANCE_READ, Perm.PING_USE,
-    Perm.NOTIFY_SELF, Perm.ACTIVITY_READ, Perm.MONITOR_READ, Perm.VULN_READ,
+    Perm.NOTIFY_SELF, Perm.ACTIVITY_READ, Perm.MONITOR_READ, Perm.VULN_READ, Perm.MAINTENANCE_READ,
 }
 _OPERATOR = _VIEWER | {
     Perm.COLLECT, Perm.TERMINAL, Perm.TOPOLOGY_WRITE, Perm.COMPLIANCE_WRITE, Perm.PING_WRITE, Perm.CONFIG_COMMENT,
-    Perm.CONFIG_REVIEW, Perm.COMMAND_RUN, Perm.VULN_WRITE,
+    Perm.CONFIG_REVIEW, Perm.COMMAND_RUN, Perm.VULN_WRITE, Perm.MAINTENANCE_WRITE,
 }
 _ADMIN = set(Perm)
 
@@ -68,7 +72,7 @@ ROLE_LABELS = {Role.ADMIN: "管理者", Role.OPERATOR: "オペレーター", Rol
 READ_ONLY_PERMS: frozenset[Perm] = frozenset({
     Perm.DEVICE_READ, Perm.CONFIG_READ, Perm.SCHEDULE_READ, Perm.TOPOLOGY_READ, Perm.COMPLIANCE_READ,
     Perm.AUDIT_READ, Perm.PING_USE, Perm.ACTIVITY_READ, Perm.SYSTEM_READ, Perm.MONITOR_READ,
-    Perm.VULN_READ,
+    Perm.VULN_READ, Perm.MAINTENANCE_READ,
 })
 
 # API トークンの範囲（scope）

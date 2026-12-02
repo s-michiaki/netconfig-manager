@@ -11,19 +11,26 @@
   beat     : スケジューラーが動いているか（beat が毎分投入し worker が実行する heartbeat の時刻で判断）
   schedule : 有効なスケジュールと、最後に実行した時刻（表示のみ）
   collect  : SYSTEM_STALE_DAYS 日以上収集できていない有効な機器
+  mail     : メール送信の設定と最後の送信の結果（有効にしていなければ unknown）
+  notes    : 通信の設定の注意（#30・#32）。メールサーバーの暗号化なしのパスワード・証明書の未検証、外部 Git の http:// は warn。
+             宛先のドメインの制限なしは ok のまま文だけ（既定の設定なので）。画面に出すだけで、通知はしない
   disk     : コンフィグ履歴・ターミナルの記録の保存先の空き
   cert     : HTTPS の証明書の期限
   backup   : 定期バックアップ（scripts/backup.sh）の結果。backup.sh が backend コンテナの
              app.tools.backup_report を呼んで Redis に書いた記録を読む。記録が無い環境（バックアップを
              使っていない・開発環境）では unknown にして、警告も通知もしない
   git_export : コンフィグ履歴の外部 Git への push（services/git_export.py）の最後の結果。設定していなければ unknown
-  mail     : メール送信の設定と最後の送信の結果（有効にしていなければ unknown）
-  vuln     : 脆弱性・サポート終了日の外部からの取得（VULN_ENABLED のときだけ）。最後の成功・失敗している情報源・
-             STALE_DAYS 日以上取得できていなければ warn（画面に注意を出すだけで、通知はしない）
-  outbound : 外部への接続（core/outbound.py）。プロキシ（ホスト:ポートと認証の有無だけ）・追加の CA の件数と期限・
-             最後の「接続を確かめる」の結果。CA の期限切れ・30 日以内・確認の失敗は warn（画面に出すだけで、通知はしない）
   images   : コンテナのイメージ（DB・Redis・ビルドの土台）の作成日時。setup.sh が app.tools.image_report で伝える。
              古い（IMAGE_STALE_DAYS 日より前）・取り直せなかったら warn
+  outbound : 外部への接続（core/outbound.py）。プロキシ（ホスト:ポートと認証の有無だけ）・追加の CA の件数と期限・
+             最後の「接続を確かめる」の結果。CA の期限切れ・30 日以内・確認の失敗は warn（画面に出すだけで、通知はしない）
+  key_rotation : 暗号鍵の入れ替え（README「暗号鍵の入れ替え」）。DEVICE_ENCRYPTION_KEY_OLD が設定されている間は warn
+             （rotate_key を実行し、終わったら古い鍵を外す）。古い鍵のままの件数は数え直さず（全部を復号するので重い）、
+             今の鍵の組み合わせで最後に実行した rotate_key の結果（Redis）だけを出す。画面に出すだけで、通知はしない
+  vuln     : 脆弱性・サポート終了日の外部からの取得（VULN_ENABLED のときだけ）。最後の成功・失敗している情報源・
+             STALE_DAYS 日以上取得できていなければ warn（画面に注意を出すだけで、通知はしない）
+  accounts : 長く使われていないアカウント（USER_INACTIVE_DAYS 日を過ぎた有効なアカウントの件数。0 で確認しない）。
+             1 件以上で warn（画面に出すだけで、通知はしない）
 
 ウォッチドッグは **API のプロセス**で動かす（worker / beat が止まっていても検出・通知できるように）。
 - worker / beat / redis の異常は SYSTEM_ALERT_AFTER_MIN 分続いたら通知する（再起動中の一時的な停止では通知しない）
@@ -472,6 +479,45 @@ async def check_mail(db: AsyncSession, redis_ok: bool = True) -> Component:
     return Component(key, label, "ok", "送信できています", detail)
 
 
+async def check_notes(db: AsyncSession) -> Component:
+    """通信の設定の注意（送信・push は止めない。画面に出すだけで、通知はしない＝ALERT_KEYS に入れない）
+
+    危険な組み合わせ（暗号化なしのパスワード・証明書の未検証・外部 Git の http://）だけを注意（warn）にする。
+    宛先のドメインの制限が空なのは既定の設定なので、正常のまま文だけ出す（恒常的な注意で本当の異常を埋もれさせない）
+    """
+    from app.services import mail  # notify → mail の循環を避ける
+
+    key, label = "notes", "通信の設定の注意"
+    cfg = await mail.load_config(db)
+    danger = [f"メール: {w}" for w in mail.config_warnings(cfg) if w != mail.DOMAIN_WARNING]
+    if git_export.enabled() and git_export.plain_http(settings.GIT_EXPORT_URL):
+        danger.append("外部 Git: GIT_EXPORT_URL が http:// です（トークンとコンフィグが暗号化されずに流れます）。"
+                      "https:// か SSH の URL にしてください")
+    info = ["宛先のドメインを制限していません（管理 → 通知設定 → メールサーバーで設定できます）"] \
+        if cfg.enabled and not cfg.allowed_domains else []
+    if danger:
+        return Component(key, label, "warn", "。".join(danger + info), {"notes": danger, "info": info}, items=danger)
+    if info:
+        return Component(key, label, "ok", info[0], {"notes": [], "info": info})
+    return Component(key, label, "ok", "注意する設定はありません")
+
+
+async def check_accounts(db: AsyncSession, now: datetime) -> Component:
+    """長く使われていないアカウント（USER_INACTIVE_DAYS。0 で確認しない）。画面に出すだけ（通知は ALERT_KEYS に入れない）"""
+    from app.services import user_activity  # users の API との循環を避ける
+
+    key, label = "accounts", "使われていないアカウント"
+    if settings.USER_INACTIVE_DAYS <= 0:
+        return Component(key, label, "unknown", "確認していません（USER_INACTIVE_DAYS=0）")
+    n = await user_activity.count_inactive(db, now)
+    days = settings.USER_INACTIVE_DAYS
+    detail = {"count": n, "days": days}
+    if n:
+        summary = f"長く使われていないアカウントが {n} 件あります（{days} 日以上ログインしていません）"
+        return Component(key, label, "warn", summary, detail)
+    return Component(key, label, "ok", "長く使われていないアカウントはありません", detail)
+
+
 async def record_outbound_check(result: dict) -> None:
     try:
         await login_limit.client().set(OUTBOUND_CHECK_KEY, json.dumps(result, ensure_ascii=False))
@@ -520,6 +566,63 @@ async def check_outbound(now: datetime, redis_ok: bool = True) -> Component:
     return Component(key, label, "ok", how, detail)
 
 
+def _local_time(value) -> str:
+    """UTC の ISO 形式の日時を、TIMEZONE の「YYYY-MM-DD HH:MM」にする（読めなければ「日時不明」）"""
+    from zoneinfo import ZoneInfo
+
+    at = _parse_at(value)
+    if at is None:
+        return "日時不明"
+    try:
+        return at.replace(tzinfo=UTC).astimezone(ZoneInfo(settings.TIMEZONE)).strftime("%Y-%m-%d %H:%M")
+    except (ValueError, KeyError):
+        return at.strftime("%Y-%m-%d %H:%M") + " UTC"
+
+
+async def check_key_rotation(redis_ok: bool = True) -> Component:
+    """暗号鍵の入れ替えの途中か（古い鍵が設定されているか）と、最後の rotate_key の結果（件数だけ）。
+
+    結果は、今の鍵の組み合わせの印（crypto.keys_id）と一致するものだけを使う（前の入れ替え・古い鍵を設定する前の確認・
+    復元の前の結果で「外してよい」と見せないため）。「外してよい」と言い切るのはツールだけで、ここでは
+    「最後の確認では 0 件でした。外す前にもう一度確かめてください」に留める
+    """
+    from app.core import crypto
+    from app.services import key_rotation
+
+    key, label = "key_rotation", "暗号鍵の入れ替え"
+    last = None
+    if redis_ok:
+        try:
+            last = await key_rotation.last_result()
+        except (RedisError, OSError, ValueError):
+            last = None
+    n = crypto.old_key_count()
+    # 今の設定で数えた結果だけ（古い鍵の無い設定で数えたものは、入れ替えの根拠にしない）
+    usable = last if (last and n and last.get("old_keys") and last.get("keys_id") == crypto.keys_id()) else None
+    # 画面に出すのは件数と日時だけ（鍵の組み合わせの印は API の応答に出さない）。日時は要約と同じ形の文字列
+    shown = ({k: v for k, v in usable.items() if k not in ("keys_id", "targets")} | {"at_text": _local_time(usable.get("at"))}
+             if usable else None)
+    detail = {"old_keys": n, "rotation": shown}
+    if not n:
+        return Component(key, label, "unknown", "入れ替えの途中ではありません（DEVICE_ENCRYPTION_KEY_OLD は未設定）", detail)
+    msg = ["暗号鍵の入れ替えの途中です。rotate_key を実行し、終わったら古い鍵（DEVICE_ENCRYPTION_KEY_OLD）を外してください"]
+    if not usable:
+        msg.append("今の鍵の設定では、まだ確認していません。rotate_key を実行してください")
+    else:
+        when = _local_time(usable.get("at"))
+        if usable.get("old") == 0 and not usable.get("failed") and not usable.get("skipped"):
+            msg.append(f"最後の確認（{when}）では、古い鍵のままのデータは 0 件でした。外す前に、もう一度 rotate_key で"
+                       "確かめてください")
+        else:
+            msg.append(f"最後の確認（{when}）では、古い鍵のまま {usable.get('old', 0)} 件"
+                       + (f"・失敗 {usable['failed']} 件" if usable.get("failed") else "")
+                       + "でした。rotate_key --apply を実行してください")
+        if usable.get("invalid"):
+            msg.append(f"どの鍵でも復号できないデータが {usable['invalid']} 件あります"
+                       "（rotate_key の表示で場所を確かめてください）")
+    return Component(key, label, "warn", "。".join(msg), detail, items=["old_keys"])
+
+
 async def collect_status(db: AsyncSession, now: datetime | None = None) -> list[Component]:
     now = now or utcnow()
     database = await check_db(db)
@@ -527,11 +630,15 @@ async def collect_status(db: AsyncSession, now: datetime | None = None) -> list[
     worker = await check_worker(redis_c.status == "ok")
     out = [database, redis_c, worker, check_beat(heartbeat, worker, now)]
     if database.status == "ok":
-        out += [await check_schedules(db), await check_collect(db, now), await check_mail(db, redis_c.status == "ok")]
+        out += [await check_schedules(db), await check_collect(db, now), await check_mail(db, redis_c.status == "ok"),
+                await check_notes(db)]
     extra = [await check_vuln(db, now)] if database.status == "ok" and settings.VULN_ENABLED else []
+    if database.status == "ok":
+        extra.append(await check_accounts(db, now))
     return [*out, check_disk(), await check_cert(now), await check_backup(now, redis_c.status == "ok"),
             await check_git_export(redis_c.status == "ok"), await check_images(now, redis_c.status == "ok"),
-            await check_outbound(now, redis_c.status == "ok"), *extra]
+            await check_outbound(now, redis_c.status == "ok"), await check_key_rotation(redis_c.status == "ok"),
+            *extra]
 
 
 def overall(components: list[Component]) -> str:

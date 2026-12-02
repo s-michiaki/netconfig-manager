@@ -74,6 +74,7 @@ def env(tmp_path):
     (install / "backend" / "app" / "main.py").write_text('app = FastAPI(title="x", version="1.42.0")\n')
     (install / ".env").write_text(
         "# コメント\nHTTP_PORT=8080\nPOSTGRES_PASSWORD=Pg-Secret-99\nDEVICE_ENCRYPTION_KEY=enc-key-value\n"
+        "DEVICE_ENCRYPTION_KEY_OLD=old-key-one,old-key-two\n"
         "SECRET_KEY=jwt-secret-value\nADMIN_PASSWORD=\nPUBLIC_URL=https://10.20.0.10\n"
         "BACKUP_POST_COMMAND=rsync -e 'ssh -i /root/.ssh/id' x nas:/b\nTIMEZONE=Asia/Tokyo\n")
     fake = tmp_path / "podman"
@@ -120,13 +121,14 @@ def test_collects_and_redacts(env):
     whole = "\n".join(f.values())
     teams_secrets = [f"{k}EXAMPLE{n}" for n in (1, 2, 3) for k in ("SIG", "WFID")]
     for secret in ("abcdefSECRETxyz", "Pg-Secret-99", "Hunter2-plain", "abcDEF123", *teams_secrets, "enc-key-value",
-                   "jwt-secret-value", "c2lnbmF0dXJlLXZhbHVl", "/root/.ssh/id"):
+                   "old-key-one", "old-key-two", "jwt-secret-value", "c2lnbmF0dXJlLXZhbHVl", "/root/.ssh/id"):
         assert secret not in whole, secret
     assert log.lower().count("powerplatform.com/***") == 3  # :443 付き・なし・大文字のホスト
     assert "hooks.slack.com/services/***" in log and "netconfig:***@db:5432" in log and "password=***" in log
     # .env: 秘密は伏せ、それ以外は読める。空の値は空と分かる。コメントは入れない
     env_txt = f["app/env.txt"]
     assert "HTTP_PORT=8080" in env_txt and "TIMEZONE=Asia/Tokyo" in env_txt and "PUBLIC_URL=https://10.20.0.10" in env_txt
+    assert "DEVICE_ENCRYPTION_KEY_OLD=***" in env_txt  # 暗号鍵の入れ替えの古い鍵も伏せる
     assert "POSTGRES_PASSWORD=***（12 文字）" in env_txt and "ADMIN_PASSWORD=（空）" in env_txt and "コメント" not in env_txt
     # 動いているコンテナに聞いたもの
     assert "[OK] worker" in f["app/selfcheck.txt"] and "0025_credential_profile_owner" in f["app/migration.txt"]
@@ -186,3 +188,20 @@ def test_works_when_things_are_broken(env):
     f = bundle(tmp_path)
     assert "見つかりません" in f["containers/ps.txt"] and ".env がありません" in f["app/env.txt"]
     assert "収集日時" in f["summary.txt"] and "system/df.txt" in f
+
+
+def test_output_is_never_readable_by_others_while_being_written(env):
+    """#39: 以前は保存先に tee で（umask のまま 644 で）書いてから chmod 600 していたので、その間はほかの人が読めた。
+    いまは自分だけが読める作業用のディレクトリで作り、install -m 600 で置く。書き込み中の権限を偽の tee・gzip で確かめる"""
+    tmp_path, e = env
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    # 保存先へ tee で書く形を使わない（使われたら目印を残す）
+    (stubs / "tee").write_text(f'#!/bin/bash\nfor a in "$@"; do [[ "$a" == {tmp_path}/out/* ]] && touch {tmp_path}/tee-used; done\nexec /usr/bin/tee "$@"\n')
+    (stubs / "tee").chmod(0o755)
+    r = run(e, PATH=f"{stubs}:{os.environ['PATH']}")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not (tmp_path / "tee-used").exists()
+    [f] = list((tmp_path / "out").glob("netconfig-logs-*.tar.gz"))
+    assert f.stat().st_mode & 0o777 == 0o600
+    assert bundle(tmp_path)["summary.txt"]

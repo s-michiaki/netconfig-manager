@@ -4,6 +4,8 @@ import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
 import { ReviewBadge, type Review } from "../components/ReviewModal";
 import DashboardClock from "../components/DashboardClock";
+import HelpLink from "../components/HelpLink";
+import { MaintenanceBanner, useMaintenanceActive } from "../components/MaintenanceActive";
 
 /**
  * ダッシュボード: ログイン後の最初の画面。
@@ -68,6 +70,7 @@ export default function DashboardPage() {
   const [system, setSystem] = useState<string | null>(null);
   const [error, setError] = useState("");
   const canSystem = can(PERM.SYSTEM_READ);
+  const maintenance = useMaintenanceActive();
   const load = useCallback(() => {
     api.get<Dashboard>("/dashboard").then((r) => { setData(r.data); setError(""); }).catch((e) => setError(errorMessage(e)));
     if (canSystem) api.get<{ overall: string }>("/system/status").then((r) => setSystem(r.data.overall)).catch(() => undefined);
@@ -78,19 +81,20 @@ export default function DashboardPage() {
     return () => window.clearInterval(t);
   }, [load]);
 
-  if (!data) return <div className="page"><div className="page-header dash-header"><span className="page-title">ダッシュボード</span><DashboardClock /></div><div className="page-body">{error && <p className="form-error">{error}</p>}</div></div>;
+  if (!data) return <div className="page"><div className="page-header dash-header"><span className="page-title">ダッシュボード<HelpLink topic="dashboard" /></span><DashboardClock /></div><div className="page-body">{error && <p className="form-error">{error}</p>}</div></div>;
   const { devices: dv, compliance: cp, changes: ch, reviews: rv, baselines: bl } = data;
   const sev = cp.by_severity;
   return (
     <div className="page">
       <div className="page-header dash-header">
-        <span className="page-title">ダッシュボード</span>
+        <span className="page-title">ダッシュボード<HelpLink topic="dashboard" /></span>
         <span style={{ flex: 1 }} />
         <span className="topo-muted topo-small">最後に成功した収集: {fmt(data.last_success)}{data.last_success ? `（${ago(data.last_success)}）` : ""}</span>
         <DashboardClock />
       </div>
       <div className="page-body">
         {error && <p className="form-error">{error}</p>}
+        <MaintenanceBanner windows={maintenance} />
         {system && system !== "ok" && (
           <Link to="/system" className={`dash-banner dash-banner-${system}`}>
             {system === "error" ? "システムに異常があります（収集が動いていない可能性があります）" : "システムに確認が必要な項目があります"}　システム状態を開く →
