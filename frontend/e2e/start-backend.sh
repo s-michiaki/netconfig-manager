@@ -17,6 +17,8 @@ export SSH_KNOWN_HOSTS="$WORK/ssh/known_hosts"
 export TERMINAL_LOG_PATH="$WORK/terminal-logs"
 export ADMIN_USERNAME=admin
 export ADMIN_PASSWORD="${E2E_ADMIN_PASSWORD:-initial-pass-123}"
+# 既存の spec が使う admin には、最初のログインでのパスワードの変更を求めない（求める流れは first1 で確かめる。seed.py）
+export ADMIN_MUST_CHANGE_PASSWORD=false
 export ALLOWED_ORIGINS=""
 export MONITORING_ENABLED=false  # 試験導入の機能は既定（無効）のまま確認する
 export VULN_ENABLED=true  # 脆弱性・サポート期限の画面は有効で確認する（見本のデータは seed.py。API は外部へつながない。取得は worker だけ）
@@ -27,4 +29,7 @@ export REDIS_URL="redis://127.0.0.1:1/0"  # 使わない（収集などのタス
 
 cd "$BACKEND"
 "$PYTHON" "$HERE/seed.py"
+# 初期管理者は作成済み。本番の運用と同じく ADMIN_PASSWORD を消してから起動する（システム状態の「ADMIN_PASSWORD が残っている」の
+# 注意を出さない。出るのは利用者が作成済みで .env に残っているとき）
+unset ADMIN_PASSWORD
 exec "$PYTHON" -m uvicorn app.main:app --host 127.0.0.1 --port "${E2E_API_PORT:-8000}" --log-level warning

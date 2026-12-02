@@ -17,7 +17,8 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.device import CredentialProfile, Device, DeviceGroup, JumpHost
+from app.models.device import CredentialProfile, Device, DeviceGroup, JumpHost, Tag
+from app.services import device_tags
 from app.services.config_service import PLATFORMS
 
 MAX_IMPORT_ROWS = 500  # 1 回に取り込める行数（見出し・空行・コメント行を除く）
@@ -44,6 +45,9 @@ COLUMNS: dict[str, tuple[str, ...]] = {
     "enable_secret": ("Enable パスワード", "enable_secret", "enable"),
     "read_timeout": ("応答待ち時間（秒）", "応答待ち時間", "read_timeout"),
     "description": ("説明", "description"),
+    "location": ("設置場所", "location"),
+    "owner": ("担当", "owner"),
+    "tags": ("タグ", "tags"),  # ; 区切り（カンマは CSV の区切りと紛れるので使わない）
 }
 # ユーザー名・パスワードの列は必須（認証情報プロファイルを指定した行だけ、値を空にできる）
 REQUIRED = ("name", "hostname", "platform", "username", "password")
@@ -209,6 +213,8 @@ def _pydantic_message(err: dict) -> str:
     t, ctx = err.get("type", ""), err.get("ctx") or {}
     if t == "string_too_short":
         return "空です"
+    if t == "too_long":
+        return f"{ctx.get('max_length')} 個以内にしてください"
     if t == "string_too_long":
         return f"{ctx.get('max_length')} 文字以内で入力してください"
     if t in ("int_parsing", "int_from_float", "int_type"):
@@ -238,6 +244,7 @@ async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "ski
     hosts: dict[str, str] = {}  # ホスト / IP（小文字）→ その機器の名前
     for n, h in existing.items():
         hosts.setdefault(h.lower(), n)
+    tag_keys = set((await db.execute(select(Tag.name_key))).scalars())  # 既にある + この取り込みで増える、タグの種類
     seen: dict[str, int] = {}  # このファイルの名前 → 行番号
     seen_fold: dict[str, str] = {}
 
@@ -298,6 +305,9 @@ async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "ski
             "enable_secret": cell("enable_secret") or None,
             "description": _unquote(cell("description").strip()) or None,
             "is_active": is_active, "group_id": group_id, "jump_host_id": jump_id,
+            "location": _unquote(cell("location").strip()) or None,
+            "owner": _unquote(cell("owner").strip()) or None,
+            "tags": device_tags.split_tags(_unquote(cell("tags"))),
         }
         if profile_in:
             # プロファイルが見つからない行もエラーは上で出したので、仮の ID で検証する（登録はされない）
@@ -341,6 +351,13 @@ async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "ski
             row.status = "error"
             row.errors = [f"{LABELS.get(k, k)}: {m}" if k else m for k, m in errs.items()]
         elif row.status == "ok":
+            new_keys = {device_tags.tag_key(t) for t in (payload.tags if payload else None) or []} - tag_keys
+            if len(tag_keys) + len(new_keys) > device_tags.MAX_TAGS_TOTAL:
+                row.status = "error"
+                row.errors = [f"{LABELS['tags']}: タグの種類が上限（{device_tags.MAX_TAGS_TOTAL} 種類）を超えます"]
+            else:
+                tag_keys |= new_keys
+        if row.status == "ok":
             other = hosts.get(hostname.lower())
             if other and other != name:
                 row.warnings.append(f"「{other}」と同じホスト / IP です")
@@ -355,13 +372,15 @@ def template_rows() -> tuple[list[str], list[list]]:
     """ひな形 CSV の見出しと例。例のパスワードは空にして、そのまま取り込んでも登録されないようにする"""
     header = [LABELS[k] for k in ("name", "hostname", "port", "group", "platform", "jump_host",
                                   "credential_profile", "is_active", "username", "password", "enable_secret",
-                                  "read_timeout", "description")]
+                                  "read_timeout", "description", "location", "owner", "tags")]
     rows = [
         ["# # で始まる行は読み飛ばします。必須: 名前・ホスト / IP・機種・ユーザー名・パスワード"
          "（認証情報プロファイルを指定した行は、ユーザー名・パスワードを空にします）。"
          "機種は ID（cisco_ios など）か表示名（Cisco IOS など）。グループ・踏み台・認証情報プロファイルは登録済みの名前。"
+         "設置場所・担当・タグは任意（タグは ; で区切って複数）。"
          "パスワードは平文です。取り込んだらこのファイルを削除してください"] + [""] * (len(header) - 1),
-        ["本社-コアSW", "192.0.2.1", 22, "", "Cisco IOS", "", "", "はい", "admin", "", "", "", "例: 本社 1F"],
-        ["支店-RT", "192.0.2.2", "", "", "yamaha", "", "", "はい", "admin", "", "", 60, ""],
+        ["本社-コアSW", "192.0.2.1", 22, "", "Cisco IOS", "", "", "はい", "admin", "", "", "", "例: 本社 1F",
+         "本社 3F サーバー室", "ネットワーク担当", "本番;コア"],
+        ["支店-RT", "192.0.2.2", "", "", "yamaha", "", "", "はい", "admin", "", "", 60, "", "", "", ""],
     ]
     return header, rows

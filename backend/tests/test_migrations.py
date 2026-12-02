@@ -44,7 +44,7 @@ def test_legacy_db_is_stamped_and_upgraded(monkeypatch, with_users):
     migrate.run_migrations()  # 2回目は何もしない（冪等）
 
     con = sqlite3.connect(path)
-    assert con.execute("select version_num from alembic_version").fetchone()[0] == "0043_maintenance_windows"
+    assert con.execute("select version_num from alembic_version").fetchone()[0] == "0045_device_attributes"
     cols = [r[1] for r in con.execute("pragma table_info(devices)")]
     assert "jump_host_id" in cols and "private_key" in cols and "credential_profile_id" in cols
     # 既存の機器はプロファイルなし・ユーザー名はそのまま（今までどおり機器側の認証情報で接続する）
@@ -67,10 +67,25 @@ def test_legacy_db_is_stamped_and_upgraded(monkeypatch, with_users):
     con.execute("insert into report_sends (id, setting_id, kind, period_start, status, attempts, claimed_at) values ('r1','s','week','2026-02-23','sent',1,'2026-03-02')")
     with pytest.raises(sqlite3.IntegrityError):
         con.execute("insert into report_sends (id, setting_id, kind, period_start, status, attempts, claimed_at) values ('r2','s','week','2026-02-23','sent',1,'2026-03-02')")
+    # 機器の属性: 既存の機器は設置場所・担当が NULL、タグなし。タグは大文字小文字を区別せず一意
+    assert {"location", "owner"} <= set(cols)
+    assert con.execute("select location, owner from devices").fetchall() == [(None, None)]
+    assert {"tags", "device_tags"} <= tables and con.execute("select count(*) from tags").fetchone()[0] == 0
+    assert {r[1] for r in con.execute("pragma table_info(tags)")} == {"id", "name", "name_key"}
+    assert {r[1] for r in con.execute("pragma table_info(device_tags)")} == {"device_id", "tag_id"}
+    fks = {r[2]: r[6] for r in con.execute("pragma foreign_key_list(device_tags)")}  # 参照先 → ON DELETE
+    assert fks == {"devices": "CASCADE", "tags": "CASCADE"}
+    assert any(r[1] == "ix_device_tags_tag_id" for r in con.execute("pragma index_list(device_tags)"))
+    con.execute("insert into tags (id, name, name_key) values ('t1', 'Prod', 'prod')")
+    with pytest.raises(sqlite3.IntegrityError):
+        con.execute("insert into tags (id, name, name_key) values ('t2', 'PROD', 'prod')")
+    con.rollback()
     if with_users:
         assert con.execute("select username from users").fetchall() == [("admin",)]
         # 最終ログインの列（既存の行は NULL）
         assert con.execute("select last_login_at, last_login_ip from users").fetchall() == [(None, None)]
+        # 初回のパスワード変更の印（既存の利用者はすべて false。更新で誰も締め出さない）
+        assert con.execute("select must_change_password from users").fetchall() == [(0,)]
 
 
 def test_empty_db_is_created(monkeypatch):

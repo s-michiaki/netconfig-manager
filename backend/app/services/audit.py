@@ -68,6 +68,7 @@ ACTIONS = {
     "schedule.delete": "スケジュール削除",
     "collect.run": "収集の実行",
     "config.download": "コンフィグのダウンロード",
+    "config.export": "コンフィグのまとめて保存（ZIP）",
     "config.comment_set": "コンフィグ変更へのコメント",
     "config.comment_delete": "コンフィグ変更のコメント削除",
     "config.review": "コンフィグ変更の確認",
@@ -137,11 +138,11 @@ def client_ip(request: Request | None) -> str | None:
     return request.client.host if request is not None and request.client else None
 
 
-def _detail_json(detail: dict | None) -> str | None:
+def _detail_json(detail: dict | None, max_length: int = MAX_DETAIL_LENGTH) -> str | None:
     if not detail:
         return None
     text = json.dumps(detail, ensure_ascii=False, default=str)
-    return text[:MAX_DETAIL_LENGTH]
+    return text[:max_length]
 
 
 def make_log(
@@ -155,6 +156,7 @@ def make_log(
     target_name: str | None = None,
     detail: dict | None = None,
     success: bool = True,
+    max_detail_length: int = MAX_DETAIL_LENGTH,
 ) -> AuditLog:
     token = getattr(user, "api_token", None) if user is not None else None
     if token is not None:
@@ -168,7 +170,7 @@ def make_log(
         target_type=target_type,
         target_id=target_id,
         target_name=(target_name or "")[:256] or None,
-        detail=_detail_json(detail),
+        detail=_detail_json(detail, max_detail_length),
         ip=ip,
         success=success,
     )
@@ -191,11 +193,12 @@ class Audit:
         target_name: str | None = None,
         detail: dict | None = None,
         success: bool = True,
+        max_detail_length: int = MAX_DETAIL_LENGTH,
     ) -> None:
         self.db.add(
             make_log(
                 action, user=self.user, ip=self.ip, target_type=target_type, target_id=target_id,
-                target_name=target_name, detail=detail, success=success,
+                target_name=target_name, detail=detail, success=success, max_detail_length=max_detail_length,
             )
         )
 

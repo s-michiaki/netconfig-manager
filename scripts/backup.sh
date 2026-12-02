@@ -9,6 +9,8 @@
 # 使い方（root で実行）:
 #   bash scripts/backup.sh                 # 今すぐバックアップ
 #   bash scripts/backup.sh --list          # バックアップの一覧
+# 定期バックアップ（systemd）は、setup.sh が root 所有の場所（/usr/local/libexec/netconfig-manager/）へ写したものを、
+# 環境変数 INSTALL_DIR（設置場所）を付けて実行する（リポジトリの所有者が root でなくても、root で動くのは root 所有の写し）
 #
 # 設定（.env に書けば上書きできる。どれもホストのこのスクリプトだけが読む）:
 #   BACKUP_DIR=/var/backups/netconfig-manager   保存先（サーバー内）
@@ -34,6 +36,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 設置場所: 環境変数 INSTALL_DIR（systemd のユニットが root 所有の写しに付ける）、無ければこのスクリプトの上の階層（リポジトリの中）
 INSTALL_DIR="${INSTALL_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 # OS ごとの案内文（パッケージ名など）。lib が無くても動く
 # shellcheck source=lib/os.sh
@@ -90,6 +93,7 @@ COPY_STATUS="none"     # none（設定なし）/ ok / failed
 POST_STATUS="none"
 OFFSITE_MSG=""
 REPORTED=0
+PASS_WEAK=0           # 1 = 暗号化のパスフレーズのファイルが root（実行者）だけが読める形でない（止めずに知らせる）
 
 json_str() { # JSON の文字列にする（\ と " と改行を逃がす）
   local s="${1//\\/\\\\}"
@@ -109,21 +113,33 @@ report() { # $1 = ok / failed, $2 = 文
     {
       printf '{"at": %s, "status": %s, "file": %s, "size": %s, "seconds": %s, ' \
         "$(json_str "$(date '+%F %T %z')")" "$(json_str "$status")" "$(json_str "$file")" "$size" "$secs"
-      printf '"copy": %s, "copy_dir": %s, "post": %s, "encrypted": %s, "message": %s}\n' \
+      printf '"copy": %s, "copy_dir": %s, "post": %s, "encrypted": %s, "passphrase_weak": %s, "message": %s}\n' \
         "$(json_str "$COPY_STATUS")" "$(json_str "$BACKUP_COPY_DIR")" "$(json_str "$POST_STATUS")" \
-        "$([ "$ENCRYPTED" = yes ] && echo true || echo false)" "$(json_str "$msg")"
+        "$([ "$ENCRYPTED" = yes ] && echo true || echo false)" "$([ "$PASS_WEAK" -eq 1 ] && echo true || echo false)" \
+        "$(json_str "$msg")"
     } > "$RESULT_FILE" 2>/dev/null || true
   fi
   if [ -z "$BACKEND" ]; then
     log "[WARN] backend のコンテナが無いため、結果を画面に伝えられません（$RESULT_FILE に記録しました）"
     return 0
   fi
+  # パスフレーズのファイルの注意は、弱いときだけ付ける（ふだんの呼び出しの形は変えない）
+  local extra=()
+  [ "$PASS_WEAK" -eq 0 ] || extra=(--passphrase-weak)
   # 標準入力は渡さない（-i なし）。止まったままにならないよう時間を区切る
-  if ! timeout 60 "$CONTAINER_CMD" exec "$BACKEND" python -m app.tools.backup_report result --status "$status" \
+  send_report() {
+    timeout 60 "$CONTAINER_CMD" exec "$BACKEND" python -m app.tools.backup_report result --status "$status" \
       --file "$file" --size "$size" --seconds "$secs" --dir "$BACKUP_DIR" --copy "$COPY_STATUS" \
-      --copy-dir "$BACKUP_COPY_DIR" --post "$POST_STATUS" --encrypted "$ENCRYPTED" --message "$msg" >/dev/null 2>&1; then
-    log "[WARN] 結果を画面に伝えられませんでした（$RESULT_FILE に記録しました）"
+      --copy-dir "$BACKUP_COPY_DIR" --post "$POST_STATUS" --encrypted "$ENCRYPTED" --message "$msg" "$@" >/dev/null 2>&1
+  }
+  if send_report "${extra[@]}"; then return 0; fi
+  # backend のコンテナが古い版（--passphrase-weak を知らない。backup.sh だけが新しい）と、引数のエラーで失敗する。
+  # 結果の報告を落とさないよう、その引数なしでもう一度送る（パスフレーズの注意はログと last-result.json には残る）
+  if [ ${#extra[@]} -gt 0 ] && send_report; then
+    log "[WARN] 結果を画面に伝えましたが、パスフレーズのファイルの注意は伝えられませんでした（backend が古い可能性。setup.sh で更新してください）"
+    return 0
   fi
+  log "[WARN] 結果を画面に伝えられませんでした（$RESULT_FILE に記録しました）"
 }
 
 # 作業用のディレクトリ（平文の DB のダンプ・.env・証明書の秘密鍵が入る）を消す。アーカイブができた直後と、終了時に呼ぶ
@@ -210,6 +226,7 @@ if [ "$ENCRYPTED" = "yes" ]; then
   if [ "${pass_uid:-}" != "$(id -u)" ] || ! [[ "${pass_mode:-}" =~ ^[0-7]+$ ]] || [ $(( 8#$pass_mode & 8#077 )) -ne 0 ]; then
     log "[WARN] パスフレーズのファイル（$BACKUP_ENCRYPT_PASSPHRASE_FILE）が root だけが読める形ではありません（所有者 uid ${pass_uid:-?}・権限 ${pass_mode:-?}）。"
     log "       ほかの人が読めると暗号化の意味がありません: sudo chown root:root $BACKUP_ENCRYPT_PASSPHRASE_FILE && sudo chmod 600 $BACKUP_ENCRYPT_PASSPHRASE_FILE"
+    PASS_WEAK=1   # 画面「システム状態」のバックアップの項目にも注意として出す（結果の報告に載せる）
   fi
 fi
 

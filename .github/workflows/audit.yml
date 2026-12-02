@@ -32,7 +32,11 @@ jobs:
         with:
           python-version: "3.12"  # 本番のコンテナ（python:3.12-slim）と合わせる
       - name: pip-audit のインストール
-        run: pip install pip-audit==2.10.1
+        # 版を固定し、ハッシュを確かめて入れる（requirements-ci-tools.txt。scripts/lock_deps.sh が生成）。検査する依存と混ざらないよう別の venv に
+        run: |
+          python -m venv /tmp/ci-tools
+          /tmp/ci-tools/bin/pip install --require-hashes -r requirements-ci-tools.txt
+          echo /tmp/ci-tools/bin >> "$GITHUB_PATH"
       - name: pip-audit
         # 除外している脆弱性（理由は README の「セキュリティ」を参照）
         #   PYSEC-2026-2858 paramiko: ssh-rsa（SHA-1 署名）を許可している。修正版（5.0）は ssh-rsa を廃止しており、

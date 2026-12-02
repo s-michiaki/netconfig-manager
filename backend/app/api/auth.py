@@ -84,6 +84,9 @@ class UserInfo(BaseModel):
     api_token_scope: str | None = None
     # 無操作でログアウトするまでの分（IDLE_TIMEOUT_MIN。0 は無効。API トークンは対象外なので 0）
     idle_timeout_min: int = 0
+    # パスワードの変更が必要（初期管理者の最初のログイン・管理者のリセットのあと）。
+    # true の間は、変更の画面だけが使える（app/api/deps.py）
+    must_change_password: bool = False
 
 
 class PasswordChange(BaseModel):
@@ -108,6 +111,7 @@ def user_info(user: User, token_perms: frozenset | None = None) -> UserInfo:
         mfa_enabled=bool(user.mfa_enabled),
         api_token_scope=user.api_token.scope if user.api_token is not None else None,
         idle_timeout_min=settings.IDLE_TIMEOUT_MIN if user.api_token is None else 0,
+        must_change_password=bool(user.must_change_password),
     )
 
 
@@ -445,8 +449,15 @@ async def change_password(
     # 現在のパスワードの照合は、ログインと同じ回数の制限の中で行う（#28）
     await confirm_password(db, request, user, payload.current_password, action="auth.password_change",
                            what="パスワード変更", status_code=400, target=_self_target(user))
+    if user.must_change_password and payload.new_password == payload.current_password:
+        # 求められた変更（初期のパスワード・管理者が設定したパスワード）を、同じ値のまま済ませられないように
+        raise HTTPException(status_code=400, detail="新しいパスワードは、現在のパスワードと違うものにしてください")
     user.hashed_password = await run_in_threadpool(hash_password, payload.new_password)
     detail: dict = {}
+    if user.must_change_password:
+        # 求められていた変更（初期管理者の最初のログイン・管理者のリセットのあと）を済ませた
+        user.must_change_password = False
+        detail["required_change"] = True
     if payload.revoke_api_tokens:
         detail["revoked_tokens"] = await api_tokens.revoke_all(db, user.id)
     db.add(make_log("auth.password_change", user=user, ip=client_ip(request), **_self_target(user), detail=detail or None))
@@ -560,14 +571,17 @@ async def ensure_initial_admin(db: AsyncSession) -> None:
     generated = password is None
     if generated:
         password = secrets.token_urlsafe(12)
-    db.add(User(username=settings.ADMIN_USERNAME, hashed_password=hash_password(password), role=Role.ADMIN.value))
+    # 最初のログインでパスワードの変更を求める（初期のパスワードは起動ログ・setup.sh の画面・.env に出ているため）
+    db.add(User(username=settings.ADMIN_USERNAME, hashed_password=hash_password(password), role=Role.ADMIN.value,
+                must_change_password=settings.ADMIN_MUST_CHANGE_PASSWORD))
     await db.commit()
     if generated:
         logger.warning(
             "初期管理者を作成しました。ユーザー名: %s / パスワード: %s "
-            "（この表示は一度だけです。ログイン後に変更してください）",
+            "（この表示は一度だけです。最初のログインでパスワードの変更を求めます）",
             settings.ADMIN_USERNAME,
             password,
         )
     else:
-        logger.warning("初期管理者 %s を作成しました（ADMIN_PASSWORD を使用）", settings.ADMIN_USERNAME)
+        logger.warning("初期管理者 %s を作成しました（ADMIN_PASSWORD を使用。最初のログインでパスワードの変更を求めます。"
+                       ".env の ADMIN_PASSWORD は、もう使われないので消してかまいません）", settings.ADMIN_USERNAME)

@@ -6,6 +6,7 @@ import { downloadCsv } from "../components/CsvButton";
 import DeviceImportModal from "../components/DeviceImportModal";
 import { type ActiveWindow, useMaintenanceActive, windowFor } from "../components/MaintenanceActive";
 import StartupDiffModal from "../components/StartupDiffModal";
+import TagInput from "../components/TagInput";
 import { usePlatforms } from "../platforms";
 import type { CredentialProfile } from "./CredentialProfilesPage";
 import HelpLink from "../components/HelpLink";
@@ -27,6 +28,9 @@ interface Device {
   jump_host_id: string | null;
   group_id: string | null;
   group_name: string | null;
+  location: string | null; // 設置場所
+  owner: string | null; // 担当（部署・チームなどの自由な文字）
+  tags: string[];
   jump_host_name: string | null;
   credential_profile_id: string | null;
   credential_profile_name: string | null;
@@ -117,6 +121,7 @@ const EMPTY_FORM = {
   clear_enable_secret: false, jump_host_id: "", group_id: "",
   private_key: "", key_passphrase: "", clear_password: false, clear_private_key: false,
   read_timeout: "", // 空欄 = 既定値
+  location: "", owner: "", tags: [] as string[],
   auth_mode: "own" as "own" | "profile", // profile: 認証情報プロファイルを使う / own: この機器だけの認証情報
   credential_profile_id: "",
 };
@@ -138,6 +143,7 @@ function DeviceModal({
           credential_profile_id: device.credential_profile_id ?? "",
           jump_host_id: device.jump_host_id ?? "",
           group_id: device.group_id ?? "",
+          location: device.location ?? "", owner: device.owner ?? "", tags: device.tags ?? [],
           read_timeout: device.read_timeout != null ? String(device.read_timeout) : "",
         }
       : { ...EMPTY_FORM, group_id: defaultGroupId ?? "" }
@@ -147,12 +153,22 @@ function DeviceModal({
   const [reach, setReach] = useState<{ ok: boolean; message: string } | null>(null);
   const [testing, setTesting] = useState(false);
   const [defaultTimeout, setDefaultTimeout] = useState<number | null>(null);
+  const [tagSuggestions, setTagSuggestions] = useState<string[]>([]);
+  const [tagPending, setTagPending] = useState(false); // タグの入力欄に、確定できなかった入力が残っている
   useEffect(() => {
     api.get("/devices/defaults").then((r) => setDefaultTimeout(r.data.read_timeout)).catch(() => {});
+    // 既存のタグ（入力の候補）。読めなくても入力はできる
+    api.get<{ name: string; device_count: number }[]>("/devices/tags")
+      .then((r) => setTagSuggestions(r.data.map((t) => t.name))).catch(() => {});
   }, []);
   const set = <K extends keyof typeof form>(k: K, v: (typeof form)[K]) => setForm((f) => ({ ...f, [k]: v }));
 
   const handleSubmit = async () => {
+    if (tagPending) {
+      // 長すぎる・使えない文字があるなどで確定できなかった入力が残っている（黙って捨てずに、直すか消してもらう）
+      setError("タグの入力が確定できていません。入力欄の内容を直すか、消してから保存してください。");
+      return;
+    }
     setSaving(true);
     setError("");
     const common = {
@@ -164,6 +180,9 @@ function DeviceModal({
       is_active: form.is_active,
       jump_host_id: form.jump_host_id || null,
       group_id: form.group_id || null,
+      location: form.location.trim() || null,
+      owner: form.owner.trim() || null,
+      tags: form.tags,
       read_timeout: form.read_timeout.trim() ? Number(form.read_timeout) : null,
     };
     // プロファイルを使う機器には、機器側の認証情報を送らない（サーバーでも保存しない）
@@ -267,6 +286,21 @@ function DeviceModal({
             <option value="">（未分類）</option>
             {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
           </select>
+        </div>
+        <div className="form-group">
+          <label className="form-label" htmlFor="dev-location">設置場所（任意）</label>
+          <input id="dev-location" value={form.location} maxLength={200} placeholder="例: 本社 3F サーバー室 ラック A-12"
+            onChange={(e) => set("location", e.target.value)} />
+        </div>
+        <div className="form-group">
+          <label className="form-label" htmlFor="dev-owner">担当（任意）</label>
+          <input id="dev-owner" value={form.owner} maxLength={100} placeholder="例: ネットワーク担当（部署・チーム名。個人名は避けてください）"
+            onChange={(e) => set("owner", e.target.value)} />
+        </div>
+        <div className="form-group">
+          <label className="form-label" htmlFor="dev-tags">タグ（任意）</label>
+          <TagInput id="dev-tags" value={form.tags} onChange={(t) => set("tags", t)} suggestions={tagSuggestions}
+            onPendingChange={setTagPending} />
         </div>
         <div className="form-group">
           <label className="form-label">IPアドレス / FQDN</label>
@@ -619,8 +653,9 @@ function startupChecked(d: Device): string {
 
 function DeviceCard({
   d, canWrite, canTerminal, selecting, selected, showGroup, groupColor, collectActive, collectLast, maintenance,
-  onToggle, onOpen, onEdit, onDelete, onShowStartup,
+  onToggle, onOpen, onEdit, onDelete, onShowStartup, onTagClick,
 }: {
+  onTagClick: (tag: string) => void; // タグのチップを押したとき、そのタグで絞り込む
   collectActive?: CollectActive; collectLast?: CollectLast;
   maintenance?: ActiveWindow; // この機器の通知を止めている、実施中のメンテナンス時間帯
   d: Device; canWrite: boolean; canTerminal: boolean; selecting: boolean; selected: boolean; showGroup: boolean;
@@ -689,6 +724,27 @@ function DeviceCard({
       {d.credential_profile_name && (
         <p className="device-card-info device-card-profile" style={{ marginTop: 2 }}>🪪 認証: {d.credential_profile_name}</p>
       )}
+      {d.location && (
+        <p className="device-card-info device-card-attr" style={{ marginTop: 2 }} title={`設置場所: ${d.location}`}>
+          📍 {d.location}
+        </p>
+      )}
+      {d.owner && (
+        <p className="device-card-info device-card-attr" style={{ marginTop: 2 }} title={`担当: ${d.owner}`}>
+          👤 担当: {d.owner}
+        </p>
+      )}
+      {d.tags.length > 0 && (
+        <div className="tag-chips" aria-label="タグ">
+          {d.tags.slice(0, 3).map((t) => (
+            <button key={t} type="button" className="tag-chip tag-chip-btn" title={`タグ「${t}」で絞り込む`}
+              onClick={(e) => { e.stopPropagation(); onTagClick(t); }}>{t}</button>
+          ))}
+          {d.tags.length > 3 && (
+            <span className="tag-chip tag-chip-more" title={d.tags.slice(3).join("、")}>+{d.tags.length - 3}</span>
+          )}
+        </div>
+      )}
       {showGroup && (
         <p className="device-card-info device-card-group" style={{ marginTop: 4 }}>
           <span className="grp-dot" style={{ background: groupColor ?? "#4a5178" }} />
@@ -726,6 +782,7 @@ export default function DevicesPage() {
   const [groupFilter, setGroupFilter] = useState<string>(() => readPref("devices:group", ""));
   const [collapsed, setCollapsed] = useState<string[]>(() => readPref("devices:collapsed", []));
   const [query, setQuery] = useState("");
+  const [tagFilter, setTagFilter] = useState<string[]>([]); // 選んだタグ（すべてを持つ機器だけ＝AND）
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [moveTo, setMoveTo] = useState("");
@@ -872,12 +929,27 @@ export default function DevicesPage() {
     }
   };
 
+  // 機器に付いているタグと、その機器数（絞り込みの選択肢）
+  const tagCounts = useMemo(() => {
+    const m = new Map<string, number>();
+    devices.forEach((d) => d.tags.forEach((t) => m.set(t, (m.get(t) ?? 0) + 1)));
+    return [...m.entries()].sort((a, b) => a[0].localeCompare(b[0], "ja"));
+  }, [devices]);
+  // 絞り込みで選んでいたタグが、どの機器にも無くなったら解除する
+  useEffect(() => {
+    if (devices.length && tagFilter.some((t) => !tagCounts.some(([n]) => n === t))) {
+      setTagFilter((f) => f.filter((t) => tagCounts.some(([n]) => n === t)));
+    }
+  }, [tagCounts, tagFilter, devices.length]);
+  const addTagFilter = (t: string) => setTagFilter((f) => (f.includes(t) ? f : [...f, t]));
+
   const colorOf = useMemo(() => new Map(groups.map((g) => [g.id, g.color])), [groups]);
   const q = query.trim().toLowerCase();
   const visible = devices.filter((d) => {
     if (groupFilter === UNGROUPED ? d.group_id : groupFilter && d.group_id !== groupFilter) return false;
+    if (tagFilter.some((t) => !d.tags.includes(t))) return false;
     if (!q) return true;
-    return `${d.name} ${d.hostname} ${d.description ?? ""} ${d.model ?? ""} ${d.serial_number ?? ""} ${d.os_version ?? ""}`
+    return `${d.name} ${d.hostname} ${d.description ?? ""} ${d.model ?? ""} ${d.serial_number ?? ""} ${d.os_version ?? ""} ${d.location ?? ""} ${d.owner ?? ""}`
       .toLowerCase().includes(q);
   });
 
@@ -888,8 +960,8 @@ export default function DevicesPage() {
   ]
     .filter((s) => !groupFilter || groupFilter === s.key)
     .map((s) => ({ ...s, devices: visible.filter((d) => (d.group_id ?? UNGROUPED) === s.key) }))
-    // 未分類と、検索で0台になったグループは出さない（空のグループは検索していないときだけ表示）
-    .filter((s) => s.devices.length || (s.group && !q));
+    // 未分類と、検索・タグで0台になったグループは出さない（空のグループは絞り込んでいないときだけ表示）
+    .filter((s) => s.devices.length || (s.group && !q && !tagFilter.length));
 
   const card = (d: Device, showGroup: boolean) => (
     <DeviceCard
@@ -900,6 +972,7 @@ export default function DevicesPage() {
       onToggle={() => toggle(d.id)} onOpen={() => navigate(`/terminal/${d.id}`)}
       onEdit={(e) => { e.stopPropagation(); setModal({ device: d }); }} onDelete={(e) => deleteDevice(d, e)}
       onShowStartup={canConfigRead ? (e) => { e.stopPropagation(); setStartupFor(d); } : undefined}
+      onTagClick={addTagFilter}
     />
   );
 
@@ -955,7 +1028,27 @@ export default function DevicesPage() {
             {groups.map((g) => <option key={g.id} value={g.id}>{g.name}（{g.device_count}）</option>)}
             <option value={UNGROUPED}>未分類（{devices.filter((d) => !d.group_id).length}）</option>
           </select>
-          <input className="dev-search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="名前・IP・モデル・S/N" aria-label="名前・IP・モデル・S/N" />
+          <input className="dev-search" value={query} onChange={(e) => setQuery(e.target.value)}
+            placeholder="名前・IP・モデル・S/N・設置場所・担当" aria-label="名前・IP・モデル・S/N・設置場所・担当" />
+          {tagCounts.length > 0 && (
+            <select className="dev-filter dev-tag-filter" value="" aria-label="タグで絞り込み"
+              onChange={(e) => { if (e.target.value) addTagFilter(e.target.value); }}>
+              <option value="">タグで絞り込み…</option>
+              {tagCounts.filter(([t]) => !tagFilter.includes(t)).map(([t, n]) => <option key={t} value={t}>{t}（{n}）</option>)}
+            </select>
+          )}
+          {tagFilter.length > 0 && (
+            <span className="tag-chips tag-filter-active" aria-label="絞り込み中のタグ">
+              {tagFilter.map((t) => (
+                <span key={t} className="tag-chip">
+                  {t}
+                  <button type="button" className="tag-chip-x" aria-label={`タグ「${t}」の絞り込みを外す`}
+                    onClick={() => setTagFilter(tagFilter.filter((x) => x !== t))}>×</button>
+                </span>
+              ))}
+              {tagFilter.length > 1 && <span className="topo-muted topo-small">（すべてを持つ機器）</span>}
+            </span>
+          )}
           <span className="topo-muted topo-small">{visible.length} / {devices.length}台</span>
           {(activeCounts.running > 0 || activeCounts.waiting > 0) && (
             <span className="collect-summary" role="status">

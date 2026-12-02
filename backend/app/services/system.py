@@ -12,10 +12,12 @@
   schedule : 有効なスケジュールと、最後に実行した時刻（表示のみ）
   collect  : SYSTEM_STALE_DAYS 日以上収集できていない有効な機器
   mail     : メール送信の設定と最後の送信の結果（有効にしていなければ unknown）
-  notes    : 通信の設定の注意（#30・#32）。メールサーバーの暗号化なしのパスワード・証明書の未検証、外部 Git の http:// は warn。
-             宛先のドメインの制限なしは ok のまま文だけ（既定の設定なので）。画面に出すだけで、通知はしない
+  notes    : 通信の設定の注意（#30・#32・#39）。メールサーバーの暗号化なしのパスワード・証明書の未検証、外部 Git の http://、
+             利用者の作成後も残っている ADMIN_PASSWORD は warn。宛先のドメインの制限なし・Redis の認証なしは ok のまま文だけ
+             （既定の設定なので）。画面に出すだけで、通知はしない
   disk     : コンフィグ履歴・ターミナルの記録の保存先の空き
-  cert     : HTTPS の証明書の期限
+  cert     : HTTPS の証明書の期限。届かないときに PUBLIC_URL が https:// なら warn（証明書を読めず HTTP で動いている可能性。
+             画面に出すだけで通知しない＝SILENT_ITEMS）
   backup   : 定期バックアップ（scripts/backup.sh）の結果。backup.sh が backend コンテナの
              app.tools.backup_report を呼んで Redis に書いた記録を読む。記録が無い環境（バックアップを
              使っていない・開発環境）では unknown にして、警告も通知もしない
@@ -72,6 +74,9 @@ RANK = {"unknown": 0, "ok": 0, "warn": 1, "error": 2}
 # 通知する項目（db は、止まっていると通知先も読めないため対象外）
 ALERT_KEYS = ("redis", "worker", "beat", "collect", "disk", "cert", "backup", "git_export", "images", "mail")
 GRACE_KEYS = ("redis", "worker", "beat")  # 一時的な停止では通知しない項目
+# 画面に出すだけで通知しない注意（ALERT_KEYS の項目の中でも）。https_down: PUBLIC_URL は https:// なのに HTTPS に届かない
+# （外部の装置で HTTPS を終端している構成・frontend の再起動と重なったときにも出るので、通知はしない。期限の通知は今までどおり）
+SILENT_ITEMS = {"https_down"}
 
 
 @dataclass
@@ -221,6 +226,15 @@ async def check_cert(now: datetime) -> Component:
     try:
         expires = await asyncio.to_thread(fetch_cert_expiry, host or endpoint, int(port) if host else 443)
     except Exception:  # noqa: BLE001 - HTTPS を使っていない環境では接続できない
+        if settings.PUBLIC_URL.strip().lower().startswith("https://"):
+            # 利用者が開く URL は https:// なのに、frontend の HTTPS に届かない: 証明書を読み込めず、nginx が HTTP だけで
+            # 起動している可能性（.env の HTTPS_REQUIRED=false のとき。true なら frontend は起動に失敗する）
+            return Component("cert", label, "warn",
+                             "PUBLIC_URL は https:// ですが、HTTPS で応答がありません。証明書を読み込めず HTTP だけで"
+                             "動いている可能性があります（frontend のログの「証明書を読み込めません」を確かめ、"
+                             "scripts/import_cert.sh で取り込み直してください）。外部の装置で HTTPS を終端している場合は、"
+                             "SYSTEM_CERT_ENDPOINT を空にするとこの確認を止められます", {"public_url_https": True},
+                             items=["https_down"])
         return Component("cert", label, "unknown", "HTTPS が無効か、証明書を確認できません")
     days = (expires - now).days
     detail = {"expires_at": expires.isoformat(), "days_left": days}
@@ -325,6 +339,12 @@ async def check_backup(now: datetime, redis_ok: bool = True) -> Component:
         return Component("backup", label, "warn",
                          f"サーバー内には保存しましたが、{'と'.join(failed)}に失敗しました" + (f": {msg}" if msg else ""),
                          detail, items=[f"offsite:{at}"])
+    if last.get("passphrase_weak"):
+        # パスフレーズのファイルをほかの人が読める・所有者が違う（backup.sh が確かめて伝える。バックアップは止めない。#39 の 8）
+        return Component("backup", label, "warn",
+                         "暗号化のパスフレーズのファイル（BACKUP_ENCRYPT_PASSPHRASE_FILE）を root 以外が読める・書き換えられる"
+                         "可能性があります（sudo chown root:root <ファイル> && sudo chmod 600 <ファイル>）。バックアップ自体は"
+                         "成功しています", detail, items=["passphrase"])
     if last.get("encrypted") is False and (last.get("copy"), last.get("post")) != ("none", "none"):
         # 外部へ出すのに暗号化していない: 1 つ漏れれば .env の鍵で全機器のパスワードを復号できる（#15）
         return Component("backup", label, "warn",
@@ -493,13 +513,60 @@ async def check_notes(db: AsyncSession) -> Component:
     if git_export.enabled() and git_export.plain_http(settings.GIT_EXPORT_URL):
         danger.append("外部 Git: GIT_EXPORT_URL が http:// です（トークンとコンフィグが暗号化されずに流れます）。"
                       "https:// か SSH の URL にしてください")
+    admin_pw = await admin_password_state(db)
+    if admin_pw == ADMIN_PW_SAME:
+        # 初期管理者が、まだ .env（とコンテナの環境変数）に平文で残っているパスワードのまま（#39 の 7）
+        danger.append(f"初期管理者（{settings.ADMIN_USERNAME}）のパスワードが、まだ .env の ADMIN_PASSWORD のままです。"
+                      "ログインしてパスワードを変更してください（変更し、新しいパスワードを控えたあとは、"
+                      ".env の ADMIN_PASSWORD の行を消してかまいません）")
     info = ["宛先のドメインを制限していません（管理 → 通知設定 → メールサーバーで設定できます）"] \
         if cfg.enabled and not cfg.allowed_domains else []
+    if admin_pw == ADMIN_PW_LEFT:
+        # 残っていても使われない（利用者は作成済みで、初期管理者のパスワードは変わっている）。害は小さいので正常のまま文だけ
+        info.append(".env に ADMIN_PASSWORD が残っています。使われていないので、消してかまいません")
+    if not settings.REDIS_PASSWORD:
+        # 内部のネットワークだけなので正常のまま文だけ（既存の環境で恒常的な注意にしない）
+        info.append("Redis に認証を設定していません（.env の REDIS_PASSWORD。README「Redis の認証」）")
     if danger:
         return Component(key, label, "warn", "。".join(danger + info), {"notes": danger, "info": info}, items=danger)
     if info:
-        return Component(key, label, "ok", info[0], {"notes": [], "info": info})
+        return Component(key, label, "ok", "。".join(info), {"notes": [], "info": info})
     return Component(key, label, "ok", "注意する設定はありません")
+
+
+ADMIN_PW_SAME = "same"  # 初期管理者が、まだ ADMIN_PASSWORD のまま
+ADMIN_PW_LEFT = "left"  # ADMIN_PASSWORD は残っているが使われていない（変更済み・その利用者がいない・無効）
+ADMIN_PW_CACHE_SEC = 600  # 照合（bcrypt。重い）の結果を覚える時間
+_admin_pw_cache: dict = {}  # {"key": (利用者の id, パスワードの指紋), "at": 時刻（monotonic）, "state": 結果}。値は持たない
+
+
+async def admin_password_state(db: AsyncSession) -> str | None:
+    """.env の ADMIN_PASSWORD の扱い。None = 設定なし・利用者がまだいない（これから使う）/ ADMIN_PW_SAME / ADMIN_PW_LEFT。
+
+    ADMIN_USERNAME の利用者の今のパスワードと照合する。照合は重いのでスレッドで行い、結果は、その利用者のパスワードの
+    指紋（pwv）が変わるまで、または ADMIN_PW_CACHE_SEC 秒覚える（システム状態の読み込み・watchdog のたびに照合しない）。
+    照合の結果・値はログ・応答に出さない（応答は上の状態の文だけ）
+    """
+    import time
+
+    from app.core import security
+    from app.models.user import User
+
+    password = settings.ADMIN_PASSWORD
+    if not password:
+        return None
+    user = (await db.execute(select(User).where(User.username == settings.ADMIN_USERNAME))).scalar_one_or_none()
+    if user is None or not user.is_active:
+        has_users = bool((await db.execute(select(func.count()).select_from(User))).scalar_one())
+        return ADMIN_PW_LEFT if has_users else None
+    key = (user.id, security.password_fingerprint(user.hashed_password))
+    now = time.monotonic()
+    if _admin_pw_cache.get("key") == key and now - _admin_pw_cache.get("at", -1e9) < ADMIN_PW_CACHE_SEC:
+        return _admin_pw_cache["state"]
+    same = await asyncio.to_thread(security.verify_password, password, user.hashed_password)
+    state = ADMIN_PW_SAME if same else ADMIN_PW_LEFT
+    _admin_pw_cache.update(key=key, at=now, state=state)
+    return state
 
 
 async def check_accounts(db: AsyncSession, now: datetime) -> Component:
@@ -681,7 +748,7 @@ class Watchdog:
         state = await self._load()
         sent: list[tuple[str, str]] = []
         for c in components:
-            if c.key not in ALERT_KEYS or c.status == "unknown":
+            if c.key not in ALERT_KEYS or c.status == "unknown" or (c.items and set(c.items) <= SILENT_ITEMS):
                 continue
             prev = state.get(c.key) or {"status": "ok", "items": []}
             if c.status == "ok":

@@ -1,9 +1,26 @@
+import re
 from typing import Literal
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _WEAK_SECRETS = {"change-me-in-production", "changeme", "secret", "your_jwt_secret_key_here"}
+# REDIS_PASSWORD に使える文字（URL の userinfo にそのまま書ける、予約されていない文字だけ）
+_REDIS_PASSWORD_RE = re.compile(r"[A-Za-z0-9._~-]+")
+
+
+def redis_url_with_password(url: str, password: str) -> str:
+    """REDIS_URL に REDIS_PASSWORD を入れる（redis://:パスワード@ホスト…）。
+
+    パスワードが空・URL に既に認証情報（@ の前）がある・redis:// / rediss:// でないときは、URL をそのまま返す
+    """
+    if not password:
+        return url
+    parts = urlsplit(url)
+    if parts.scheme not in ("redis", "rediss") or "@" in parts.netloc:
+        return url
+    return urlunsplit(parts._replace(netloc=f":{password}@{parts.netloc}"))
 
 
 def split_keys(value: str) -> list[str]:
@@ -42,6 +59,10 @@ class Settings(BaseSettings):
     # 変更の確認（未確認の変更の一覧・ダッシュボードの「未確認の変更」で数える期間。日数）
     CHANGE_REVIEW_DAYS: int = Field(default=30, ge=1, le=365)
 
+    # worker・beat の起動時に、backend が DB のマイグレーションを適用し終えるのを待つ上限（秒。app/tools/wait_for_db.py）。
+    # 過ぎたら警告を出してそのまま起動する。0 で待たない
+    STARTUP_DB_WAIT_SEC: int = Field(default=180, ge=0, le=3600)
+
     # --- 認証 ---
     # 必須。デフォルト値は持たせない（未設定・弱い値なら起動時にエラー）
     SECRET_KEY: str
@@ -54,6 +75,12 @@ class Settings(BaseSettings):
     ADMIN_USERNAME: str = "admin"
     # 未設定の場合はランダムなパスワードを生成し、起動ログに一度だけ出力する
     ADMIN_PASSWORD: str | None = None
+    # 初期管理者に、最初のログインでのパスワードの変更を求める（users.must_change_password）。テスト（backend・画面）だけが
+    # false にする。本番の compose はこの値を渡さないので、.env に書いても変わらない
+    ADMIN_MUST_CHANGE_PASSWORD: bool = True
+    # Redis の認証（REDIS_PASSWORD）。空なら認証なし（今までどおり）。設定すると redis のコンテナが --requirepass で起動し、
+    # アプリは REDIS_URL に認証情報を入れて接続する（redis_url）。URL にそのまま入れるので、使える文字は英数字と - . _ ~ だけ
+    REDIS_PASSWORD: str = ""
 
     # --- 機器パスワードの暗号化（Fernetキー）---
     DEVICE_ENCRYPTION_KEY: str
@@ -92,6 +119,9 @@ class Settings(BaseSettings):
     NOTIFY_FAILURE_BATCH_SEC: int = Field(default=60, ge=0, le=3600)
     SYSTEM_ALERT_AFTER_MIN: int = Field(default=10, ge=0)  # worker・スケジューラー・Redis の停止がこの分数続いたら通知
     SYSTEM_STALE_DAYS: int = Field(default=7, ge=0)  # この日数以上収集できていない有効な機器を警告（0 で確認しない）
+    # 外部の監視システム向けの出力 GET /api/metrics（Prometheus 形式）。既定は無効。有効にするときは専用のトークンも設定する
+    METRICS_ENABLED: bool = False
+    METRICS_TOKEN: str = ""  # Authorization: Bearer で渡す専用の値（ログイン用・利用者の API トークンとは別。24 文字以上）
     SYSTEM_CERT_ENDPOINT: str = "frontend:443"  # 期限を確認する HTTPS の接続先（空で確認しない）
     # バックアップ（scripts/backup.sh）の最後の成功からこの時間を過ぎたら警告（0 で確認しない。BACKUP_* のほかの値は
     # ホストの backup.sh だけが .env から読むので、ここには無い）
@@ -149,6 +179,9 @@ class Settings(BaseSettings):
     # コンフィグ検索の同時実行数（スレッドプールをログインなどのために残す）
     SEARCH_MAX_PER_USER: int = Field(default=2, ge=1, le=20)  # ユーザーごと
     SEARCH_MAX_CONCURRENT: int = Field(default=4, ge=1, le=30)  # 全体
+    # コンフィグのまとめて保存（ZIP）の同時実行数（全体。1 人あたりは 1 件）と、展開後の合計の大きさの上限（MB）
+    CONFIG_EXPORT_MAX_CONCURRENT: int = Field(default=2, ge=1, le=10)
+    CONFIG_EXPORT_MAX_MB: int = Field(default=500, ge=1, le=10240)
     # コンテナのイメージがこの日数より前に作られたものなら「システム状態」で注意（setup.sh で取り直していない。0 で確認しない）
     IMAGE_STALE_DAYS: int = Field(default=60, ge=0, le=3650)
     # 有効なアカウントが、最後のログイン（無ければ作成）からこの日数を過ぎたら「未使用」の印を出す
@@ -205,12 +238,34 @@ class Settings(BaseSettings):
         # docker-compose で ${ADMIN_PASSWORD:-} のように空文字が渡された場合は未設定扱い
         return v or None
 
+    @field_validator("REDIS_PASSWORD")
+    @classmethod
+    def _check_redis_password(cls, v: str) -> str:
+        # 値はエラーに出さない（hide_input_in_errors。文にも入れない）
+        if v and not _REDIS_PASSWORD_RE.fullmatch(v):
+            raise ValueError("REDIS_PASSWORD に使える文字は英数字と - . _ ~ だけです（URL に入れるため）。"
+                             "setup.sh が作る値は英数字だけです")
+        return v
+
+    @property
+    def redis_url(self) -> str:
+        """アプリが使う Redis の URL（REDIS_PASSWORD があり、REDIS_URL に認証情報が無ければ入れる）。
+
+        ログ・画面・エラーの文には出さないこと（パスワードを含む）
+        """
+        return redis_url_with_password(self.REDIS_URL, self.REDIS_PASSWORD)
+
     @field_validator("IDLE_TIMEOUT_MIN")
     @classmethod
     def _check_idle_timeout(cls, v: int) -> int:
         if v < 0 or v == 1:
             raise ValueError("IDLE_TIMEOUT_MIN は 0（無効）か、2 以上の分数にしてください（切れる 1 分前に予告するため）")
         return v
+
+    @field_validator("METRICS_TOKEN")
+    @classmethod
+    def _strip_metrics_token(cls, v: str) -> str:
+        return v.strip()
 
     @field_validator("SECRET_KEY")
     @classmethod

@@ -15,8 +15,10 @@ from app.models.device import (
     CredentialProfile,
     Device,
     DeviceGroup,
+    DeviceTag,
     JumpHost,
     Schedule,
+    Tag,
 )
 from app.models.ignore_rule import ConfigIgnoreRule
 from app.models.mail import MailServer
@@ -47,6 +49,7 @@ __all__ = [
     "CredentialProfile",
     "Device",
     "DeviceGroup",
+    "DeviceTag",
     "EolDate",
     "FwHitStatus",
     "FwRuleHit",
@@ -62,6 +65,7 @@ __all__ = [
     "ReportSend",
     "Schedule",
     "SnmpSetting",
+    "Tag",
     "TerminalSession",
     "TopologyMap",
     "User",

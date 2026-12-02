@@ -3,6 +3,10 @@
 x-backend-env: &backend-env
   DATABASE_URL: postgresql+asyncpg://netconfig:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD を .env に設定してください}@db:5432/netconfig
   REDIS_URL: redis://redis:6379/0
+  # Redis の認証（空なら認証なし＝今までどおり）。アプリが REDIS_URL に入れて使う（app/core/config.py の redis_url）
+  REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+  # worker・beat の起動時に、backend が DB のマイグレーションを適用し終えるのを待つ上限（秒。過ぎたら警告してそのまま起動）
+  STARTUP_DB_WAIT_SEC: ${STARTUP_DB_WAIT_SEC:-180}
   GIT_REPO_PATH: /app/configs
   SSH_KNOWN_HOSTS: /data/ssh/known_hosts
   SECRET_KEY: ${SECRET_KEY:?SECRET_KEY を .env に設定してください}
@@ -60,9 +64,13 @@ x-backend-env: &backend-env
   SYSTEM_CERT_ENDPOINT: ${SYSTEM_CERT_ENDPOINT:-frontend:443}
   BACKUP_STALE_HOURS: ${BACKUP_STALE_HOURS:-36}
   IMAGE_STALE_DAYS: ${IMAGE_STALE_DAYS:-60}
+  METRICS_ENABLED: ${METRICS_ENABLED:-false}
+  METRICS_TOKEN: ${METRICS_TOKEN:-}
   USER_INACTIVE_DAYS: ${USER_INACTIVE_DAYS:-90}
   SEARCH_MAX_PER_USER: ${SEARCH_MAX_PER_USER:-2}
   SEARCH_MAX_CONCURRENT: ${SEARCH_MAX_CONCURRENT:-4}
+  CONFIG_EXPORT_MAX_CONCURRENT: ${CONFIG_EXPORT_MAX_CONCURRENT:-2}
+  CONFIG_EXPORT_MAX_MB: ${CONFIG_EXPORT_MAX_MB:-500}
   # 機器台帳の自動取得（収集のついでに show version などを実行）
   INVENTORY_ENABLED: ${INVENTORY_ENABLED:-true}
   STARTUP_CHECK_ENABLED: ${STARTUP_CHECK_ENABLED:-true}
@@ -128,8 +136,14 @@ services:
     image: docker.io/library/redis:7-alpine
     volumes:
       - redis_data:/data
+    # REDIS_PASSWORD（.env）があれば --requirepass で認証を有効にする。無ければ今までどおり認証なし。
+    # 値はコンテナの中のシェルで展開する（$$ は compose の変数の展開をさせない書き方。podman inspect のコマンドには値が出ない）
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command: ["sh", "-c", "if [ -n \"$$REDIS_PASSWORD\" ]; then exec docker-entrypoint.sh redis-server --requirepass \"$$REDIS_PASSWORD\"; else exec docker-entrypoint.sh redis-server; fi"]
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      # パスワードはコマンドの引数に出さず、redis-cli の環境変数 REDISCLI_AUTH で渡す（空なら渡さない）
+      test: ["CMD-SHELL", "[ -z \"$$REDIS_PASSWORD\" ] || export REDISCLI_AUTH=\"$$REDIS_PASSWORD\"; redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 5

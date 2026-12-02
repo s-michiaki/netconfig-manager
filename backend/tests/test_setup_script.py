@@ -10,7 +10,8 @@ test_os_scripts.py は lib/os.sh の関数と初回の OS 判定だけを確か�
   systemctl・curl には届かない。dnf / apt-get が「入れた」ことにしたコマンドは、導入済みの置き場に増える
 - 偽の sudo は呼び出しを記録し、本物のパス（/opt・/etc・/root・/var など。一時ディレクトリの外）を引数に持つ呼び出しは
   実行せず 99 で落とす（記録に VIOLATION が残り、テストが失敗する）
-- /root・/etc/systemd への書き込みは、setup.sh の環境変数（NCM_ENV_BACKUP_DIR・NCM_SYSTEMD_UNIT_DIR）で一時ディレクトリへ向ける
+- /root・/etc/systemd・/usr/local/libexec への書き込みは、setup.sh の環境変数（NCM_ENV_BACKUP_DIR・NCM_SYSTEMD_UNIT_DIR・
+  NCM_LIBEXEC_DIR）で一時ディレクトリへ向ける
 - sleep は偽物（起動確認の待ちを待たない）。ネットワークには出ない
 """
 import base64
@@ -107,6 +108,8 @@ for a in "$@"; do
   pre="$FAKE_ROOT/"
   b="${a//"$pre"/@R@:}"   # 一時ディレクトリの中（その下の opt・etc を含む）は、本物のパスと見分けられる形にしておく
   b="${b//"$FAKE_ROOT"/@R@}"
+  # 一時ディレクトリの中の 1 つのパスだけの引数（空白・.. を含まない）は、途中の /lib/ など（scripts/lib/os.sh）を本物と見なさない
+  if [[ "$a" == "$FAKE_ROOT/"* && "$a" != *[[:space:]]* && "$a" != *..* ]]; then b="@R@:inside"; fi
   case "$b" in
     *"/etc/"*|*"/opt/"*|*"/root/"*|*"/var/"*|*"/usr/"*|*"/run/"*|*"/sys/"*|*"/home/"*|*"/mnt/"*|*"/lib/"*|*"/boot/"*|*"/srv/"*|/etc|/opt|/root|/var|/usr|/run|/sys|*=/etc|*=/opt|*=/root|*=/var|*=/usr|*=/run|*=/sys)
       echo "VIOLATION sudo $*" >> "$FAKE_LOG"
@@ -189,6 +192,7 @@ class Box:
         self.workdir = tmp / "work"
         self.backup_dir = tmp / "rootbackup"
         self.units = tmp / "systemd"
+        self.libexec = tmp / "libexec" / "netconfig-manager"  # 定期バックアップが実行する root 所有の写しの置き場
         self.dropin = tmp / "dropin"
         for d in (self.installed, self.stubs, self.realbin, self.workdir, self.units, self.tmp / "tmp"):
             d.mkdir(parents=True, exist_ok=True)
@@ -239,7 +243,7 @@ class Box:
             FAKE_STUB_SRC=str(self.tmp / "stub-src"), FAKE_REPO_SRC=str(self.src),
             FAKE_REAL_INSTALL=real_command("install"), FAKE_REAL_RM=real_command("rm"),
             NCM_OS_RELEASE_FILE=str(self.release_file), NCM_ENV_BACKUP_DIR=str(self.backup_dir),
-            NCM_SYSTEMD_UNIT_DIR=str(self.units), NCM_SYSTEMD_DROPIN_DIR=str(self.dropin),
+            NCM_SYSTEMD_UNIT_DIR=str(self.units), NCM_SYSTEMD_DROPIN_DIR=str(self.dropin), NCM_LIBEXEC_DIR=str(self.libexec),
             FAKE_RESTART_UNIT="1",
         )
         base.update(extra)
@@ -370,8 +374,17 @@ def test_first_install_flow(box):
     assert "systemctl enable --now netconfig-backup.timer" in calls
     assert "[INFO] Pulling" in r.stdout and "✅ 完了" in r.stdout
     assert "FAKE" not in r.stdout
-    # 定期バックアップのユニットは、差し替えた置き場にだけ書く
-    assert f"ExecStart=/bin/bash {box.install}/scripts/backup.sh" in (box.units / "netconfig-backup.service").read_text()
+    # 定期バックアップのユニットは、差し替えた置き場にだけ書く。実行するのは root 所有の写し（#39 の 3）
+    unit = (box.units / "netconfig-backup.service").read_text()
+    assert f"ExecStart=/bin/bash {box.libexec}/backup.sh" in unit and f'Environment="INSTALL_DIR={box.install}"' in unit
+    assert (box.libexec / "backup.sh").read_bytes() == (box.install / "scripts" / "backup.sh").read_bytes()
+    assert (box.libexec / "lib" / "os.sh").read_bytes() == (box.install / "scripts" / "lib" / "os.sh").read_bytes()
+    assert box.index(f"install -m 755 -o root -g root {box.install}/scripts/backup.sh {box.libexec}/backup.sh") >= 0
+    # 新規の導入: Redis の認証を作る（英数字 32 文字）。初期のパスワードは最後の案内の 1 回だけ
+    assert re.fullmatch(r"[A-Za-z0-9]{32}", kv["REDIS_PASSWORD"])
+    assert r.stdout.count(kv["ADMIN_PASSWORD"]) == 1 and kv["REDIS_PASSWORD"] not in r.stdout + r.stderr
+    assert "最初のログインでパスワードの変更を求めます" in r.stdout
+    assert not [c for c in calls if kv["ADMIN_PASSWORD"] in c or kv["REDIS_PASSWORD"] in c]  # コマンドの引数に出さない
     assert "OnCalendar=*-*-* 03:15:00" in (box.units / "netconfig-backup.timer").read_text()
 
 
@@ -853,7 +866,7 @@ def test_warns_when_test_overrides_are_set(alma):
     all_installed(alma)
     alma.env_file()
     r = alma.run()
-    for v in ("NCM_ENV_BACKUP_DIR", "NCM_SYSTEMD_UNIT_DIR", "NCM_OS_RELEASE_FILE", "NCM_SYSTEMD_DROPIN_DIR"):
+    for v in ("NCM_ENV_BACKUP_DIR", "NCM_SYSTEMD_UNIT_DIR", "NCM_LIBEXEC_DIR", "NCM_OS_RELEASE_FILE", "NCM_SYSTEMD_DROPIN_DIR"):
         assert f"[WARN] テスト用の差し替え（{v}）が設定されています" in r.stdout
     assert r.stdout.index("[WARN] テスト用の差し替え") < r.stdout.index("=== EXECUTE sudo -v")
 
@@ -863,7 +876,7 @@ def test_no_override_warning_without_overrides(alma):
     all_installed(alma)
     alma.env_file()
     r = alma.run(NCM_SYSTEMD_UNIT_DIR=None, NCM_SYSTEMD_DROPIN_DIR=None, NCM_OS_RELEASE_FILE=None, NCM_ENV_BACKUP_DIR=None,
-                 FAKE_SUDO_V_FAIL="1")
+                 NCM_LIBEXEC_DIR=None, FAKE_SUDO_V_FAIL="1")
     assert r.returncode != 0 and "テスト用の差し替え" not in r.stdout
     assert alma.calls() == ["sudo -v"]  # sudo -v の先へは進んでいない（実際の /root・/etc には触れていない）
 
@@ -1219,3 +1232,117 @@ def test_env_backup_keep_is_read_as_decimal(alma, value, kept, warn):
     assert r.returncode == 0, r.stdout + r.stderr
     assert len([p for p in d.iterdir() if re.fullmatch(r"env-\d{8}-\d{6}", p.name)]) == kept
     assert ("ENV_BACKUP_KEEP は 0 以上の整数で指定してください" in r.stdout) == warn
+
+
+# ------------------------------------------------------------------ #39 の残り（v1.71.0）
+def test_backup_unit_copy_is_refreshed_and_replaces_old_unit(alma):
+    """既存のユニット（リポジトリの中の backup.sh を呼ぶもの）は、setup.sh の再実行で写しを呼ぶものに置き換わる。
+    写しは実行のたびに作り直す（更新で backup.sh が変われば反映）。手で実行するリポジトリの中の backup.sh はそのまま"""
+    all_installed(alma)
+    alma.env_file()
+    alma.units.mkdir(exist_ok=True)
+    (alma.units / "netconfig-backup.service").write_text(
+        f"[Service]\nType=oneshot\nExecStart=/bin/bash {alma.install}/scripts/backup.sh\n")
+    r = alma.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    unit = (alma.units / "netconfig-backup.service").read_text()
+    assert f"{alma.install}/scripts/backup.sh" not in unit and f"ExecStart=/bin/bash {alma.libexec}/backup.sh" in unit
+    assert (alma.libexec / "backup.sh").stat().st_mode & 0o777 == 0o755
+    assert (alma.libexec / "lib" / "os.sh").stat().st_mode & 0o777 == 0o644
+    # 更新で backup.sh が変わる → 次の setup.sh で写しも変わる
+    with open(alma.install / "scripts" / "backup.sh", "a") as f:
+        f.write("# 更新された\n")
+    r = alma.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (alma.libexec / "backup.sh").read_text().endswith("# 更新された\n")
+    assert_safe(alma)
+
+
+def test_backup_copy_is_skipped_when_backup_is_off(alma):
+    all_installed(alma)
+    alma.env_file(OLD_ENV + "BACKUP_ON_CALENDAR=off\n")
+    r = alma.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not alma.libexec.exists() and "定期バックアップは無効です" in r.stdout
+
+
+def test_update_does_not_add_redis_password_and_shows_notices(box):
+    """既存の環境: REDIS_PASSWORD は勝手に足さない（.env は今までどおり変えない）。残っている ADMIN_PASSWORD は案内だけ"""
+    all_installed(box)
+    env_file = box.env_file()
+    r = box.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert env_file.read_text() == OLD_ENV
+    assert "Redis の認証は未設定です（今までどおり認証なし）" in r.stdout and "--reconfigure" in r.stdout
+    assert ".env に ADMIN_PASSWORD（初期管理者の最初のパスワード）が残っています" in r.stdout
+    assert "新しいパスワードを控えてから" in r.stdout
+    assert "admin-password-1" not in r.stdout
+    assert_safe(box)
+    # ADMIN_PASSWORD が空・REDIS_PASSWORD があれば、どちらの案内も出さない
+    box.env_file(OLD_ENV.replace("ADMIN_PASSWORD=admin-password-1", "ADMIN_PASSWORD=") + "REDIS_PASSWORD=abc123\n")
+    r = box.run()
+    assert r.returncode == 0 and "Redis の認証は未設定" not in r.stdout and "ADMIN_PASSWORD（初期管理者" not in r.stdout
+
+
+@pytest.mark.parametrize("bad", ["p@ss", '"pa ss"', "pa:ss"])
+def test_update_stops_before_changes_with_bad_redis_password(alma, bad):
+    """REDIS_PASSWORD に使えない文字（手で書いた値）: コンテナを作り直す前（.env・パッケージ・コンテナを変える前）に止める。値は出さない"""
+    all_installed(alma)
+    env_file = alma.env_file(OLD_ENV + f"REDIS_PASSWORD={bad}\n")
+    before = env_file.read_bytes()
+    r = alma.run()
+    assert r.returncode == 1 and "REDIS_PASSWORD に使えない文字があります" in r.stdout
+    assert bad.strip('"') not in r.stdout + r.stderr
+    assert env_file.read_bytes() == before and alma.count("podman") == 0 and alma.count("sudo podman") == 0
+    assert not list(alma.backup_dir.glob("env-*")) if alma.backup_dir.exists() else True
+    assert_safe(alma)
+
+
+def test_reconfigure_replaces_empty_crlf_redis_line(alma):
+    """CRLF の .env の空の REDIS_PASSWORD=\\r の行も、空の行として除いてから足す（行が 2 つにならない。ほかの行は変えない）"""
+    all_installed(alma)
+    env_file = alma.env_file(OLD_ENV.replace("\n", "\r\n") + "REDIS_PASSWORD=\r\n")
+    r = alma.run(["--reconfigure"], stdin="\n\n\n\ny\n")
+    assert r.returncode == 0, r.stdout + r.stderr
+    text = env_file.read_bytes().decode()
+    assert len(re.findall(r"^REDIS_PASSWORD=", text, re.M)) == 1
+    assert re.search(r"^REDIS_PASSWORD=[A-Za-z0-9]{32}$", text, re.M)
+    assert "POSTGRES_PASSWORD=pgpass\r\n" in text  # 既存の行（CRLF）はそのまま
+
+
+@pytest.mark.parametrize("answer, added", [("y", True), ("n", False), ("", False)])
+def test_reconfigure_asks_to_enable_redis_auth(alma, answer, added):
+    all_installed(alma)
+    env_file = alma.env_file(OLD_ENV + "REDIS_PASSWORD=\n")
+    # INSTALL_DIR・IP・HTTP_PORT・HTTPS_PORT は Enter、最後に Redis の質問
+    r = alma.run(["--reconfigure"], stdin="\n\n\n\n" + answer + "\n")
+    assert r.returncode == 0, r.stdout + r.stderr
+    text = env_file.read_text()
+    vals = re.findall(r"^REDIS_PASSWORD=(.*)$", text, re.M)
+    if added:
+        assert len(vals) == 1 and re.fullmatch(r"[A-Za-z0-9]{32}", vals[0]) and vals[0] not in r.stdout
+        assert "Redis の認証を有効にします" in r.stdout
+        assert not [c for c in alma.calls() if vals[0] in c]  # sudo のコマンドラインに値を出さない
+        assert alma.index("podman-compose -f docker-compose.prod.yml up -d --force-recreate") >= 0
+    else:
+        assert vals == [""] and "Redis の認証は未設定です" in r.stdout
+    assert_safe(alma)
+
+
+def test_https_required_hint(alma):
+    """HTTPS で動いているのに HTTPS_REQUIRED が true でなければ、勧める（.env は書き換えない）"""
+    all_installed(alma)
+    env_file = alma.env_file()
+    (alma.install / "certs").mkdir()
+    (alma.install / "certs" / "server.crt").write_text("crt")
+    (alma.install / "certs" / "server.key").write_text("key")
+    r = alma.run()
+    assert r.returncode == 0 and "HTTPS_REQUIRED=true を書いて" in r.stdout
+    assert "HTTPS_REQUIRED" not in env_file.read_text()
+    alma.env_file(OLD_ENV + 'HTTPS_REQUIRED="TRUE"\n')
+    r = alma.run()
+    assert r.returncode == 0 and "HTTPS_REQUIRED=true を書いて" not in r.stdout
+    # 証明書が無い（HTTP で動かしている）なら勧めない
+    (alma.install / "certs" / "server.crt").unlink()
+    r = alma.run()
+    assert r.returncode == 0 and "HTTPS_REQUIRED" not in r.stdout

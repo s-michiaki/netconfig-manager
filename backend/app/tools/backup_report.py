@@ -34,6 +34,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     r.add_argument("--post", choices=OFFSITE, default="none")
     r.add_argument("--encrypted", choices=("yes", "no", ""), default="")  # 空 = 古い backup.sh（不明）
     r.add_argument("--message", default="")
+    # 暗号化のパスフレーズのファイルが root（実行者）だけが読める形でない（backup.sh が確かめる。弱いときだけ付ける）
+    r.add_argument("--passphrase-weak", action="store_true")
     s = sub.add_parser("schedule", help="定期バックアップ（systemd タイマー）の登録状況")
     s.add_argument("state", choices=("on", "off"))
     s.add_argument("--calendar", default="")
@@ -61,6 +63,8 @@ async def report_result(args: argparse.Namespace) -> str:
               "seconds": args.seconds, "dir": args.dir[:500], "copy": args.copy, "copy_dir": args.copy_dir[:500],
               "post": args.post, "message": args.message[:500],
               "encrypted": {"yes": True, "no": False}.get(args.encrypted)}
+    if args.passphrase_weak:
+        result["passphrase_weak"] = True
     await system.record_backup_result(result)
     event, text = describe(result)
     async with AsyncSessionLocal() as db:

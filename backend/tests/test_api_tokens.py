@@ -37,6 +37,8 @@ T, S, P = "token", "session", "public"
 ROUTES = {
     # /docs・/openapi.json・/redoc は既定（DOCS_ENABLED=false）では無い（tests/test_api_docs.py）
     "GET /api/health": P,
+    # 外部の監視システム向け（専用の METRICS_TOKEN で認証。ログインの JWT・利用者の API トークンでは 401。tests/test_metrics.py）
+    "GET /api/metrics": P,
     # 認証・自分のアカウント
     "POST /api/auth/token": P,
     "POST /api/auth/mfa/verify": P,
@@ -61,6 +63,7 @@ ROUTES = {
     "GET /api/devices/defaults": T,
     "GET /api/devices/collect-status": T,
     "GET /api/devices/platforms": T,
+    "GET /api/devices/tags": T,
     "POST /api/devices/collect/all": T,
     "GET /api/devices/{device_id}": T,
     "GET /api/devices/{device_id}/startup-diff": T,
@@ -92,6 +95,7 @@ ROUTES = {
     "GET /api/configs/{device_id}/content/{commit_hash}": T,
     "GET /api/configs/{device_id}/download/{commit_hash}": T,
     "POST /api/configs/search": T,
+    "POST /api/configs/export": T,
     "POST /api/configs/search/export": T,
     "PUT /api/configs/{device_id}/comments/{commit_hash}": T,
     "DELETE /api/configs/{device_id}/comments/{commit_hash}": T,
@@ -150,6 +154,7 @@ ROUTES = {
     "GET /api/audit/actions": T,
     "GET /api/audit/logs": T,
     "GET /api/audit/logs/export": T,
+    "GET /api/audit/logs/{log_id}": T,
     "GET /api/audit/terminal-sessions": T,
     "GET /api/audit/terminal-sessions/export": T,
     "GET /api/audit/terminal-sessions/{session_id}/recording": S,

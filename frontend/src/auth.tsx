@@ -1,5 +1,5 @@
 import { createContext, ReactNode, useCallback, useContext, useEffect, useState } from "react";
-import { api } from "./api/client";
+import { api, PASSWORD_CHANGE_EVENT } from "./api/client";
 
 /** backend/app/core/permissions.py の Perm と対応 */
 export const PERM = {
@@ -42,6 +42,8 @@ export interface Me {
   mfa_enabled?: boolean;
   /** 無操作でログアウトするまでの分（.env の IDLE_TIMEOUT_MIN。0 は無効） */
   idle_timeout_min?: number;
+  /** 最初のログインのため、パスワードの変更が必要（true の間は変更の画面だけを出す） */
+  must_change_password?: boolean;
 }
 
 interface AuthState {
@@ -67,6 +69,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     reload();
+  }, [reload]);
+
+  // サーバーが「パスワードの変更が必要」で断ったら（ほかのタブで管理者が印を付けた、など）、利用者の情報を読み直して変更の画面へ
+  useEffect(() => {
+    const onRequired = () => { reload(); };
+    window.addEventListener(PASSWORD_CHANGE_EVENT, onRequired);
+    return () => window.removeEventListener(PASSWORD_CHANGE_EVENT, onRequired);
   }, [reload]);
 
   if (!me) {

@@ -6,6 +6,7 @@ import { downloadFile } from "../components/CsvButton";
 import BaselineModal, { BaselineBadge, driftOf, isUnknown, type Baseline } from "../components/BaselineModal";
 import ReviewModal, { ReviewBadge, type Review } from "../components/ReviewModal";
 import HelpLink from "../components/HelpLink";
+import ConfigExportModal from "../components/ConfigExportModal";
 
 interface Device { id: string; name: string; group_name: string | null; }
 /** 世代へのコメント（作業内容のメモ） */
@@ -181,6 +182,7 @@ export default function HistoryPage() {
   const [view, setView] = useState<"diff" | "content">("diff");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState("");
+  const [exporting, setExporting] = useState(false);
 
   useEffect(() => {
     api.get("/devices/").then((r) => setDevices(r.data)).catch((e) => setError(errorMessage(e)));
@@ -382,8 +384,11 @@ export default function HistoryPage() {
         <div style={{ display: "flex", gap: 8 }}>
           <DeviceSelect devices={devices} groupOrder={groupOrder} value={selectedDevice} onChange={setSelectedDevice}
             placeholder="デバイスを選択..." style={{ width: 200 }} />
+          <button className="btn" title="最新のコンフィグを機器ごとに 1 ファイルにして、ZIP でまとめて保存します（監査ログに残ります）"
+            onClick={() => setExporting(true)}>まとめて保存（ZIP）</button>
         </div>
       </div>
+      {exporting && <ConfigExportModal devices={devices} onClose={() => setExporting(false)} />}
 
       <div className="page-body" style={{ display: "flex", gap: 16, height: "100%", paddingBottom: 0 }}>
         {/* 左: コミット一覧 */}

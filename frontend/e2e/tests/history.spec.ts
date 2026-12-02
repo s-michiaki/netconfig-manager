@@ -89,6 +89,6 @@ test("日本語の機器名のファイル名で保存できる", async ({ page 
   await login(page, USERS.viewer);
   await page.goto("/history");
   await page.locator(".page-header select").selectOption({ label: "SW-3F" });
-  const [dl] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "保存" }).first().click()]);
+  const [dl] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "保存", exact: true }).first().click()]);
   expect(dl.suggestedFilename()).toBe("東京-SW_20261115-093000_a1b2c3d4.txt");
 });

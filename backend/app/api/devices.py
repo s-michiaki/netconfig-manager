@@ -11,12 +11,14 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    field_validator,
     model_validator,
 )
 from redis.exceptions import RedisError
 from sqlalchemy import delete, func, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.api.credential_profiles import key_info
 from app.api.deps import require
@@ -41,10 +43,19 @@ from app.models.device import (
     CredentialProfile,
     Device,
     DeviceGroup,
+    DeviceTag,
     JumpHost,
 )
 from app.models.vuln import VulnMatch
-from app.services import collect_state, device_import, inventory, login_limit, profile_access, startup_check
+from app.services import (
+    collect_state,
+    device_import,
+    device_tags,
+    inventory,
+    login_limit,
+    profile_access,
+    startup_check,
+)
 from app.services.audit import Audit, changed_fields, get_audit
 from app.services.compliance import lock_result_writes
 from app.services.config_service import PLATFORMS
@@ -80,7 +91,38 @@ PrivateKey = Annotated[str, StringConstraints(max_length=MAX_PRIVATE_KEY_LENGTH)
 ReadTimeoutSec = Annotated[int, Field(ge=10, le=600)]
 
 
-class DeviceCreate(BaseModel):
+def _blank_to_none(v):
+    """前後の空白を取り、空なら null にする（設置場所・担当）"""
+    if isinstance(v, str):
+        v = v.strip()
+        return v or None
+    return v
+
+
+def _check_tags(v: list[str] | None) -> list[str] | None:
+    return None if v is None else device_tags.normalize_tags(v)
+
+
+class _AttributeFields(BaseModel):
+    """設置場所・担当・タグ（どれも任意）。作成・更新で共通の検証"""
+
+    location: Annotated[str | None, Field(max_length=200)] = None  # 設置場所。例: 本社 3F サーバー室 ラック A-12
+    owner: Annotated[str | None, Field(max_length=100)] = None  # 担当（部署・チームなどの自由な文字。利用者とはひもづけない）
+    # タグ。更新では、未指定なら変更しない・[] なら全部外す
+    tags: Annotated[list[str] | None, Field(max_length=device_tags.MAX_TAGS_PER_INPUT)] = None
+
+    @field_validator("location", "owner", mode="before")
+    @classmethod
+    def _strip(cls, v):
+        return _blank_to_none(v)
+
+    @field_validator("tags", mode="after")
+    @classmethod
+    def _norm_tags(cls, v):
+        return _check_tags(v)
+
+
+class DeviceCreate(_AttributeFields):
     name: Name
     hostname: Host
     platform: Platform
@@ -110,7 +152,7 @@ class DeviceCreate(BaseModel):
         return self
 
 
-class DeviceUpdate(BaseModel):
+class DeviceUpdate(_AttributeFields):
     """部分更新。password / private_key / key_passphrase / enable_secret は空文字または未指定なら変更しない。
     削除したい場合は clear_password / clear_private_key / clear_enable_secret を指定する。
     credential_profile_id を指定すると機器側の認証情報は消し、null を明示してプロファイルを外すときは
@@ -159,6 +201,9 @@ class DeviceResponse(BaseModel):
     read_timeout: int | None = None
     group_id: str | None = None
     group_name: str | None = None
+    location: str | None = None
+    owner: str | None = None
+    tags: list[str] = []
     # 機器台帳（収集のときに自動で読み取る。未取得・対象外の機種は null）
     model: str | None = None
     serial_number: str | None = None
@@ -179,6 +224,7 @@ class _Refs:
     names: dict[str, str]  # 踏み台・グループ・プロファイルの id → 名前（どれも UUID なので1つの辞書にまとめる）
     profiles: dict[str, CredentialProfile]
     key_infos: dict[str, str | None] = field(default_factory=dict)  # プロファイルごとの鍵の表示（同じ鍵を何度も読まない）
+    tags: dict[str, list[str]] = field(default_factory=dict)  # 機器 id → タグ
 
 
 async def _refs(db: AsyncSession) -> _Refs:
@@ -186,7 +232,7 @@ async def _refs(db: AsyncSession) -> _Refs:
     names.update(dict((await db.execute(select(DeviceGroup.id, DeviceGroup.name))).all()))
     profiles = {p.id: p for p in (await db.execute(select(CredentialProfile))).scalars().all()}
     names.update({pid: p.name for pid, p in profiles.items()})
-    return _Refs(names, profiles)
+    return _Refs(names, profiles, tags=await device_tags.tags_by_device(db))
 
 
 def _to_response(device: Device, refs: _Refs) -> DeviceResponse:
@@ -206,6 +252,7 @@ def _to_response(device: Device, refs: _Refs) -> DeviceResponse:
     resp.jump_host_name = refs.names.get(device.jump_host_id) if device.jump_host_id else None
     resp.group_name = refs.names.get(device.group_id) if device.group_id else None
     resp.credential_profile_name = profile.name if profile is not None else None
+    resp.tags = refs.tags.get(device.id, [])
     if not startup_check.enabled_for(device.platform):
         # 無効・対象外の機種は、以前の値が残っていても出さない（古い「未保存」を出し続けない）
         resp.startup_state = resp.startup_added = resp.startup_removed = resp.startup_checked_at = None
@@ -261,12 +308,47 @@ async def _get_or_404(db: AsyncSession, device_id: str) -> Device:
     return device
 
 
+async def _flush_or_409(db: AsyncSession) -> None:
+    """機器の行を書き出す（同じ名前の機器が既にあれば 409。タグを付ける前に呼ぶ）"""
+    try:
+        await db.flush()
+    except IntegrityError as e:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="同じ名前のデバイスが既に登録されています") from e
+    except StaleDataError as e:  # 更新と削除の行き違い（更新する行がもう無い）
+        await db.rollback()
+        raise HTTPException(status_code=404, detail="Device not found") from e
+
+
+async def _refresh_or_404(db: AsyncSession, device: Device) -> None:
+    """保存後に読み直す。直後に別の操作で削除されていたら 404（更新自体は保存されたあとに消えたことになる）"""
+    device_id = device.id  # 失敗後は属性が期限切れで読めないので、先に控える
+    try:
+        await db.refresh(device)
+    except InvalidRequestError as e:
+        # 行が無くなった場合だけ 404。ほかの原因（セッションの状態の誤りなど）は元の例外のまま上げる
+        if (await db.execute(select(Device.id).where(Device.id == device_id))).first():
+            raise
+        raise HTTPException(status_code=404, detail="Device not found") from e
+
+
+async def _apply_tags(db: AsyncSession, device: Device, tags: list[str]) -> None:
+    await _flush_or_409(db)
+    try:
+        await device_tags.set_device_tags(db, device.id, tags)
+    except device_tags.TagLimitError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
 async def _commit_or_409(db: AsyncSession) -> None:
     try:
         await db.commit()
     except IntegrityError as e:
         await db.rollback()
         raise HTTPException(status_code=409, detail="同じ名前のデバイスが既に登録されています") from e
+    except StaleDataError as e:  # 更新と削除の行き違い
+        await db.rollback()
+        raise HTTPException(status_code=404, detail="Device not found") from e
 
 
 @router.get("/", response_model=list[DeviceResponse], dependencies=[Depends(require(Perm.DEVICE_READ))])
@@ -280,15 +362,17 @@ async def list_devices(db: AsyncSession = Depends(get_db)):
 async def export_devices(db: AsyncSession = Depends(get_db), audit: Audit = Depends(get_audit)):
     """機器台帳を CSV で出力する（認証情報は含めない。認証情報プロファイルは名前だけ出す）"""
     devices = (await db.execute(select(Device).order_by(Device.name))).scalars().all()
-    names = (await _refs(db)).names
+    refs = await _refs(db)
+    names, tag_map = refs.names, refs.tags
     audit("device.export", detail={"rows": len(devices)})
     await db.commit()
     header = ["名前", "ホスト / IP", "ポート", "グループ", "機種", "モデル", "シリアル番号", "OS バージョン",
               "機器側のホスト名", f"機器情報の取得日時（{settings.TIMEZONE}）", "踏み台", "認証情報プロファイル",
-              "有効", "説明"]
+              "有効", "説明", "設置場所", "担当", "タグ"]
     rows = [[d.name, d.hostname, d.port, names.get(d.group_id), PLATFORMS[d.platform].label if d.platform in PLATFORMS
              else d.platform, d.model, d.serial_number, d.os_version, d.reported_hostname, d.inventory_at,
-             names.get(d.jump_host_id), names.get(d.credential_profile_id), d.is_active, d.description]
+             names.get(d.jump_host_id), names.get(d.credential_profile_id), d.is_active, d.description,
+             d.location, d.owner, ";".join(tag_map.get(d.id, []))]
             for d in devices]
     return csv_response(header, rows, export_name("devices"))
 
@@ -302,6 +386,9 @@ async def export_devices(db: AsyncSession = Depends(get_db), audit: Audit = Depe
 async def create_device(payload: DeviceCreate, background: BackgroundTasks, db: AsyncSession = Depends(get_db),
                         audit: Audit = Depends(get_audit)):
     data = payload.model_dump()
+    tags = data.pop("tags") or []
+    if tags:
+        await device_tags.lock_tag_writes(db)  # 機器の行を書く前に取る（ロックの順序を揃える）
     data["credential_profile_id"] = data.get("credential_profile_id") or None
     profile = None
     if data["credential_profile_id"]:
@@ -326,8 +413,11 @@ async def create_device(payload: DeviceCreate, background: BackgroundTasks, db: 
     audit("device.create", target_type="device", target_id=device.id, target_name=device.name,
           detail={"hostname": device.hostname, "platform": device.platform, "port": device.port,
                   "username": device.username, "jump_host_id": device.jump_host_id, "group_id": device.group_id,
+                  **{k: v for k, v in (("location", device.location), ("owner", device.owner), ("tags", tags)) if v},
                   **({"credential_profile": profile.name, "auth": ["credential_profile"]} if profile else
                      {"auth": [k for k in ("password", "private_key") if data.get(k)]})})
+    if tags:
+        await _apply_tags(db, device, tags)
     await _commit_or_409(db)
     await db.refresh(device)
     if profile is not None:
@@ -387,11 +477,15 @@ async def import_devices(
     results = await device_import.validate(db, parsed, on_duplicate, usable)
     counts = {s: sum(r.status == s for r in results) for s in ("ok", "error", "skip")}
     created: list[Device] = []
+    tags_to_set: list[tuple[str, list[str]]] = []
     if not dry_run and counts["ok"] and (skip_errors or not counts["error"]):
+        if any(r.data and r.data.get("tags") for r in results):
+            await device_tags.lock_tag_writes(db)
         for r in results:
             if r.status != "ok" or r.data is None:
                 continue
             data = {**r.data, "private_key": None, "key_passphrase": None}
+            row_tags = data.pop("tags", None) or []
             data["enable_secret"] = data.get("enable_secret") or None
             if data.get("credential_profile_id"):
                 for f in CREDENTIAL_FIELDS:
@@ -399,16 +493,30 @@ async def import_devices(
             device = Device(id=str(uuid.uuid4()), **data)
             db.add(device)
             created.append(device)
+            if row_tags:
+                tags_to_set.append((device.id, row_tags))
             auth = ({"credential_profile": r.credential_profile, "auth": ["credential_profile"]}
                     if device.credential_profile_id else {"auth": ["password"]})
             audit("device.create", target_type="device", target_id=device.id, target_name=device.name,
                   detail={"hostname": device.hostname, "platform": device.platform, "port": device.port,
                           "username": device.username, "jump_host_id": device.jump_host_id,
-                          "group_id": device.group_id, **auth, "via": "csv"})
+                          "group_id": device.group_id, **auth, "via": "csv",
+                          **{k: v for k, v in (("location", device.location), ("owner", device.owner),
+                                               ("tags", row_tags)) if v}})
         audit("device.import", detail={"rows": len(results), "created": len(created), "skipped": counts["skip"],
                                        "errors": counts["error"], "skip_errors": skip_errors,
                                        "on_duplicate": on_duplicate, "encoding": encoding,
                                        "names": [d.name for d in created[:30]]})
+        try:
+            for device_id, row_tags in tags_to_set:
+                await device_tags.set_device_tags(db, device_id, row_tags)
+        except device_tags.TagLimitError as e:
+            await db.rollback()
+            raise HTTPException(status_code=422, detail=f"{e}。もう一度「内容を確認」からやり直してください") from e
+        except IntegrityError as e:
+            await db.rollback()
+            raise HTTPException(status_code=409, detail="ほかの操作で同じ名前の機器が登録されました。"
+                                                        "もう一度「内容を確認」からやり直してください") from e
         try:
             await db.commit()
         except IntegrityError as e:
@@ -461,6 +569,17 @@ async def collect_status(db: AsyncSession = Depends(get_db)):
     return {"active": active, "last": last, "available": available}
 
 
+class TagCount(BaseModel):
+    name: str
+    device_count: int
+
+
+@router.get("/tags", response_model=list[TagCount], dependencies=[Depends(require(Perm.DEVICE_READ))])
+async def list_tags(db: AsyncSession = Depends(get_db)):
+    """使われているタグと機器数（入力の候補用。名前順）"""
+    return await device_tags.tag_counts(db)
+
+
 @router.get("/platforms", response_model=list[PlatformInfo], dependencies=[Depends(require(Perm.DEVICE_READ))])
 async def list_platforms():
     """対応プラットフォームの一覧（画面の選択肢・表示名・構成図の既定アイコンに使う）"""
@@ -505,6 +624,14 @@ async def update_device(
 ):
     device = await _get_or_404(db, device_id)
     data = payload.model_dump(exclude_unset=True)
+    new_tags = data.get("tags")  # None（未指定）なら変更しない。[] なら全部外す
+    if new_tags is None:
+        data.pop("tags", None)
+    else:
+        await device_tags.lock_tag_writes(db)  # 機器の行を書く前に取る（ロックの順序を揃える）
+        # ロックを待つ間に、同じ機器が削除されることがある（更新と削除の行き違い）。取れたあとで確かめ直す
+        if not (await db.execute(select(Device.id).where(Device.id == device_id))).first():
+            raise HTTPException(status_code=404, detail="Device not found")
     profile = None
     if "credential_profile_id" in data:
         data["credential_profile_id"] = data["credential_profile_id"] or None
@@ -546,6 +673,7 @@ async def update_device(
     if "group_id" in data:
         data["group_id"] = data["group_id"] or None
         await _check_group(db, data["group_id"])
+    data.pop("tags", None)  # タグは中間の表に書く（下）。監査ログの detail には上で入れてある
     for k, v in data.items():
         if v is None and k in ("name", "hostname", "platform", "port", "username", "is_active"):
             continue  # 必須項目に null は入れない
@@ -574,8 +702,10 @@ async def update_device(
         raise HTTPException(status_code=422, detail="ユーザー名を入力してください")
     elif not device.password and not device.private_key:
         raise HTTPException(status_code=422, detail="パスワードとSSH秘密鍵の両方を削除することはできません")
+    if new_tags is not None:
+        await _apply_tags(db, device, new_tags)
     await _commit_or_409(db)
-    await db.refresh(device)
+    await _refresh_or_404(db, device)
     if assigning:
         _notify_profile_owner(background, profile, audit.user, "が機器に割り当てられました", [device.name])
     elif kept_profile is not None:
@@ -600,6 +730,10 @@ async def delete_device(device_id: str, db: AsyncSession = Depends(get_db), audi
     await db.execute(delete(ConfigComment).where(ConfigComment.device_id == device.id))
     await db.execute(delete(ConfigReview).where(ConfigReview.device_id == device.id))
     await db.execute(delete(ConfigBaseline).where(ConfigBaseline.device_id == device.id))
+    # タグの付け外し（SQLite では外部キーの CASCADE が効かないので明示して消し、付いていないタグも消す）
+    await device_tags.lock_tag_writes(db)
+    await db.execute(delete(DeviceTag).where(DeviceTag.device_id == device.id))
+    await device_tags.prune_unused(db)
     # コマンド実行の結果は機器名を残して、機器との結びつきだけ外す（SQLite では外部キーの SET NULL が効かない）
     await db.execute(update(CommandResult).where(CommandResult.device_id == device.id).values(device_id=None))
     await db.delete(device)

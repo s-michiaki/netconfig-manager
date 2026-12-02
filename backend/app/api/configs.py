@@ -1,14 +1,19 @@
+import asyncio
+import threading
+import weakref
 from collections import Counter
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta
+from typing import Literal
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.background import BackgroundTask
 
 from app.api.config_comments import comment_dict, comments_for
 from app.api.config_reviews import review_dict, reviews_for
@@ -20,7 +25,7 @@ from app.core.permissions import Perm
 from app.core.safe_regex import PatternUnavailable
 from app.models.device import ConfigBaseline, Device, DeviceGroup
 from app.models.user import User
-from app.services import config_search
+from app.services import config_export, config_search
 from app.services.audit import Audit, get_audit
 from app.services.config_service import (
     MAX_COMPARE_LINES,
@@ -166,6 +171,157 @@ async def download_config(
     await db.commit()
     return Response(content=body, media_type="text/plain; charset=utf-8",
                     headers={"Content-Disposition": content_disposition(filename)})
+
+
+class ExportRequest(BaseModel):
+    scope: Literal["all", "groups", "devices"]
+    group_ids: list[str] = Field(default_factory=list, max_length=500)  # scope=groups。"none" は未分類
+    device_ids: list[str] = Field(default_factory=list, max_length=5000)  # scope=devices
+
+
+async def _export_targets(db: AsyncSession, body: ExportRequest) -> list[config_export.Target]:
+    """まとめて保存する機器（無効な機器も含む）。指定が空・存在しない ID があれば 422"""
+    groups = {g.id: g.name for g in (await db.execute(select(DeviceGroup))).scalars().all()}
+    q = select(Device)
+    if body.scope == "groups":
+        ids = set(body.group_ids)
+        if not ids:
+            raise HTTPException(status_code=422, detail="機器グループを選んでください")
+        if ids - set(groups) - {"none"}:
+            raise HTTPException(status_code=422, detail="存在しない機器グループが含まれています")
+        cond = Device.group_id.in_(ids - {"none"})
+        q = q.where(cond | Device.group_id.is_(None) if "none" in ids else cond)
+    elif body.scope == "devices":
+        ids = set(body.device_ids)
+        if not ids:
+            raise HTTPException(status_code=422, detail="機器を選んでください")
+        q = q.where(Device.id.in_(ids))
+    devices = (await db.execute(q)).scalars().all()
+    if body.scope == "devices" and len(devices) != len(ids):
+        raise HTTPException(status_code=422, detail="存在しない機器が含まれています")
+    if not devices:
+        raise HTTPException(status_code=422, detail="対象の機器がありません")
+    return [config_export.Target(d.id, d.name, d.hostname, d.platform, groups.get(d.group_id)) for d in devices]
+
+
+def _discard_export(fut: asyncio.Future) -> None:
+    """スレッドが終わったあと、出来た ZIP の一時ファイルを閉じる（エラーも読んでおく）"""
+    if not fut.cancelled() and fut.exception() is None:
+        fut.result().file.close()
+
+
+EXPORT_AUDIT_MAX_ITEMS = 1000  # 監査ログに残す機器・指定の件数（超えた分は件数と打ち切りの印）
+EXPORT_AUDIT_MAX_LENGTH = 400_000  # その detail の文字数の上限（既定の 4000 では JSON が途中で切れる）
+DISCONNECT_CHECK_SEC = 1.0  # 接続が切れていないかを確かめる間隔
+
+
+def _export_audit_detail(body: ExportRequest, targets: list, result: config_export.ExportResult) -> dict:
+    cap = EXPORT_AUDIT_MAX_ITEMS
+    detail: dict = {
+        "scope": body.scope, "group_ids": body.group_ids[:cap], "device_ids": body.device_ids[:cap],
+        "devices": len(targets), "files": result.files, "no_config": result.missing,
+        "bytes": result.size, "raw_bytes": result.raw_bytes,
+        "exported": result.exported[:cap],  # 実際に ZIP に入れた機器（id・名前・世代）
+    }
+    if len(result.exported) > cap or len(body.group_ids) > cap or len(body.device_ids) > cap:
+        detail["truncated"] = True
+        detail["exported_total"] = len(result.exported)
+    return detail
+
+
+@router.post("/export", dependencies=[Depends(require(Perm.CONFIG_READ))])
+async def export_configs(body: ExportRequest, request: Request, db: AsyncSession = Depends(get_db),
+                         audit: Audit = Depends(get_audit), user: User = Depends(get_current_user)):
+    """最新のコンフィグ（機器ごとに 1 ファイル）を ZIP にまとめて返す
+
+    - 対象はすべての機器・機器グループ（複数）・機器（複数）。ZIP は `<グループ名>/<機器名>.cfg` と、先頭の `_一覧.csv`
+    - コンフィグは 1 台分のダウンロードと同じ内容（秘密の情報を含み得る）。同じ権限（コンフィグの閲覧）で、監査ログに残す
+    - 同時実行は 1 人 1 件・全体 CONFIG_EXPORT_MAX_CONCURRENT 件。枠は、応答を送り終えた（または途中で切れた）ときに返す。
+      展開後の合計が CONFIG_EXPORT_MAX_MB を超えたら 413
+    - 作っている間は 1 秒ごとに接続が切れていないか確かめ、切れたらスレッドを止めて一時ファイルを閉じる
+    """
+    try:
+        config_export.acquire_slot(user.id)
+    except config_export.SlotBusy as e:
+        raise HTTPException(status_code=429, detail=e.message) from e
+    released = False
+
+    def release() -> None:  # 何度呼んでも 1 回だけ返す
+        nonlocal released
+        if not released:
+            released = True
+            config_export.release_slot(user.id)
+
+    cancel = threading.Event()
+    try:
+        targets = await _export_targets(db, body)
+        fut = asyncio.ensure_future(run_in_threadpool(config_export.build_zip, targets, cancel))
+    except BaseException:
+        release()
+        raise
+
+    def abandon(_f=None) -> None:  # 待つのをやめたあと、スレッドが終わったときに後始末する
+        _discard_export(fut)
+        release()
+
+    try:
+        while True:
+            done, _ = await asyncio.wait({fut}, timeout=DISCONNECT_CHECK_SEC)
+            if done:
+                break
+            if await request.is_disconnected():  # FastAPI は切断しても処理を取り消さないので、自分で確かめる
+                cancel.set()
+                fut.add_done_callback(abandon)
+                return Response(status_code=499)
+        result = fut.result()
+    except asyncio.CancelledError:
+        cancel.set()
+        fut.add_done_callback(abandon)
+        raise
+    except config_export.ExportTooLarge as e:
+        release()
+        raise HTTPException(
+            status_code=413,
+            detail=f"コンフィグの合計が大きすぎます（展開後 {settings.CONFIG_EXPORT_MAX_MB} MB まで）。"
+                   "グループや機器を絞ってください",
+        ) from e
+    except LookupError as e:
+        release()
+        raise HTTPException(
+            status_code=409, detail="保存の途中で機器のコンフィグが見つからなくなりました。もう一度お試しください"
+        ) from e
+    except BaseException:
+        release()
+        raise
+    f = result.file
+
+    def finish() -> None:
+        f.close()
+        release()
+
+    try:
+        audit("config.export", detail=_export_audit_detail(body, targets, result),
+              max_detail_length=EXPORT_AUDIT_MAX_LENGTH)
+        await db.commit()
+    except BaseException:
+        finish()
+        raise
+
+    async def stream():
+        try:
+            while chunk := await run_in_threadpool(f.read, 1024 * 1024):
+                yield chunk
+        finally:
+            finish()  # 送り終えたとき・途中で切れたとき
+
+    stamp = datetime.now(ZoneInfo(settings.TIMEZONE)).strftime("%Y%m%d-%H%M")
+    resp = StreamingResponse(
+        stream(), media_type="application/zip", background=BackgroundTask(finish),
+        headers={"Content-Disposition": content_disposition(f"netconfig-configs-{stamp}.zip"),
+                 "Content-Length": str(result.size), "Cache-Control": "no-store"},
+    )
+    weakref.finalize(resp, finish)  # 一度も読まれずに捨てられたとき
+    return resp
 
 
 class SearchRequest(BaseModel):

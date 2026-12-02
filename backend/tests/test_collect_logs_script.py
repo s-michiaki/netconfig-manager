@@ -76,7 +76,8 @@ def env(tmp_path):
         "# コメント\nHTTP_PORT=8080\nPOSTGRES_PASSWORD=Pg-Secret-99\nDEVICE_ENCRYPTION_KEY=enc-key-value\n"
         "DEVICE_ENCRYPTION_KEY_OLD=old-key-one,old-key-two\n"
         "SECRET_KEY=jwt-secret-value\nADMIN_PASSWORD=\nPUBLIC_URL=https://10.20.0.10\n"
-        "BACKUP_POST_COMMAND=rsync -e 'ssh -i /root/.ssh/id' x nas:/b\nTIMEZONE=Asia/Tokyo\n")
+        "BACKUP_POST_COMMAND=rsync -e 'ssh -i /root/.ssh/id' x nas:/b\nTIMEZONE=Asia/Tokyo\n"
+        "METRICS_ENABLED=true\nMETRICS_TOKEN=metrics-token-value-0123456789abcdef\n")
     fake = tmp_path / "podman"
     fake.write_text(FAKE)
     fake.chmod(0o755)
@@ -129,6 +130,9 @@ def test_collects_and_redacts(env):
     env_txt = f["app/env.txt"]
     assert "HTTP_PORT=8080" in env_txt and "TIMEZONE=Asia/Tokyo" in env_txt and "PUBLIC_URL=https://10.20.0.10" in env_txt
     assert "DEVICE_ENCRYPTION_KEY_OLD=***" in env_txt  # 暗号鍵の入れ替えの古い鍵も伏せる
+    # 外部の監視システム向けのトークン（キー名の末尾が TOKEN）は伏せ、有効かどうかは読める
+    assert "METRICS_TOKEN=***（36 文字）" in env_txt and "METRICS_ENABLED=true" in env_txt
+    assert "metrics-token-value" not in env_txt
     assert "POSTGRES_PASSWORD=***（12 文字）" in env_txt and "ADMIN_PASSWORD=（空）" in env_txt and "コメント" not in env_txt
     # 動いているコンテナに聞いたもの
     assert "[OK] worker" in f["app/selfcheck.txt"] and "0025_credential_profile_owner" in f["app/migration.txt"]
@@ -205,3 +209,41 @@ def test_output_is_never_readable_by_others_while_being_written(env):
     [f] = list((tmp_path / "out").glob("netconfig-logs-*.tar.gz"))
     assert f.stat().st_mode & 0o777 == 0o600
     assert bundle(tmp_path)["summary.txt"]
+
+
+def test_redis_password_is_passed_inside_container_and_redacted(env):
+    """#39 の 10: Redis の認証があっても redis-cli が動くよう、コンテナの中で REDISCLI_AUTH に入れる（値は引数・記録に出さない）。
+    .env の REDIS_PASSWORD は伏せる"""
+    tmp_path, e = env
+    with open(Path(e["INSTALL_DIR"]) / ".env", "a") as f:
+        f.write("REDIS_PASSWORD=RedisSecretValue123\n")
+    r = run(e)
+    assert r.returncode == 0, r.stdout + r.stderr
+    f = bundle(tmp_path)
+    assert "RedisSecretValue123" not in "\n".join(f.values()) + r.stdout
+    assert "REDIS_PASSWORD=***（19 文字）" in f["app/env.txt"]
+    assert 'export REDISCLI_AUTH="$REDIS_PASSWORD"' in f["app/redis.txt"] and "PONG" in f["app/redis.txt"]
+
+
+def _redact(text: str) -> str:
+    """collect_logs.sh の redact() だけを取り出して通す"""
+    src = SCRIPT.read_text(encoding="utf-8")
+    start = src.index("redact() {")
+    func = src[start:src.index("\n}\n", start) + 3]
+    r = subprocess.run(["bash", "-c", func + "redact"], input=text, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+@pytest.mark.parametrize("line, expect", [
+    # ユーザー名が空の URL（Redis の認証つきの REDIS_URL）も伏せる
+    ("connect redis://:RedisPw0123@redis:6379/0 failed", "connect redis://:***@redis:6379/0 failed"),
+    # 今までの伏せ方は変わらない
+    ("postgresql+asyncpg://netconfig:Pg-Secret-99@db:5432/netconfig", "postgresql+asyncpg://netconfig:***@db:5432/netconfig"),
+    ("http://user01:p%40ss@proxy.example.test:8080", "http://user01:***@proxy.example.test:8080"),
+    ("redis://redis:6379/0", "redis://redis:6379/0"),  # 認証情報なし・ポートつきはそのまま
+    ("https://gitlab.example.test:8443/net/configs.git", "https://gitlab.example.test:8443/net/configs.git"),
+    ("ssh://git@gitea.example.test/net.git", "ssh://git@gitea.example.test/net.git"),  # パスワードの無いユーザー名は今までどおり
+])
+def test_redact_urls(line, expect):
+    assert _redact(line + "\n") == expect + "\n"

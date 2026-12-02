@@ -26,7 +26,10 @@ case "$1" in
     case "$1" in
       pg_dump) [ -n "$FAKE_PGFAIL" ] && exit 1; echo "PGDMP fake dump" ;;
       tar) tar -C "$FAKE_EMPTY" -cf - . ;;
-      python) shift 3; printf '%s\\n' "$*" >> "$FAKE_LOG" ;;
+      python) shift 3
+        # FAKE_REJECT_ARG: 古い backend のまね（知らない引数があると argparse のエラーで 2）
+        [ -n "${FAKE_REJECT_ARG:-}" ] && [[ " $* " == *" $FAKE_REJECT_ARG "* ]] && exit 2
+        printf '%s\\n' "$*" >> "$FAKE_LOG" ;;
     esac ;;
 esac
 """
@@ -300,3 +303,43 @@ def test_failure_while_writing_shows_free_space(env):
     assert r.returncode != 0
     assert f"作業場所 {tmp}/work の空き" in r.stdout and "MB" in r.stdout and "BACKUP_WORK_DIR" in r.stdout
     assert "作業場所" in reports(tmp)[-1]
+
+
+
+def test_weak_passphrase_file_is_reported_to_the_app(env):
+    """#39 の 8: パスフレーズのファイルをほかの人が読めるなら、警告して続け、結果の報告にも載せる（画面「システム状態」）"""
+    if shutil.which("gpg") is None:
+        pytest.skip("gpg が必要")
+    tmp, e = env
+    pw = tmp / "backup.pass"
+    pw.write_text("test-passphrase-123\n")
+    gnupg = tmp / "g"
+    gnupg.mkdir(mode=0o700)
+    for mode, weak in ((0o640, True), (0o600, False)):
+        pw.chmod(mode)
+        r = run(e, BACKUP_ENCRYPT_PASSPHRASE_FILE=str(pw), GNUPGHOME=str(gnupg))
+        assert r.returncode == 0, r.stdout + r.stderr  # 止めない
+        line = reports(tmp)[-1]
+        assert ("--passphrase-weak" in line) is weak and ("root だけが読める形ではありません" in r.stdout) is weak
+        result = json.loads((tmp / "backups" / "last-result.json").read_text())
+        assert result["passphrase_weak"] is weak and result["encrypted"] is True
+
+
+
+def test_report_retries_without_new_flag_for_old_backend(env):
+    """backup.sh だけが新しく、backend が古い（--passphrase-weak を知らない）とき: その引数なしで送り直し、結果の報告を落とさない"""
+    if shutil.which("gpg") is None:
+        pytest.skip("gpg が必要")
+    tmp, e = env
+    pw = tmp / "backup.pass"
+    pw.write_text("test-passphrase-123\n")
+    pw.chmod(0o644)
+    gnupg = tmp / "g"
+    gnupg.mkdir(mode=0o700)
+    r = run(e, BACKUP_ENCRYPT_PASSPHRASE_FILE=str(pw), GNUPGHOME=str(gnupg), FAKE_REJECT_ARG="--passphrase-weak")
+    assert r.returncode == 0, r.stdout + r.stderr
+    [line] = reports(tmp)
+    assert line.startswith("result --status ok") and "--passphrase-weak" not in line
+    assert "パスフレーズのファイルの注意は伝えられませんでした" in r.stdout
+    assert "結果を画面に伝えられませんでした" not in r.stdout
+    assert json.loads((tmp / "backups" / "last-result.json").read_text())["passphrase_weak"] is True

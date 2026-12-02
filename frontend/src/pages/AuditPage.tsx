@@ -16,6 +16,7 @@ interface AuditLog {
   target_id: string | null;
   target_name: string | null;
   detail: string | null;
+  detail_truncated?: boolean; // 一覧では長い detail を切っている（全文は /audit/logs/{id}）
   ip: string | null;
   success: boolean;
 }
@@ -64,6 +65,8 @@ const CATEGORIES: [string, string][] = [
 ];
 
 const FIELD_LABELS: Record<string, string> = {
+  location: "設置場所", owner: "担当", tags: "タグ", group_ids: "指定したグループ", device_ids: "指定した機器", files: "ファイル数", no_config: "コンフィグなし", bytes: "ZIP の大きさ", raw_bytes: "展開後の大きさ",
+  exported: "保存した機器", exported_total: "保存した機器の合計", truncated: "一部のみ記録",
   hostname: "ホスト", platform: "プラットフォーム", port: "ポート", username: "ユーザー名",
   password: "パスワード", private_key: "秘密鍵", key_passphrase: "パスフレーズ", enable_secret: "Enable",
   description: "説明", is_active: "有効", jump_host_id: "踏み台", read_timeout: "応答待ち時間",
@@ -86,16 +89,44 @@ function fmtDate(iso: string | null): string {
   return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
-function fmtValue(v: unknown): string {
+const DETAIL_LIST_SHOWN = 5;
+
+function fmtValue(v: unknown, key?: string, all = false): string {
   if (v === null || v === undefined || v === "") return "—";
   if (typeof v === "boolean") return v ? "はい" : "いいえ";
-  if (Array.isArray(v)) return v.length ? v.map(fmtValue).join(", ") : "—";
-  if (typeof v === "object") return JSON.stringify(v);
+  if (Array.isArray(v)) {
+    // コンフィグのまとめて保存（config.export）の exported だけ、先頭を出して件数を添える（全体は API（GET /api/audit/logs/{id}）で取得できる。「全文を表示」のあとは全件を出す）
+    if (key === "exported" && !all && v.length > DETAIL_LIST_SHOWN) {
+      return `${v.slice(0, DETAIL_LIST_SHOWN).map((x) => fmtValue(x, key)).join(", ")} …ほか ${v.length - DETAIL_LIST_SHOWN} 件`;
+    }
+    return v.length ? v.map((x) => fmtValue(x, key, all)).join(", ") : "—";
+  }
+  if (typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    if (key === "exported" && typeof o.name === "string") return `${o.name}${o.commit ? `（${String(o.commit)}）` : ""}`;
+    return JSON.stringify(v);
+  }
   return String(v);
 }
 
-function DetailText({ detail }: { detail: string | null }) {
+function DetailText({ id, detail, truncated }: { id: string; detail: string | null; truncated?: boolean }) {
+  const [full, setFull] = useState<string | null>(null);
+  const [err, setErr] = useState("");
   if (!detail) return <span className="topo-muted">—</span>;
+  if (truncated && full === null) {
+    // 一覧では長い detail を切っている。開いたときに全文を取りに行く
+    const load = () => api.get<{ detail: string | null }>(`/audit/logs/${encodeURIComponent(id)}`)
+      .then((r) => setFull(r.data.detail ?? ""))
+      .catch((e) => setErr(errorMessage(e)));
+    return (
+      <span className="audit-detail">
+        <span>{detail}…</span>
+        <button className="btn" style={{ padding: "2px 8px", fontSize: 11 }} onClick={load}>全文を表示</button>
+        {err && <span className="form-error">{err}</span>}
+      </span>
+    );
+  }
+  if (full !== null) detail = full;
   let obj: Record<string, unknown>;
   try {
     obj = JSON.parse(detail);
@@ -107,7 +138,10 @@ function DetailText({ detail }: { detail: string | null }) {
   return (
     <span className="audit-detail">
       {Object.entries(rest).map(([k, v]) => (
-        <span key={k}><span className="topo-muted">{FIELD_LABELS[k] ?? k}:</span> {fmtValue(v)}</span>
+        <span key={k}><span className="topo-muted">{FIELD_LABELS[k] ?? k}:</span> {k === "exported" && full !== null
+            // 全文を出したあとは全件を、高さを限ったスクロールできる枠に入れる
+            ? <span style={{ display: "block", maxHeight: 160, overflowY: "auto" }}>{fmtValue(v, k, true)}</span>
+            : fmtValue(v, k)}</span>
       ))}
       {typeof taskId === "string" && <Link to={`/activity?ref=${encodeURIComponent(taskId)}`}>収集の結果を見る →</Link>}
     </span>
@@ -234,7 +268,7 @@ function LogsTab({ actions }: { actions: Record<string, string> }) {
                     <td className="nowrap">{x.username ?? "—"}</td>
                     <td className="nowrap">{actions[x.action] ?? x.action}</td>
                     <td>{x.target_name ?? "—"}</td>
-                    <td><DetailText detail={x.detail} /></td>
+                    <td><DetailText id={x.id} detail={x.detail} truncated={x.detail_truncated} /></td>
                     <td className="nowrap mono topo-small">{x.ip ?? "—"}</td>
                     <td>{x.success ? <span className="badge badge-success">成功</span> : <span className="badge badge-danger">失敗</span>}</td>
                   </tr>

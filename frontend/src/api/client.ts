@@ -19,6 +19,17 @@ export const IDLE_REASON = "idle";
 const IDLE_HEADER = "x-logout-reason";
 const IDLE_CODE = "idle_timeout";
 
+/** 最初のログインのパスワードの変更が済んでいないときの 403 のヘッダー（backend の app/api/deps.py） */
+const PASSWORD_CHANGE_HEADER = "x-password-change";
+/** その 403 を受けたときに出すイベント（auth.tsx が利用者の情報を読み直し、変更の画面を出す） */
+export const PASSWORD_CHANGE_EVENT = "ncm:password-change-required";
+
+/** 403 の応答が、最初のパスワードの変更が済んでいないためのものか */
+export function isPasswordChangeRequired(err: unknown): boolean {
+  return axios.isAxiosError(err) && err.response?.status === 403
+    && String(err.response.headers?.[PASSWORD_CHANGE_HEADER] ?? "") === "required";
+}
+
 /** 401 の応答が、無操作によるログアウトか */
 export function isIdleLogout(err: unknown): boolean {
   return axios.isAxiosError(err) && err.response?.status === 401
@@ -79,6 +90,7 @@ api.interceptors.response.use(
       const auth = String(err.config?.headers?.Authorization ?? "");
       redirectToLogin(auth.startsWith("Bearer ") ? auth.slice(7) : null, isIdleLogout(err) ? IDLE_REASON : undefined);
     }
+    if (isPasswordChangeRequired(err)) window.dispatchEvent(new Event(PASSWORD_CHANGE_EVENT));
     return Promise.reject(err);
   }
 );

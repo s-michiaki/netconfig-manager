@@ -389,6 +389,8 @@ PERMISSION_EXEMPT = {
     "DELETE /api/auth/tokens/{token_id}",
     # 死活確認（認証なし）
     "GET /api/health",
+    # 外部の監視システム向け（ログインではなく専用の METRICS_TOKEN で認証。tests/test_metrics.py）
+    "GET /api/metrics",
 }
 # 空振り（ルートを 1 件も列挙できていない）を防ぐための最低件数。いまは 150 件ほど
 MIN_CHECKED_ROUTES = 100

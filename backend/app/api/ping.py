@@ -238,7 +238,7 @@ def _redis_state() -> dict[str, dict]:
 
 
 def _redis_client() -> redis.Redis:
-    return redis.Redis.from_url(settings.REDIS_URL)
+    return redis.Redis.from_url(settings.redis_url)
 
 
 def _dt(v: str | None) -> datetime | None:

@@ -669,6 +669,10 @@ def test_keys_mode_reads_keys_written_with_export(ev):
 
 
 KEY_C = "cXV4Zm9vYmFyYmF6MDEyMzQ1Njc4OWFiY2RlZmdoaWo="   # 暗号鍵の入れ替えの前の鍵（DEVICE_ENCRYPTION_KEY_OLD）
+# rotate_key の結果を消す呼び出し。Redis の認証（REDIS_PASSWORD）は redis のコンテナの環境変数から REDISCLI_AUTH で渡す
+# （値をコマンドの引数に出さない。空なら渡さない）
+REDIS_DEL = ('podman exec redisct sh -c [ -z "${REDIS_PASSWORD:-}" ] || export REDISCLI_AUTH="$REDIS_PASSWORD"; '
+             "exec redis-cli DEL netconfig:system:key_rotation")
 
 
 def test_backup_taken_during_key_rotation_restores_old_keys(ev):
@@ -687,8 +691,8 @@ def test_backup_taken_during_key_rotation_restores_old_keys(ev):
     assert "HTTP_PORT=8080" in after
     # rotate_key の最後の結果（戻す前のデータを数えたもの）は消す
     calls = ev.calls()
-    assert "podman exec redisct redis-cli DEL netconfig:system:key_rotation" in calls
-    assert calls.index("podman exec redisct redis-cli DEL netconfig:system:key_rotation") > next(
+    assert REDIS_DEL in calls
+    assert calls.index(REDIS_DEL) > next(
         i for i, c in enumerate(calls) if c.startswith("pg_restore-stdin"))
 
 
@@ -799,7 +803,7 @@ ADDED_DANGER_KEYS = [
     "LOGIN_MAX_FAILURES", "LOGIN_LOCK_MIN", "API_TOKENS_ENABLED", "API_TOKEN_MAX_DAYS", "COMMAND_RUN_ENABLED", "HTTP_PORT",
     "HTTPS_PORT", "AUDIT_LOG_RETENTION_DAYS", "TERMINAL_LOG_RETENTION_DAYS", "PING_HISTORY_DAYS", "SYSTEM_WATCHDOG_ENABLED",
     "ADMIN_PASSWORD", "VULN_ENABLED", "VULN_SOURCES", "IDLE_TIMEOUT_MIN",
-    "USER_INACTIVE_DAYS",
+    "USER_INACTIVE_DAYS", "HTTPS_REQUIRED",
 ]
 OLD_V, NEW_V = "Vq7OldValue", "Vq7NewValue"   # 値の目印（画面に出てはいけない）
 
@@ -867,3 +871,57 @@ def test_size_limit_message_shows_numbers_and_how_to_raise_it(ev):
     assert re.search(r"今の空き: \d+ バイト（[\d.]+ [MG]B）", out)
     assert "必要な大きさの目安: 1000000 バイト（1.0 MB）より大きい" in out
     assert "RESTORE_MAX_BYTES=2000000" in out and "同じファイルシステム" in out
+
+
+# ------------------------------------------------------------------ #39 の残り（Redis の認証・パスフレーズのファイルの権限）
+REDIS_CUR = "RedisCurrent0123456789abcdefXYZ"
+REDIS_OLD = "RedisBackup0123456789abcdefXYZ"
+
+
+@pytest.mark.parametrize("backup_pw, current_pw", [(REDIS_OLD, REDIS_CUR), (None, REDIS_CUR), (REDIS_OLD, None)])
+def test_all_keeps_current_redis_password(ev, backup_pw, current_pw):
+    """all で .env を丸ごと戻しても、REDIS_PASSWORD は今の .env の値のまま（Redis は復元の対象ではない）。値は表示しない"""
+    env = ENV_A.replace(f"DEVICE_ENCRYPTION_KEY={KEY_A}", f"DEVICE_ENCRYPTION_KEY={KEY_B}")
+    if backup_pw:
+        env += f"REDIS_PASSWORD={backup_pw}\n"
+    f = make_archive(ev.tmp / "netconfig-backup-20990101-000000.tar.gz", base_members(env=env.encode()))
+    ev.env_file.write_text(ENV_A + (f"REDIS_PASSWORD={current_pw}\n" if current_pw else ""))
+    r = ev.restore(f, RESTORE_ENV="all")
+    assert r.returncode == 0, r.stdout + r.stderr
+    after = ev.env_file.read_text().splitlines()
+    assert f"DEVICE_ENCRYPTION_KEY={KEY_B}" in after  # ほかは今までどおりバックアップのもの
+    assert [x for x in after if x.startswith("REDIS_PASSWORD")] == ([f"REDIS_PASSWORD={current_pw}"] if current_pw else [])
+    assert "REDIS_PASSWORD はバックアップと違いますが" in r.stdout
+    assert REDIS_CUR not in r.stdout + r.stderr and REDIS_OLD not in r.stdout + r.stderr
+    assert REDIS_DEL in ev.calls()
+
+
+def test_all_without_redis_password_copies_env_as_is(ev):
+    """どちらにも REDIS_PASSWORD が無い（今までの環境）: 以前と同じく、バックアップの env をそのまま写す"""
+    env = ENV_A.replace(f"DEVICE_ENCRYPTION_KEY={KEY_A}", f"DEVICE_ENCRYPTION_KEY={KEY_B}") + "# 末尾のコメント"
+    f = make_archive(ev.tmp / "netconfig-backup-20990101-000000.tar.gz", base_members(env=env.encode()))
+    r = ev.restore(f, RESTORE_ENV="all")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert ev.env_file.read_text() == env and "REDIS_PASSWORD" not in r.stdout
+
+
+def test_all_stops_before_changes_with_bad_current_redis_password(ev):
+    env = ENV_A.replace(f"DEVICE_ENCRYPTION_KEY={KEY_A}", f"DEVICE_ENCRYPTION_KEY={KEY_B}")
+    f = make_archive(ev.tmp / "netconfig-backup-20990101-000000.tar.gz", base_members(env=env.encode()))
+    ev.env_file.write_text(ENV_A + "REDIS_PASSWORD=bad@value\n")
+    r = ev.restore(f, RESTORE_ENV="all")
+    assert r.returncode == 1 and "REDIS_PASSWORD に使えない文字" in r.stdout and not ev.changed_anything()
+    assert "bad@value" not in r.stdout
+
+
+@pytest.mark.skipif(not HAS_GPG, reason="gpg が必要")
+def test_passphrase_file_permission_warns_but_continues(ev):
+    """パスフレーズのファイルをほかの人が読めるなら警告する（バックアップ・復元は止めない）。backup.sh は画面にも伝える"""
+    ev.pw.chmod(0o644)
+    f = ev.backup(BACKUP_ENCRYPT_PASSPHRASE_FILE=str(ev.pw))
+    r = ev.restore(f, BACKUP_ENCRYPT_PASSPHRASE_FILE=str(ev.pw))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "パスフレーズのファイル" in r.stdout and "root だけが読める形ではありません" in r.stdout and "権限 644" in r.stdout
+    ev.pw.chmod(0o600)
+    r = ev.restore(f, BACKUP_ENCRYPT_PASSPHRASE_FILE=str(ev.pw))
+    assert r.returncode == 0 and "root だけが読める形ではありません" not in r.stdout

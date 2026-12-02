@@ -396,7 +396,20 @@ echo ""
 echo "■ 証明書を更新したとき"
 echo "bash $INSTALL_DIR/scripts/import_cert.sh"
 echo ""
+# 証明書を読めなくなったときに、黙って HTTP で起動しないようにする設定（.env は書き換えない。案内だけ）
+REQ=$(ncm_env_get HTTPS_REQUIRED "$INSTALL_DIR/.env" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
+case "$REQ" in
+  true|1|yes)
+    echo "■ HTTPS の必須化: 有効（.env の HTTPS_REQUIRED=true。証明書を読み込めないときは frontend が起動しません）"
+    echo "" ;;
+  *)
+    echo "■ HTTPS の必須化（推奨）"
+    echo "  証明書を読み込めないとき、今は HTTP に切り替えて起動します。切り替えずに止めるには、.env に"
+    echo "  HTTPS_REQUIRED=true を書いて bash $INSTALL_DIR/scripts/setup.sh を実行してください（README「HTTPS の必須化」）"
+    echo "" ;;
+esac
 echo "■ HTTP に戻す"
+echo "（.env の HTTPS_REQUIRED=true にしているなら、先に false に戻して setup.sh を実行してから）"
 echo "sudo rm $CERT_DIR/server.crt $CERT_DIR/server.key && sudo podman restart $FRONT"
 echo "（HTTPS で開いたことのあるブラウザは、HSTS により最後に開いてから 1 日は HTTP で開けません。"
 echo "  期間を待つか、ブラウザの設定で消してください（Chrome / Edge: chrome://net-internals/#hsts）。"

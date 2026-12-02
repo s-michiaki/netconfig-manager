@@ -57,8 +57,8 @@ export async function downloadFile(path: string, params: Record<string, unknown>
  * 条件を本文で送ってダウンロードする（検索語など URL・アクセスログに残したくない条件用）。
  * 応答ヘッダーを返す（件数などを画面で知らせるため）
  */
-export async function downloadFilePost(path: string, body: unknown, fallback: string) {
-  const r = await withJsonError(() => api.post<Blob>(path, body, { responseType: "blob" }));
+export async function downloadFilePost(path: string, body: unknown, fallback: string, timeoutMs?: number) {
+  const r = await withJsonError(() => api.post<Blob>(path, body, { responseType: "blob", ...(timeoutMs !== undefined && { timeout: timeoutMs }) }));
   saveBlob(r.data, String(r.headers["content-disposition"] ?? ""), fallback);
   return r.headers;
 }

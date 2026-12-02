@@ -27,6 +27,7 @@ TOKEN_ALLOWED: frozenset[str] = frozenset({
     "GET /api/devices/defaults",
     "GET /api/devices/collect-status",
     "GET /api/devices/platforms",
+    "GET /api/devices/tags",
     "GET /api/devices/{device_id}",
     "GET /api/devices/{device_id}/startup-diff",
     "DELETE /api/devices/{device_id}",
@@ -49,6 +50,7 @@ TOKEN_ALLOWED: frozenset[str] = frozenset({
     "GET /api/configs/{device_id}/diff",
     "GET /api/configs/{device_id}/content/{commit_hash}",
     "GET /api/configs/{device_id}/download/{commit_hash}",
+    "POST /api/configs/export",
     "POST /api/configs/search",
     "POST /api/configs/search/export",
     "PUT /api/configs/{device_id}/comments/{commit_hash}",
@@ -112,6 +114,7 @@ TOKEN_ALLOWED: frozenset[str] = frozenset({
     "GET /api/audit/actions",
     "GET /api/audit/logs",
     "GET /api/audit/logs/export",
+    "GET /api/audit/logs/{log_id}",
     "GET /api/audit/terminal-sessions",
     "GET /api/audit/terminal-sessions/export",
     # アクティビティ

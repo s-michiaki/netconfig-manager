@@ -16,6 +16,7 @@ interface User {
   last_login_at: string | null; // 最後にログインが完了した日時（一度もなければ null）
   last_login_ip: string | null;
   inactive: boolean; // 有効なアカウントが、最後のログイン（なければ作成）から USER_INACTIVE_DAYS 日を過ぎている
+  must_change_password?: boolean; // 次のログインでパスワードの変更を求められる（初期管理者・管理者がリセットした人）
 }
 
 const utc = (iso: string) => new Date(iso.endsWith("Z") || iso.includes("+") ? iso : iso + "Z");
@@ -122,7 +123,8 @@ function UserModal({
           <input type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
           {isEdit && password && (
             <p style={{ fontSize: 11, color: "var(--color-warning)", marginTop: 4 }}>
-              リセットすると、このユーザーはログアウトされ、API トークンもすべて失効します
+              リセットすると、このユーザーはログアウトされ、API トークンもすべて失効します。
+              この利用者は、次のログインでパスワードの変更を求められます
             </p>
           )}
         </div>
@@ -347,6 +349,12 @@ export default function UsersPage() {
                           {u.last_login_ip && <span style={{ display: "block", fontSize: 10, color: "var(--color-muted)" }}>{u.last_login_ip}</span>}
                         </span>
                       : <span style={{ color: "var(--color-muted)" }}>なし</span>}
+                    {u.must_change_password && (
+                      <span className="badge badge-warning" data-testid="user-must-change" style={{ marginLeft: 6 }}
+                            title="次のログインでパスワードの変更を求めます（初期管理者・管理者がパスワードをリセットした人）。本人が変更すると消えます">
+                        変更待ち
+                      </span>
+                    )}
                     {u.inactive && (
                       <span className="badge badge-warning" data-testid="user-inactive" style={{ marginLeft: 6 }}
                             title="長く使われていないアカウントです（.env の USER_INACTIVE_DAYS）。使わないなら無効にするか削除してください">

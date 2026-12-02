@@ -1,7 +1,10 @@
 """画面テスト用の初期データ（backend のディレクトリで、start-backend.sh が設定した環境変数で実行する）
 
 起動時の DB マイグレーションも TestClient で済ませてから、API と config_service で投入する
-ユーザー: admin / op1（オペレーター）/ view1（閲覧者）/ mfa1（閲覧者。2 段階認証の確認用）  パスワードは password-1234（admin は ADMIN_PASSWORD）
+ユーザー: admin / op1（オペレーター）/ view1（閲覧者）/ mfa1（閲覧者。2 段階認証の確認用）/
+        first1・first2（閲覧者。最初のログインでのパスワードの変更の確認用。must_change_password を立てる。
+        playwright.config.ts の CI の retries（1）＋ 1 人。first-login.spec.ts は retry ごとに別の人を使う）
+        パスワードは password-1234（admin は ADMIN_PASSWORD。admin には変更を求めない＝ADMIN_MUST_CHANGE_PASSWORD=false）
 """
 import os
 import sys
@@ -13,6 +16,9 @@ from fastapi.testclient import TestClient  # noqa: E402
 from app.main import app  # noqa: E402
 from app.services import config_service as cs  # noqa: E402
 
+# 最初のログインでのパスワードの変更の確認用（first-login.spec.ts）。CI のリトライ（playwright.config.ts の retries: 1）でも
+# 使い終わっていない人が残るよう、retries + 1 人
+FIRST_LOGIN_USERS = ["first1", "first2"]
 CONFIG_OK = "hostname {name}\nservice password-encryption\ninterface GigabitEthernet0/1\n description uplink\n"
 CONFIG_NG = "hostname {name}\nip http server\ninterface GigabitEthernet0/1\n description uplink\ninterface GigabitEthernet0/2\n"
 
@@ -26,7 +32,8 @@ def main() -> None:
 
         tok = call("POST", "/auth/token", data={"username": "admin", "password": os.environ["ADMIN_PASSWORD"]})
         h = {"Authorization": f"Bearer {tok['access_token']}"}
-        for name, role in [("op1", "operator"), ("view1", "viewer"), ("mfa1", "viewer")]:
+        for name, role in [("op1", "operator"), ("view1", "viewer"), ("mfa1", "viewer"), ("first1", "viewer"),
+                           ("first2", "viewer")]:
             call("POST", "/users/", h, json={"username": name, "password": "password-1234", "role": role})
         hq = call("POST", "/device-groups/", h, json={"name": "本社", "color": "#4f8ef7"})
         dc = call("POST", "/device-groups/", h, json={"name": "データセンター", "color": "#c084fc"})
@@ -72,9 +79,13 @@ def main() -> None:
     from app.core.database import AsyncSessionLocal
     from app.core.timeutil import utcnow
     from app.models.device import ConfigSnapshot, Device
+    from app.models.user import User
 
     async def inventory() -> None:
         async with AsyncSessionLocal() as db:
+            # 最初のログインでのパスワードの変更（first-login.spec.ts）。実際は起動時に作る初期管理者と、
+            # 管理者がパスワードをリセットした利用者に立つ
+            await db.execute(update(User).where(User.username.in_(FIRST_LOGIN_USERS)).values(must_change_password=True))
             await db.execute(update(Device).where(Device.name == "Core-SW01").values(
                 model="C9300-24T", serial_number="FCW2245L0AB", os_version="17.06.05", reported_hostname="Core-SW01",
                 inventory_at=utcnow()))

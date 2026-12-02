@@ -95,7 +95,10 @@ cp .env.example .env
 | `SECRET_KEY` | ✔ | JWT 署名鍵（32文字以上）。`python3 -c "import secrets; print(secrets.token_urlsafe(48))"` |
 | `DEVICE_ENCRYPTION_KEY` | ✔ | 機器パスワード暗号化キー（Fernet。機器・踏み台・認証情報プロファイルの認証情報に使用）。**紛失すると機器パスワードを復号できなくなります** |
 | `DEVICE_ENCRYPTION_KEY_OLD` | | 暗号鍵の入れ替えの途中だけ書く、入れ替える前の `DEVICE_ENCRYPTION_KEY`（複数ならカンマ区切り。復号だけに使う）。普段は空。下記「暗号鍵の入れ替え」参照 |
-| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | | 初回起動時に作成する管理者。パスワード未設定ならランダム生成して起動ログに表示 |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | | 初回起動時に作成する管理者。パスワード未設定ならランダム生成して起動ログに表示。**最初のログインでパスワードの変更を求めます**。作成後は使われません（初期管理者がまだこのパスワードのままなら「システム状態」で注意）。行を消すのは、パスワードを変更して控えてから（下記「初期管理者のパスワード」） |
+| `REDIS_PASSWORD` | | Redis の認証。空（既定）なら認証なし（以前からの動き）。英数字と `-` `.` `_` `~` だけ。下記「Redis の認証」参照 |
+| `HTTPS_REQUIRED` | | `false`（既定）/ `true`。`true` なら、証明書が無い・読めないときに HTTP へ切り替えず frontend が起動に失敗する。下記「HTTPS の必須化」参照 |
+| `STARTUP_DB_WAIT_SEC` | | worker・beat の起動時に、backend が DB のマイグレーションを適用し終えるのを待つ上限（秒。既定 180、`0` で待たない）。過ぎたら警告してそのまま起動する |
 | `SSH_HOST_KEY_POLICY` | | `tofu`（既定）/ `strict`。下記「SSHホスト鍵」参照 |
 | `API_TOKENS_ENABLED` | | `true`（既定）/ `false`。`false` にすると API トークンの発行も、発行済みのトークンでの利用もできなくなる（「API トークン」参照） |
 | `API_TOKEN_MAX_DAYS` | | API トークンの期限として選べる日数の上限（1〜365、既定 365） |
@@ -120,7 +123,7 @@ podman-compose logs backend | grep 初期管理者
 | フロントエンド | http://localhost:3000 |
 | API の一覧（開発用。`DOCS_ENABLED=true` のとき。`docker-compose.yml` は既定で有効） | http://localhost:8000/docs（OpenAPI: `/openapi.json`） |
 
-ログイン後、サイドバーの「パスワード変更」から管理者パスワードを変更してください。
+初期管理者は、最初のログインでパスワードの変更を求められます（変更するまで、ほかの画面は使えません）。
 
 ### 自動セットアップ（AlmaLinux / RHEL 10・Ubuntu 24.04 LTS・おすすめ）
 
@@ -131,8 +134,9 @@ curl -fsSLO https://raw.githubusercontent.com/s-michiaki/netconfig-manager/maste
 bash setup.sh
 ```
 
-- `[ ]` 内の値は Enter でそのまま採用されます（初期管理者のパスワードはランダム生成）
-- `.env` の秘密値（DBパスワード・JWT鍵・機器パスワード暗号化キー）は自動生成し、`/root/netconfig-manager-backup/` にも控えを保存します
+- `[ ]` 内の値は Enter でそのまま採用されます（初期管理者のパスワードはランダム生成。入力した値も画面には出しません）
+- 初期管理者のパスワードは、最後の案内に **1 回だけ** 表示します（途中のログには出しません）。「1 回だけ」は画面への表示のことで、値は `.env` の `ADMIN_PASSWORD` と控え（`/root/netconfig-manager-backup/env-<日時>`）に残ります。最初のログインでパスワードの変更を求めます。`.env` の行を消す順序と、失ったときのことは「セキュリティ」の「初期管理者のパスワード（控え方と、失ったとき）」
+- `.env` の秘密値（DBパスワード・JWT鍵・機器パスワード暗号化キー・Redis の認証 `REDIS_PASSWORD`）は自動生成し、`/root/netconfig-manager-backup/` にも控えを保存します（`REDIS_PASSWORD` は新規の導入だけ。既存の環境には足しません。下記「Redis の認証」）
 - 2回目以降の実行は「更新」として動作します（`git pull` → イメージの取り直し → 再ビルド → 再起動。既存の `.env` は変更しません）
   - PostgreSQL・Redis のイメージと、ビルドの土台（Python・Node.js・nginx）のイメージを毎回取り直し、セキュリティ修正を取り込みます（同じタグでも中身は更新されるため）。取り直せない（インターネットに出られない等）ときは、警告を出して手元のイメージで続けます。使われなくなった古いイメージは消します（`podman image prune`）
   - backend・frontend のビルドでは、OS のパッケージも更新します（`apt-get upgrade` / `apk upgrade`。公式のイメージが作り直される前に出た修正を取り込むため。ビルドのキャッシュがあっても日に 1 回はやり直します）
@@ -312,8 +316,17 @@ bash /opt/netconfig-manager/scripts/import_cert.sh
 - 作り直し（ビルド・起動）が失敗したときは、証明書の配置と `.env` の変更は済んでいてコンテナは古いままであることと、ログの見方・再実行の方法（`setup.sh` で作り直す）を表示して止まります
 - 証明書を再発行したときも、同じスクリプトをもう一度実行してください
 - `.env`（`HTTPS_PORT`・`PUBLIC_URL`）を変える前に、`setup.sh` と同じ場所（`/root/netconfig-manager-backup/env-<日時>`。root のみ読める 600）へ控えを取ります。`.env` の `HTTP_PORT`・`HTTPS_PORT`・`PUBLIC_URL` は `setup.sh` と同じ読み方（前後の引用符と CR を除く）で、`HTTP_PORT="80` のように引用符が片方だけの値は不正として、何も変えずに止まります。`scripts/lib/os.sh`（`ncm_env_get`・`ncm_backup_env`）が古いままスクリプトだけ新しい場合も、`.env` に触れる前に止まります
-- 証明書が読み込めない状態で起動した場合は、画面に入れなくならないよう HTTP で起動します（nginx のログに理由を出力）
-- HTTP に戻す場合は `certs/server.crt`・`certs/server.key` を削除して frontend コンテナを再起動
+- 証明書が読み込めない状態で起動した場合は、既定では画面に入れなくならないよう HTTP で起動します（nginx のログに理由を出力）。HTTP へ切り替えずに止めるには、下の「HTTPS の必須化」
+- HTTP に戻す場合は `certs/server.crt`・`certs/server.key` を削除して frontend コンテナを再起動（`HTTPS_REQUIRED=true` にしているなら、先に `false` に戻して `setup.sh` を実行）
+
+#### HTTPS の必須化（`HTTPS_REQUIRED`）
+
+既定（`HTTPS_REQUIRED=false`）では、証明書が無い・壊れている・鍵と合わないとき、frontend（nginx）は**黙って HTTP だけで起動します**（画面に入れなくならないように）。ターミナルの操作内容やログインのパスワードが暗号化されずに流れるので、HTTPS で運用しているなら `true` を勧めます。
+
+- `.env` に `HTTPS_REQUIRED=true` を書いて `setup.sh` を実行します（`setup.sh`・`import_cert.sh` は、HTTPS で動いていて `true` でないときに勧める案内を出します。`.env` は書き換えません）
+- `true` のとき、証明書が無い・読めない（`nginx -t` の失敗＝壊れている・鍵と合わない・読み取りの権限が無い）なら、frontend は**エラーの文をログに出して起動に失敗します**（`podman logs` の「HTTPS_REQUIRED=true ですが…」）。証明書を取り込み直すか、一時的に `false` に戻して `setup.sh` を実行します
+- `true`・`false` 以外の値は警告して `false` として扱います（大文字・`1`・`yes` は `true`）
+- `false` のまま HTTPS で動いていて証明書を読めなくなったときは、`PUBLIC_URL` が `https://` なら「システム状態」の「HTTPS の証明書」が注意になります（「HTTPS で応答がありません」）。**画面に出すだけで、通知はしません**（frontend の再起動と確認が重なったときにも一時的に出るため。証明書の期限の通知は今までどおり）。外部の装置（リバースプロキシ）で HTTPS を終端していて frontend は HTTP だけで動かす構成なら、`.env` の `SYSTEM_CERT_ENDPOINT=` を空にするとこの確認を止められます
 - HTTPS で配信しているあいだは HSTS（`Strict-Transport-Security: max-age=86400`）を付けます。一度 HTTPS で開いたブラウザは、その後 1 日はこのホストへ HTTP ではなく HTTPS で接続します（詳しくは「セキュリティ」の「セキュリティヘッダー」）
   - **HTTPS にした後は HTTP に戻しにくくなります**: HTTP に戻しても、最後に開いてから 1 日のあいだは各ブラウザが HTTPS で接続しようとして開けません。期間が過ぎるのを待つか、ブラウザの設定で消してください（Chrome / Edge: `chrome://net-internals/#hsts`・`edge://net-internals/#hsts` の「Delete domain security policies」にホスト名を入力）
   - 証明書の期限が切れると、HSTS の期間中はブラウザの警告画面で「続行」できません。期限切れの前に再発行して取り込んでください（「システム状態」が期限の 30 日前・7 日前に通知します）
@@ -374,7 +387,9 @@ sudo sh -c 'umask 077; openssl rand -base64 32 > /root/netconfig-backup.pass'
 - **パスフレーズのファイルが無いと復元できません。** サーバーが壊れたときに備え、サーバーとバックアップのコピー先とは別の場所（パスワード管理ツール・金庫など）にも中身を保管してください。パスフレーズを変えたら、それ以前のバックアップには古いパスフレーズが要ります
 
 - コピーやコマンドに失敗しても、サーバー内のバックアップは残ります（終了コード 2。systemd の状態は「failed」になります）
-- 定期バックアップ（systemd のタイマー）は、root で**リポジトリの中の** `scripts/backup.sh`（と `scripts/lib/os.sh`）を実行します。リポジトリを一般ユーザーが所有している（または、グループ・ほかの人が書き込める）と、そのユーザーが root の権限でコマンドを動かせるため、`setup.sh` がタイマーを登録するときに警告します（止めません）。`setup.sh` が clone した既定の導入（`/opt/netconfig-manager`、root の所有）では出ません。root だけが書き換えられるようにするには `sudo chown -R root:root /opt/netconfig-manager && sudo chmod -R go-w /opt/netconfig-manager`（`setup.sh` の更新はそのまま使えます）
+- 定期バックアップ（systemd のタイマー）は、`setup.sh` が **root 所有の場所へ写した** `backup.sh`（`/usr/local/libexec/netconfig-manager/backup.sh` と、それが読む `lib/os.sh`。所有者 root・`755` / `644`）を、`Environment="INSTALL_DIR=<設置場所>"` を付けて実行します（リポジトリの所有者が一般ユーザーでも、root で動くのは root 所有の写しです）。写しは `setup.sh` を実行するたびに作り直します（更新で `backup.sh` が変われば反映されます）。手で `sudo bash scripts/backup.sh` を実行する使い方は今までどおり（リポジトリの中のものが動きます）
+  - 写す元（リポジトリの中の `scripts/backup.sh`・`scripts/lib/os.sh`）と `setup.sh` 自身を一般ユーザーが書き換えられる（所有者が root でない・グループかほかの人が書き込める）と、その内容が次の `setup.sh` の実行で root の権限で動くため、`setup.sh` がタイマーを登録するときに警告します（止めません）。`setup.sh` が clone した既定の導入（`/opt/netconfig-manager`、root の所有）では出ません。root だけが書き換えられるようにするには `sudo chown -R root:root /opt/netconfig-manager && sudo chmod -R go-w /opt/netconfig-manager`（`setup.sh` の更新はそのまま使えます）
+- パスフレーズのファイル（`BACKUP_ENCRYPT_PASSPHRASE_FILE`）が root だけが読める形（所有者が root＝実行者・グループとほかの人の権限なし）でなければ、`backup.sh`・`restore.sh` が警告します（止めません。今までのバックアップが更新を境に止まらないように）。`backup.sh` は結果の報告にも載せ、「システム状態」の「バックアップ」が注意になります（直すと次のバックアップで消えます）
 - 外部のバックアップから戻すときは、ファイルをサーバーへコピーして `restore.sh` に渡します（形式は同じです）
 - 暗号化したバックアップ（`.gpg`）は `restore.sh` が復号します。パスフレーズは環境変数 `BACKUP_ENCRYPT_PASSPHRASE_FILE`、`.env` の同じ設定の順に探し、どちらも無ければ入力を求めます（別サーバーへの復元では、保管しておいたパスフレーズを入力します）
 
@@ -398,12 +413,12 @@ sudo bash /opt/netconfig-manager/scripts/restore.sh /var/backups/netconfig-manag
 - **`.env`**: `DEVICE_ENCRYPTION_KEY`・`DEVICE_ENCRYPTION_KEY_OLD`（暗号鍵の入れ替えの途中の古い鍵。無いのと空は同じとみなします）がバックアップと違うとき（別サーバーへの復元・暗号鍵を入れ替えた後の復元など）だけ戻します（違う鍵では機器のパスワードを復号できないため。入れ替えの前・途中に取ったバックアップと鍵の関係は「暗号鍵の入れ替え」の「古いバックアップ」）。戻す前に、今の `.env` との違いを**キーの名前だけ**（値は出しません）表示し、扱いを選びます
   - 違いは、コンテナへ渡る値（`podman-compose` が python-dotenv で読む値。`export KEY=…`・空白つき・`KEY = 値`・引用符・行末のコメント・同じキーは後勝ち）と、ホストのスクリプトが読む値（`KEY=` で始まる行）の両方で比べます。書き方を変えただけのキーも見落としません
   - bash では python-dotenv と同じに読めると言い切れない行（`${…}` の展開・引用符の中の `\`・閉じていない引用符＝複数行の値・`=` の無い行・NUL を含む行など）があれば、行の番号とキーの名前（値は出しません）を示し、対話では `yes` で確かめ、`RESTORE_YES=1` では `RESTORE_ENV_ALLOW_UNPARSED=1` を付けないと止まります
-  - `all`: `.env` を丸ごとバックアップのものにする（別のサーバーへ移すとき。以前からの動き）
+  - `all`: `.env` を丸ごとバックアップのものにする（別のサーバーへ移すとき。以前からの動き）。ただし `REDIS_PASSWORD`（Redis の認証）は**今の `.env` の値のまま**にします（Redis は復元の対象ではないため。今の値が無ければ書きません）。最後の作り直しで redis とアプリのコンテナを一緒に作り直すので、両者の値はそろいます
   - `keys`: 今の `.env` のまま、`DEVICE_ENCRYPTION_KEY`・`DEVICE_ENCRYPTION_KEY_OLD`・`SECRET_KEY` だけをバックアップの値にする（ポート・バックアップの設定などは今のまま。バックアップに `DEVICE_ENCRYPTION_KEY_OLD` が無ければ、今の値のまま）
   - 「注意が要るキー」（変わると目立たせ、`RESTORE_YES=1` では `RESTORE_ENV` を付けないと止まります。値は表示しません）:
     - コマンドの実行・データの送り先・暗号化・世代: `BACKUP_*`（`BACKUP_POST_COMMAND` は root でコマンドとして実行される。`BACKUP_KEEP_DAYS`・`BACKUP_COPY_KEEP_DAYS` を 0 にすると次の定期バックアップで世代が消える。`BACKUP_COPY_DIR`・`BACKUP_ENCRYPT_PASSPHRASE_FILE`・`BACKUP_ON_CALENDAR`・`BACKUP_COPY_REQUIRE_MOUNT` なども）・`ENV_BACKUP_KEEP`・`GIT_EXPORT_*`
     - 外への口・接続先: `OUTBOUND_*`・`PUBLIC_URL`・`ALLOWED_ORIGINS`・`HTTP_PORT`・`HTTPS_PORT`・`VULN_ENABLED`・`VULN_SOURCES`
-    - 守りを弱める: `SSH_HOST_KEY_POLICY`・`TERMINAL_LOG_ENCRYPT`・`TERMINAL_LOG_TEXT`・`LOGIN_*`・`IDLE_TIMEOUT_MIN`（無操作でのログアウト）・`USER_INACTIVE_DAYS`（`0` にすると使われていないアカウントの注意が消える）・`SYSTEM_*`（監視・通知）・`ADMIN_*`
+    - 守りを弱める: `SSH_HOST_KEY_POLICY`・`TERMINAL_LOG_ENCRYPT`・`TERMINAL_LOG_TEXT`・`LOGIN_*`・`IDLE_TIMEOUT_MIN`（無操作でのログアウト）・`HTTPS_REQUIRED`（HTTPS の必須化。証明書も戻すため、今の値を保つ扱いにはしていません）・`USER_INACTIVE_DAYS`（`0` にすると使われていないアカウントの注意が消える）・`SYSTEM_*`（監視・通知）・`ADMIN_*`
     - できることを広げる: `API_TOKEN*`（`API_TOKENS_ENABLED`・`API_TOKEN_MAX_DAYS`）・`COMMAND_RUN_ENABLED`
     - 記録を消す: `*_RETENTION_DAYS`・`PING_HISTORY_DAYS`
     - podman・podman-compose の動き: `PODMAN_*`・`COMPOSE_*`
@@ -439,6 +454,26 @@ sudo bash /opt/netconfig-manager/scripts/restore.sh /var/backups/netconfig-manag
 - グループを削除しても機器は削除されず、未分類に戻ります（そのグループを対象にしたスケジュールは無効になります）
 - グループの作成・変更と所属の変更は、機器の登録と同じく管理者の権限が必要です
 
+## 機器の設置場所・担当・タグ
+
+機器に、説明とグループのほかに、次の 3 つの属性（どれも任意）を持たせられます。「どこに置いてあるか」「だれが担当か」と、グループとは別の横断的な分類（「本番」「検証」「更新予定」など）に使います。
+
+- **設置場所**（200 文字まで。例: 本社 3F サーバー室 ラック A-12）
+- **担当**（100 文字まで。部署・チーム名を書きます（個人名は避けてください）。例: ネットワーク担当、運用チーム A。**ログインのユーザーとはひもづけません**）
+- **タグ**（複数。1 つ 30 文字まで・1 台 10 個まで・全体で 200 種類まで。API・CSV の 1 回の入力は 50 個まで）
+  - **保存する表記**: Unicode の NFC にそろえ、前後の空白を取り、途中の空白（全角を含む・連続）は 1 つの半角空白にまとめます。長さはこの整えたあとのコードポイントで数えます
+  - **同じタグとみなす基準**: `NFKC` して小文字にした文字列が同じもの（`PROD` と `ＰＲＯＤ`・`ｺｱ` と `コア`・濃点を分けた「か゛」と「が」は同じタグ）。表示は最初に登録した表記です。この基準の文字列も 30 文字までで、超えるタグ（NFKC で文字が増える特殊な記号など）は使えません
+  - **使えない文字**: カンマ・セミコロン（全角の `，` `；` を含む。CSV の区切りと紛れるため）・改行などの制御文字・ゼロ幅の文字や BOM・向きの制御などの書式文字
+  - どの機器にも付いていないタグは、機器の保存のときに自動で消えます（タグだけの管理画面はありません）
+- **入力**: 機器の追加・編集のモーダルに「設置場所」「担当」「タグ」があります。タグは、入力して Enter かカンマで確定するチップの入力で、既存のタグが候補に出ます（↑↓ と Enter でも選べます）。Backspace で最後のタグを外せ、`;` やカンマ区切りの貼り付けは分けて入ります
+- **表示**: 機器のカードに、設置場所と担当を小さく、タグをチップで出します（4 個以上は 3 個＋「+N」）。項目が空の機器は今までどおりの見た目です。カードのタグのチップを押すと、そのタグで絞り込みます
+- **絞り込み**: ツールバーの「タグで絞り込み」で複数のタグを選べます（選んだすべてのタグを持つ機器だけ＝AND）。検索の欄は、名前・IP・モデル・S/N に加えて設置場所・担当にも当たります。絞り込みは画面で行います（機器は数百台の想定で、一覧の API は全件を返すため。`GET /api/devices/` に絞り込みの引数はありません）
+- **API**: 機器の作成・更新・一覧・1 件の応答に `location`・`owner`・`tags`（文字の配列）が増えます（既存の項目は変わりません）。更新では、`tags` を省くと変更せず、`[]` で全部外し、`location`・`owner` は `null` で消します。`GET /api/devices/tags` は、使われているタグと機器数（`[{"name": "本番", "device_count": 3}]`）を返します（機器の閲覧と同じ権限。API トークンでも呼べます）
+- **権限**: 設定は機器の登録・編集と同じく管理者だけ、見るのは全ロールです。変更は監査ログの「機器変更」に、変わった項目（`location`・`owner`・`tags`）として残ります
+- **台帳 CSV**: 末尾に「設置場所」「担当」「タグ」（`;` 区切り）の 3 列が増えます。既存の列の順は変わりません。ほかの CSV（コンフィグ検索の結果など）は変わりません
+- **同時に付けても壊れません**: 同じ新しいタグを同時に付ける操作があっても、一意制約の違反にはならず、どちらも成功します（`backend/app/services/device_tags.py`）
+- このタグは機器の分類用です。コンフィグ収集・コマンド実行・メンテナンス時間帯・通知の対象を「タグで選ぶ」ことはまだできません（今後の拡張ポイント）
+
 ## 機器の CSV 一括登録
 
 デバイス管理の「CSV 取り込み」で、CSV ファイルから複数の機器をまとめて登録できます（管理者のみ。機器の登録と同じ権限）。
@@ -463,7 +498,12 @@ sudo bash /opt/netconfig-manager/scripts/restore.sh /var/backups/netconfig-manag
   | Enable パスワード | | Cisco などの enable 用 |
   | 応答待ち時間（秒） | | 10〜600（空なら既定値） |
   | 説明 | | 最大 1000 文字 |
-- **台帳 CSV との関係**: 見出しは「台帳 CSV」（書き出し）とそろえてあり、台帳 CSV に「ユーザー名」「パスワード」の列を足して埋めれば取り込めます（「認証情報プロファイル」の列も台帳 CSV と共通です。プロファイルを使う行はユーザー名・パスワードを空のままにできますが、列の見出しは必要です）。台帳だけの列（モデル・シリアル番号など）は読み飛ばします。台帳 CSV は認証情報を書き出さないため、そのままでは取り込めません
+  | 設置場所 | | 最大 200 文字 |
+  | 担当 | | 最大 100 文字 |
+  | タグ | | `;`（全角の `；` も可）で区切って複数（カンマは CSV の区切りと紛れるので使いません）。例: `本番;コア`。長さ・個数・使えない文字は機器の登録と同じ規則で、違反した行はエラーになります（全体の 200 種類を超える行もエラー） |
+
+  設置場所・担当・タグの列が無い CSV は、今までどおり取り込めます。
+- **台帳 CSV との関係**: 見出しは「台帳 CSV」（書き出し）とそろえてあり、台帳 CSV に「ユーザー名」「パスワード」の列を足して埋めれば取り込めます（「認証情報プロファイル」の列も台帳 CSV と共通です。プロファイルを使う行はユーザー名・パスワードを空のままにできますが、列の見出しは必要です）。台帳だけの列（モデル・シリアル番号など）は読み飛ばします（「設置場所」「担当」「タグ」の列は台帳 CSV と共通で、そのまま取り込まれます）。台帳 CSV は認証情報を書き出さないため、そのままでは取り込めません
 - **SSH 鍵は CSV では登録できません**（パスワードが空の行はエラー）。鍵で接続する機器は、鍵を入れた認証情報プロファイルを指定するか、1 台ずつ登録してください
 - **エラーのある行**: 既定では 1 行でもエラーがあれば何も登録しません。「エラーのない行だけ登録する」を選ぶと、正しい行だけ登録します
 - **同じ名前の機器**: 既に同じ名前の機器がある行は「スキップする」（既定。同じファイルを何度取り込んでも同じ結果になります）か「エラーにする」を選べます。既存の機器を CSV で上書き（更新）はしません。ファイルの中での名前の重複はエラー、大文字小文字だけ違う名前・同じ IP の機器は警告だけで登録します
@@ -1212,10 +1252,10 @@ API が応答していても、worker やスケジューラーが止まってい
 | スケジュール | 有効な件数・最後に実行した時刻 | （表示のみ） |
 | 収集の状況 | `SYSTEM_STALE_DAYS`（既定 7 日）以上収集できていない有効な機器 | 注意として機器名を表示 |
 | メール送信 | メール送信を有効にしたときだけ。設定の不足と、最後の送信の結果。失敗で異常 | メールの通知が届かない |
-| 通信の設定の注意 | メールサーバーの「暗号化なしのパスワード」「証明書を検証しないパスワード・OAuth 2.0」（メール送信を有効にしたときだけ）と、外部 Git の `http://`。あれば注意（送信・push は止めず、通知もしません）。「宛先のドメインの制限なし」は既定の設定なので、正常のまま文だけ出します | パスワード・トークンの盗み見、社外への送信 |
+| 通信の設定の注意 | メールサーバーの「暗号化なしのパスワード」「証明書を検証しないパスワード・OAuth 2.0」（メール送信を有効にしたときだけ）と、外部 Git の `http://`、初期管理者がまだ `.env` の `ADMIN_PASSWORD` のままであること。あれば注意（送信・push は止めず、通知もしません）。「宛先のドメインの制限なし」「Redis の認証なし（`REDIS_PASSWORD`）」「変更済みの初期管理者の `ADMIN_PASSWORD` が残っている」は害が小さいので、正常のまま文だけ出します | パスワード・トークンの盗み見、社外への送信 |
 | ディスクの空き | コンフィグ履歴・ターミナルの記録の保存先（15% 未満で注意、5% 未満で異常） | 収集結果を保存できなくなる |
-| HTTPS の証明書 | 期限（30 日以内で注意、7 日以内で異常） | 画面を開けなくなる |
-| バックアップ | `scripts/backup.sh` の最後の結果（最後の成功の日時・保存先・サイズ・外部コピーの結果）。失敗で異常、外部への保管の失敗・`BACKUP_STALE_HOURS`（既定 36 時間）以上成功していないときは注意 | サーバーが壊れたときに戻せない |
+| HTTPS の証明書 | 期限（30 日以内で注意、7 日以内で異常）。`PUBLIC_URL` が `https://` なのに HTTPS で応答が無ければ注意（証明書を読み込めず HTTP で動いている可能性。「HTTPS の必須化」。この注意は通知しません） | 画面を開けなくなる・暗号化されずに流れる |
+| バックアップ | `scripts/backup.sh` の最後の結果（最後の成功の日時・保存先・サイズ・外部コピーの結果）。失敗で異常、外部への保管の失敗・`BACKUP_STALE_HOURS`（既定 36 時間）以上成功していない・暗号化のパスフレーズのファイルを root 以外が読める（`backup.sh` が確かめて伝える）ときは注意 | サーバーが壊れたときに戻せない・バックアップを復号される |
 | 外部 Git への push | 設定したとき（`GIT_EXPORT_URL`）だけ。最後の push の結果。失敗で異常（「今すぐ push」で再実行） | GitLab / Gitea のコンフィグが古いまま |
 | コンテナのイメージ | `setup.sh` が伝えた PostgreSQL・Redis・ビルドの土台のイメージの作成日時。`IMAGE_STALE_DAYS`（既定 60 日、0 で確認しない）より古い・取り直せなかったときは注意 | セキュリティ修正が入っていない |
 | 外部への接続 | プロキシ（ホスト:ポートと認証の有無だけ）・プロキシを通さない宛先・追加の CA の件数と期限・最後の「接続を確かめる」の結果。CA の期限切れ・30 日以内、確認の失敗は注意（通知はしません）。何も設定していなければ「—」（直接） | Webhook・メールの OAuth・脆弱性情報の取得が外へ出られない |
@@ -1237,7 +1277,7 @@ API が応答していても、worker やスケジューラーが止まってい
 - worker・スケジューラー・Redis の停止は、`SYSTEM_ALERT_AFTER_MIN` 分（既定 10 分）続いたときに通知します（更新・再起動中の一時的な停止では通知しません）
 - 長期間収集できていない機器・ディスク・証明書は、見つけたとき（機器は増えたとき、ほかは悪化したとき）に通知します
 - 同じ異常を繰り返し通知することはなく、復旧したときにもう一度通知します。発生と復旧はアクティビティ（システム）にも残ります
-- 確認は API のコンテナ（backend）が行うため、worker・スケジューラーが止まっていても通知できます。backend 自体やサーバーが止まった場合は通知できません（外部からの死活監視には `/api/health` を使ってください）
+- 確認は API のコンテナ（backend）が行うため、worker・スケジューラーが止まっていても通知できます。backend 自体やサーバーが止まった場合は通知できません（外部からの死活監視には `/api/health`、数値の監視には下の「外部の監視システムから監視する（Prometheus 形式）」を使ってください）
 - 収集しない機器が警告に出る場合は、その機器を「無効」にするか、`SYSTEM_STALE_DAYS=0` で確認を止めます。通知全体を止めるには `SYSTEM_WATCHDOG_ENABLED=false`
 - バックアップは、失敗するたびに（続けて失敗しても毎回）通知します。結果の記録が一度も無い環境（バックアップを使っていない・開発環境）では確認しません。ただし `setup.sh` でタイマーを登録したのに `BACKUP_STALE_HOURS` を過ぎても結果が届かないときは注意にします。`BACKUP_ON_CALENDAR` を週 1 回などにした場合は `BACKUP_STALE_HOURS` を間隔より長く（例: 192）し、確認しない場合は 0 にします
 
@@ -1245,6 +1285,84 @@ API が応答していても、worker やスケジューラーが止まってい
 
 `scripts/setup.sh` は、起動確認のあとに `python -m app.tools.selfcheck` を backend のコンテナで実行します。タスクを登録して worker が実行するか、スケジューラーからの定期実行が届くかまで確かめ、失敗した場合は worker・beat のログを表示して異常終了します（更新直後に「収集が動かない」状態に気づけます）。手動で確かめるときは `sudo podman exec <backend のコンテナ> python -m app.tools.selfcheck`。
 
+
+## 外部の監視システムから監視する（Prometheus 形式）
+
+Prometheus・Grafana・Zabbix などの外部の監視システムが、このアプリの状態（機器の数・収集の失敗・違反・システム状態の各項目など）を定期的に取りに来られるように、**Prometheus の text 形式**で出力します（`GET /api/metrics`）。**既定は無効**です。画面「システム状態」と同じ集計を、取りやすい形で出すもので、通知（システムの異常）の代わりではありません。
+
+### 有効にする
+
+1. 専用のトークンを作ります（24 文字以上のランダムな値）。ログイン用のトークン・利用者の API トークンとは**別の値**です
+
+   ```bash
+   openssl rand -hex 32
+   ```
+
+2. `.env` に書いて、`setup.sh` でコンテナを作り直します
+
+   ```
+   METRICS_ENABLED=true
+   METRICS_TOKEN=<上で作った値>
+   ```
+
+3. 監視システムから `Authorization: Bearer <METRICS_TOKEN の値>` を付けて `https://netconfig.example.com/api/metrics` を取りに来る設定にします（nginx は `/api/` を backend へ中継するので、nginx の設定の変更は要りません）
+
+| 設定（`.env`） | 既定 | 意味 |
+|---|---|---|
+| `METRICS_ENABLED` | `false` | `true` で `/api/metrics` を有効にする。無効のときは 404 |
+| `METRICS_TOKEN` | （空） | 監視システムが `Authorization: Bearer` で渡す専用の値。24 文字以上にします。`METRICS_ENABLED=true` なのに未設定・24 文字より短いときは、起動はできますが、起動時に警告を出し、`/api/metrics` は 503 を返します（短い値は受け付けません。無効のままなら検査しません） |
+
+- **認証**: 値は定数時間で比べます。ログインの JWT・利用者の API トークンでは使えません（401）。逆に、このトークンでほかの API は呼べません。誤り・無しは 401。トークンの値はログ・システム状態・エラーの応答に出さず、`collect_logs.sh` の調査用ログでも伏せます（`.env` の `METRICS_TOKEN` は、キー名の末尾が `TOKEN` のため）
+- **認証の失敗に回数の制限・遅延は付けていません**。値は 24 文字以上のランダムな文字列で、総当たりは現実的でないためです（`openssl rand -hex 32` なら 256 ビット）。短い・推測しやすい値にしないでください
+- 値が漏れたときは、`.env` の `METRICS_TOKEN` を作り直して `setup.sh` を実行します。出る内容は全体の数だけで、機器名・IP・コンフィグの中身は含みません
+- 外へ公開しない運用では、監視システムのある範囲からだけ `/api/metrics` に届くよう、前段のファイアウォール・プロキシで絞ってください
+
+### Prometheus の設定の例
+
+```yaml
+scrape_configs:
+  - job_name: netconfig
+    scheme: https
+    metrics_path: /api/metrics
+    scrape_interval: 60s
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/netconfig-metrics.token   # 値だけを書いたファイル（600）
+    tls_config:
+      ca_file: /etc/prometheus/netconfig-ca.crt                   # 自前の CA の証明書のとき
+    static_configs:
+      - targets: ["netconfig.example.com"]
+```
+
+Zabbix では、「HTTP エージェント」のアイテム（URL `https://netconfig.example.com/api/metrics`・ヘッダー `Authorization: Bearer <値>`）で本文を取り、「依存アイテム」の前処理「Prometheus パターン」（Zabbix 4.2 以降）で値を取り出せます。
+
+### 出る項目（機器ごとの値は出しません）
+
+機器名・IP などの機器ごとの系列は出さず、全体の数だけです（系列の数が機器の数で増えず、機器名が外へ出ません）。名前は `netconfig_` で始まる gauge です。
+
+| 名前 | 意味 |
+|---|---|
+| `netconfig_up` | アプリが応答している（常に 1）。DB・Redis に届かなくても 200 で返します |
+| `netconfig_info{version}` | バージョン（値は常に 1） |
+| `netconfig_component_status{component}` | システム状態の項目ごとの状態（`db`・`redis`・`worker`・`beat`・`collect`・`disk`・`cert`・`backup` など。項目が増えると自動で増えます）。0=正常、1=注意、2=異常、-1=確認できない・対象外。「アプリは生きているが DB が落ちている」は `netconfig_up 1` かつ `component_status{component="db"} 2` で見分けられます |
+| `netconfig_devices{state}` | 機器の数（`all`=全体、`active`=有効、`inactive`=無効） |
+| `netconfig_collect_last_success_age_seconds` | 全機器のうち最も新しい、収集の成功からの経過秒 |
+| `netconfig_collect_failing_devices` | 直近の収集に失敗している有効な機器の数 |
+| `netconfig_collect_never_devices` | 一度も収集していない有効な機器の数 |
+| `netconfig_collect_stale_devices` | `SYSTEM_STALE_DAYS` 日以上収集できていない有効な機器の数（0 で確認しない設定のときは出しません） |
+| `netconfig_compliance_violations` / `netconfig_compliance_violating_devices` | コンプライアンス違反の件数（有効なルール）・違反のある機器の数 |
+| `netconfig_baseline_drift_devices` | 基準の世代からずれている機器の数 |
+| `netconfig_startup_unsaved_devices` | 保存し忘れ（startup と running の不一致）の機器の数（`STARTUP_CHECK_ENABLED=false` のときは出しません） |
+| `netconfig_changes_unreviewed` / `netconfig_changes_unexpected` | 未確認の変更の数（`CHANGE_REVIEW_DAYS` 日以内）・「想定外」を付けた変更の数 |
+| `netconfig_ping_monitor_targets` / `netconfig_ping_monitor_down` | Ping の常時監視の対象の数・応答なしの数（Redis に届かないときは後者を出しません） |
+| `netconfig_maintenance_windows_active` | いま実施中のメンテナンス時間帯の数 |
+| `netconfig_backup_last_success_age_seconds` | 最後に成功したバックアップからの経過秒（記録があるとき） |
+| `netconfig_disk_free_ratio` | 保存先のディスクの空きの割合（0〜1。複数あるときは最も少ないもの） |
+| `netconfig_cert_days_left` | HTTPS の証明書の期限までの日数（確認できるとき。切れていれば負の数） |
+
+- 値の数え方はダッシュボード・システム状態と同じです（収集の失敗・未収集・違反・保存し忘れは、ダッシュボードと同じ関数 `services/overview.py` で数え、テストで突き合わせています）。DB に届かないときは DB の集計の項目（機器の数・収集・違反など）を出さず、届かない項目だけが欠けます
+- 監視システムが 15〜60 秒ごとに取りに来ても重くならないよう、集計した結果を **15 秒だけ**覚えます。同時に来た要求は 1 回の集計を待ちます（集計が 20 秒を超えたら `netconfig_up` だけを返します）
+- 例（Prometheus のアラート）: `netconfig_component_status{component="worker"} >= 2`（worker 停止）、`netconfig_collect_failing_devices > 0`、`netconfig_backup_last_success_age_seconds > 129600`
 
 ## 調査用のログをまとめる（起動しない・動きがおかしいとき）
 
@@ -1304,6 +1422,18 @@ bash /opt/netconfig-manager/scripts/collect_logs.sh
   - 文字コードは UTF-8、改行は LF（保存時にそろえた内容そのまま）
   - コンフィグには SNMP コミュニティや暗号化されたパスワードなどが含まれることがあるため、**ダウンロードしたことは監査ログに残ります**（機器・世代・サイズ）。画面での表示・比較は記録しません
 
+### 最新のコンフィグをまとめて保存（ZIP）
+
+「世代管理」画面の右上の「まとめて保存（ZIP）」で、**最新の世代のコンフィグ**を機器ごとに 1 ファイルにして、1 つの ZIP でダウンロードします（閲覧者以上。1 台分の「保存」と同じ権限です）。サーバーの移行前の控え、監査・棚卸しの資料、別のツールへの取り込みに使います。
+
+- **対象**: すべての機器／機器グループ（複数。「未分類」も選べます）／機器（複数）。無効な機器も、コンフィグがあれば含めます
+- **ファイル名**: ZIP は `netconfig-configs-YYYYMMDD-HHMM.zip`（時刻は `TIMEZONE`）。中は `<グループ名>/<機器名>.cfg`（グループが無い機器は `_未分類/`）。外部 Git への push と同じ決め方（`safe_name`）で、ファイル名に使えない文字・制御文字・先頭の `.` を無害化し（`../` や絶対パスは入れられません）、さらにこの ZIP では、Windows で展開できない名前（`CON`・`PRN`・`AUX`・`NUL`・`COM0`〜`COM9`・`LPT0`〜`LPT9`（上付きの数字 ¹²³ も）・`CONIN$`・`CONOUT$`。大文字小文字を問わず、末尾の空白とドットを除いて判定し、`NUL.cfg` のように拡張子が付いても同じ。グループのフォルダー名も）の先頭に `_` を付け、パス全体を 200 文字以内（グループ名は 80 文字まで、残りを機器名）に切り詰めます。同じ名前になる機器（切り詰めた結果・大文字小文字の違いを含む）は `-2`・`-3` を付けて分けます
+- **先頭の一覧（`_一覧.csv`）**: 機器名・ホスト / IP・機種・グループ・最新の収集日時・世代（コミット ID の先頭 7 文字）・ファイルのパス・状態（`OK` / `コンフィグなし`）。一度も収集していない機器は「コンフィグなし」で一覧に載せ、ファイルは作りません。続けて注意書きの `_注意.txt` を入れます。取り出したファイルは、展開した先でも自分だけが読める権限（0600）にしています
+- **コンフィグは 1 台分の保存と同じ内容そのまま**です。**パスワードのハッシュ・SNMP コミュニティ名・事前共有鍵などの秘密が入っている**ので、共有フォルダーやチャットに置かない・不要になったら消す・持ち出すときは暗号化する、など取り出したファイルの扱いに注意してください（閲覧者への伏せ字は未対応。判断待ちの Issue #8）
+- **監査ログ**: 「コンフィグのまとめて保存（ZIP）」として、誰が・範囲（`scope`）・指定したグループ / 機器の ID（`group_ids`・`device_ids`）・機器の数・ファイルの数・コンフィグなしの数・ZIP の大きさ（`bytes`）・展開後の大きさ（`raw_bytes`）と、**実際に ZIP に入れた機器の一覧**（`exported`＝機器の ID・名前・世代の 8 桁）を残します（コンフィグの中身は残しません）。一覧と指定は最大 1,000 件で、超えたら `truncated`・`exported_total`（全体の件数）を付けます。この記録は通常の 4,000 文字の上限を超えて保存し（JSON が途中で切れないように）、監査ログの画面は先頭の 5 件と「ほか N 件」だけを表示します。長い記録は、一覧では詳細を 4,000 文字で切って返し、画面の「全文を表示」で全体を取得して、機器の一覧を全件、スクロールできる枠に出します（API は `GET /api/audit/logs/{id}`、権限は一覧と同じ）。CSV 出力では、詳細のセルを 16,000 文字で切って印を付けます（表計算ソフトのセルの上限のため。全体は画面で読めます）
+- **負荷と上限**: ZIP は一時ファイルに書いてから返します（メモリに全部は積みません）。作っている間は 1 秒ごとに接続が切れていないか確かめ、切れたら作業を止めて一時ファイルを閉じます（途中で機器が削除されたときは 409 で、もう一度お試しくださいと返します）。同時に作れるのは 1 人 1 件・全体で `CONFIG_EXPORT_MAX_CONCURRENT` 件（既定 2）までで、超えると待たせずに 429 を返します。この枠は、ZIP を作り終えた時点ではなく、**応答を送り終えたとき**（送信の途中で切れたとき・一度も読まれなかったときも）に返すので、受け取りの途中で次の保存を始めて一時ファイルが重なることはありません。展開後の合計が `CONFIG_EXPORT_MAX_MB`（既定 500 MB）を超えるときは 413 で断り、グループや機器を絞るよう案内します
+- **API**: `POST /api/configs/export`（本文 `{"scope": "all" | "groups" | "devices", "group_ids": [...], "device_ids": [...]}`。`group_ids` の `"none"` は未分類）。応答は `application/zip`。API トークンは範囲が `full` のものだけが使えます（1 台分の保存は GET なので `read` でも使えますが、まとめて保存は POST なので `read` は 403。コンフィグ検索の CSV 出力 `POST /api/configs/search/export` と同じ扱いです）
+
 ### 変更へのコメント（作業内容のメモ）
 
 世代ごとに「どんな作業でこの変更が入ったか」をメモできます。後から差分を見返したとき、意図した変更かどうかを確かめるためのものです。
@@ -1362,7 +1492,7 @@ bash /opt/netconfig-manager/scripts/collect_logs.sh
 
 管理者は「監査ログ」画面で、誰が・いつ・何をしたかを確認できます。
 
-- **操作履歴**: ログイン（失敗を含む）、パスワード変更、ユーザーの強制ログアウト、ユーザー・機器（CSV 一括登録を含む）・踏み台・認証情報プロファイル・スケジュール・構成図・コンプライアンスのルールと例外・Ping監視の対象の変更、収集の実行、コンフィグのダウンロード、変更へのコメントの追加・変更・削除、変更の確認（確認済み・想定外・未確認に戻す・まとめて）、基準の世代の指定・解除、ターミナルの接続・切断、ターミナル記録の閲覧・検索、コマンド実行（誰が・どの機器に・どのコマンドを。出力は残さない）と結果の書き出し、監査ログ・アクティビティログ・コンフィグ検索結果の CSV 出力。パスワードや秘密鍵の値は残さず「変更した」ことだけを記録します
+- **操作履歴**: ログイン（失敗を含む）、パスワード変更、ユーザーの強制ログアウト、ユーザー・機器（CSV 一括登録を含む）・踏み台・認証情報プロファイル・スケジュール・構成図・コンプライアンスのルールと例外・Ping監視の対象の変更、収集の実行、コンフィグのダウンロード・まとめて保存（ZIP）、変更へのコメントの追加・変更・削除、変更の確認（確認済み・想定外・未確認に戻す・まとめて）、基準の世代の指定・解除、ターミナルの接続・切断、ターミナル記録の閲覧・検索、コマンド実行（誰が・どの機器に・どのコマンドを。出力は残さない）と結果の書き出し、監査ログ・アクティビティログ・コンフィグ検索結果の CSV 出力。パスワードや秘密鍵の値は残さず「変更した」ことだけを記録します
 - **ターミナルの記録**: SSH ターミナルの画面出力をセッションごとに記録し、画面上で再生できます（asciicast v2 形式。`.cast` としてダウンロードして asciinema でも再生可）
   - キー入力そのものは記録しません（enable のパスワードなど画面に表示されない入力が含まれるため）。入力したコマンドは機器のエコーとして画面出力に残ります
   - 記録は `terminal_logs` ボリューム（`/data/terminal-logs`）に保存。1セッションの上限は 20MB（`TERMINAL_LOG_MAX_BYTES`）
@@ -1390,6 +1520,7 @@ bash /opt/netconfig-manager/scripts/collect_logs.sh
 |---|:-:|:-:|:-:|
 | デバイス閲覧 | ✓ | ✓ | ✓ |
 | コンフィグ・差分の閲覧・比較（別の機器とも）・ダウンロード | ✓ | ✓ | ✓ |
+| 最新のコンフィグのまとめて保存（ZIP。`config:read`） | ✓ | ✓ | ✓ |
 | スケジュール閲覧 | ✓ | ✓ | ✓ |
 | 構成図の閲覧 | ✓ | ✓ | ✓ |
 | コンプライアンスの結果・ルールの閲覧 | ✓ | ✓ | ✓ |
@@ -1407,7 +1538,7 @@ bash /opt/netconfig-manager/scripts/collect_logs.sh
 | Ping監視の対象 IP の追加・編集・削除 | | ✓ | ✓ |
 | Ping監視の常時監視への追加・解除 | | ✓ | ✓ |
 | メンテナンス時間帯の登録・変更・削除・有効／無効（通知を止める計画作業の時間帯） | | ✓ | ✓ |
-| デバイス登録・編集・削除（CSV 一括登録・モニタリングの SNMP 設定を含む） | | | ✓ |
+| デバイス登録・編集・削除（CSV 一括登録・設置場所・担当・タグの設定・モニタリングの SNMP 設定を含む） | | | ✓ |
 | 踏み台サーバの登録・編集・削除、認証情報プロファイルの登録 | | | ✓ |
 | 認証情報プロファイルの編集・削除・機器への割り当て | | | 所有者と、共有したユーザーグループのメンバー |
 | スケジュール編集 | | | ✓ |
@@ -1431,11 +1562,13 @@ bash /opt/netconfig-manager/scripts/collect_logs.sh
 | ダッシュボードの閲覧 | ✓ | ✓ | ✓ |
 | コンフィグの横断検索（結果の CSV 出力を含む） | ✓ | ✓ | ✓ |
 | 機器台帳（モデル・シリアル番号など）の閲覧・CSV 出力 | ✓ | ✓ | ✓ |
+| 機器の設置場所・担当・タグの閲覧（タグでの絞り込み・タグの一覧） | ✓ | ✓ | ✓ |
 
 - 割り当ては `backend/app/core/permissions.py` の `ROLE_PERMISSIONS` だけで定義しています。変更する場合はここを編集してください（画面の表示も `/api/auth/me` が返す権限に従って自動で切り替わります）
 - 権限チェックはすべてサーバー側で行います。新しいAPIを追加するときは `dependencies=[Depends(require(Perm.XXX))]` を付けてください（付け忘れはテスト `test_every_protected_route_declares_a_permission` で検出されます）
 - ロールの変更・無効化は即座に反映されます（ログイン中のユーザーにも次のリクエストから適用）
 - パスワードの変更・リセットを行うと、それ以前に発行されたトークンは無効になります
+- **管理者がパスワードをリセットした利用者は、次のログインでパスワードの変更を求められます**（初期管理者と同じ仕組み。`users.must_change_password`。変更が済むまでは変更の画面だけが使え、API トークンの発行・利用もできません。2 段階認証を設定している人は、コードのあとに求めます）。ユーザー管理の一覧には、済むまで「変更待ち」の印を出します。監査ログのリセットの記録（`user.update`）の詳細に `must_change_password: true`、本人が変更を済ませた記録（`auth.password_change`）に `required_change: true` が残ります。管理者は自分自身をユーザー管理からリセットできない（本人の「パスワード変更」を使う）ので、自分が求められることはありません。新しい利用者の作成では求めません
 - **2 段階認証（ワンタイムパスワード）**: サイドバーの「2 段階認証」から本人が設定します。設定すると、ログインのときにパスワードのあとで認証アプリ（Google Authenticator・Microsoft Authenticator など）の 6 桁のコードを求めます。パスワードが漏れても、ほかの人はログインできません
   - 設定: **いまのパスワードを入れ直して**「設定を始める」を押し（漏れたログインのトークンだけで、ほかの人が自分の認証アプリを登録して本人を締め出せないように）、表示される QR コードを認証アプリで読み取り（読み取れなければ秘密鍵を手で入力）、表示されたコードで確認すると有効になります。そのとき**予備コード**（10 個）を 1 度だけ表示します。認証アプリを無くしたときに、確認コードの代わりに 1 回ずつ使えます（「予備コードを作り直す」で作り直せます）
   - コードは 30 秒ごとに変わり、前後 30 秒のずれまで受け付けます。同じコードは 2 度使えません。サーバーの時刻がずれているとコードが合わないため、サーバーの時刻を NTP で合わせておいてください
@@ -1515,6 +1648,7 @@ bash /opt/netconfig-manager/scripts/collect_logs.sh
 ## セキュリティ
 
 - **認証**: `/api/auth/token` と `/api/health` 以外の API はすべてログイン（または API トークン。「API トークン」参照）が必要です。WebSocket ターミナルは接続直後のメッセージでトークンを検証し（SSH の接続後にもう一度確認）、ターミナル権限が無ければ切断します。接続中の再検証は無操作の時間だけ（30 秒ごと。「無操作でのログアウト」）で、管理者の強制ログアウト・無効化・パスワードのリセット・削除・ターミナルの権限が無いロールへの変更、本人のパスワード変更・2 段階認証の設定と解除・ログアウトのときにサーバーから切断します（Ping監視の WebSocket も同じ。上記「強制ログアウト」の制約を参照）
+- **初期管理者のパスワード**: 起動時に作る初期管理者（`ADMIN_USERNAME`）は、**最初のログインでパスワードの変更を求めます**（`users.must_change_password`）。変更が済むまでは、パスワード変更・ログアウト・`/api/auth/me`・`/api/auth/activity` だけが使え、ほかの API は 403（ヘッダー `X-Password-Change: required`。画面はこれを見て変更の画面を出します）、ターミナル・Ping監視の WebSocket は close コード 4401・reason `password_change_required` で断ります。その利用者の API トークンは、変更が済むまで発行も利用もできません。2 段階認証を設定していれば、コードまで通ったあとに変更を求めます。新しいパスワードは今のものと違う値にします。初期のパスワードは `setup.sh` の最後の案内（または backend の起動ログ）に 1 回だけ出し、`.env` の `ADMIN_PASSWORD` は作成後は使われません。「システム状態」の「通信の設定の注意」は、初期管理者がまだそのパスワードのままなら注意、変更済みなら正常のまま「残っています。消してかまいません」と文だけ出します（照合はパスワードのハッシュで行い、結果はそのパスワードが変わるまで・最長 10 分覚えます。値・照合の結果はログに出しません）。管理者がほかの人のパスワードをリセットしたときも、同じく次のログインで変更を求めます（「ユーザーと権限」）
 - **機器パスワード**: DB には Fernet で暗号化して保存します。旧バージョンで平文保存されていたものは backend 起動時に自動で暗号化されます
 - **暗号鍵（`DEVICE_ENCRYPTION_KEY`・`SECRET_KEY`）**: 漏れた疑いがあるときは入れ替えます（下の「暗号鍵の入れ替え」）。`DEVICE_ENCRYPTION_KEY` は入れ替えたあと `rotate_key` で暗号化し直し、古い鍵を `.env` から外すまでが手順です。`SECRET_KEY` は JWT（ログインのトークン）の署名だけに使っています
 - **SSHホスト鍵**: known_hosts を `ssh_data` ボリューム（`/data/ssh/known_hosts`）で backend と worker が共有します
@@ -1528,11 +1662,12 @@ bash /opt/netconfig-manager/scripts/collect_logs.sh
 - **コマンド実行**: 設定を変えるコマンドを送らせないことが要です。許可リスト（機種ごとの先頭の語・絞り込み）・危険な文字の拒否・件数と長さの上限を、API と worker の両方で検証します（詳しくは「コマンド実行」）。出力には設定の中身が含まれるため、暗号化して保存し、`command:run`（`config:read` を持つロールだけ）がある人にだけ見せ、`COMMAND_RUN_RETENTION_DAYS` で削除します。監査ログには出力を入れません
 - **ログインの試行回数の制限**: 失敗を Redis で数え、同じユーザー名・同じ接続元から `LOGIN_MAX_FAILURES` 回（既定 5 回）、または同じ接続元から（ユーザー名を問わず）`LOGIN_MAX_FAILURES_PER_IP` 回（既定 20 回）失敗すると、`LOGIN_LOCK_MIN` 分（既定 15 分）その接続元からのログインを止めます（失敗を数える期間は `LOGIN_FAILURE_WINDOW_MIN`、既定 10 分）
   - ユーザー名だけでは止めないため、ほかの端末から管理者を締め出すことはできません。存在しないユーザー名でも同じように止まるので、応答からユーザーの有無は分かりません
-  - 止めたときは監査ログに「ログインの一時停止」を記録します。期限を待たずに解除するには `podman exec <redis のコンテナ> redis-cli --scan --pattern 'netconfig:login:lock:*'` で該当のキーを確認し、`redis-cli del <キー>` で削除します
+  - 止めたときは監査ログに「ログインの一時停止」を記録します。期限を待たずに解除するには `podman exec <redis のコンテナ> sh -c '[ -z "$REDIS_PASSWORD" ] || export REDISCLI_AUTH="$REDIS_PASSWORD"; redis-cli --scan --pattern "netconfig:login:lock:*"'` で該当のキーを確認し、同じ形で `redis-cli del <キー>` を実行して削除します（Redis の認証を設定していても動く書き方です。パスワードはコマンドの引数に出しません）
   - 試行はパスワードを照合する前に数えるため、同時に大量のリクエストを送っても上限を超えて照合されることはありません。成功したログインは回数に含めません
   - Redis に接続できないときは制限せずにログインを通します（Redis が止まっても管理者が入れるように）
   - ログイン中に**パスワード・確認コードを照合する操作**（パスワード変更・2 段階認証の設定の開始・有効化のコード・解除・予備コードの作り直し・API トークンの発行・管理者の確認）も、同じ回数（同じユーザー名・接続元のカウンタ）の中で照合します。上限を超えると、その間は正しい値でも 429 です（監査ログの「ログインの一時停止」の詳細は「本人の確認（パスワード変更）」など）。成功すれば、その試行は数えません
     - これらは「ユーザー名 × 接続元」の回数だけで数え、接続元全体の回数（`LOGIN_MAX_FAILURES_PER_IP`）には数えません（本人のブラウザから誤りを繰り返されても、同じ NAT の内側のほかの人のログインを止めないように）。「ユーザー名 × 接続元」はログインと共有するので、止まるとその人のその接続元からのログインも止まります。本人の確認に成功しても、それまでの誤りの回数は消しません（成功の 1 回分だけ戻します。消えるのはログインの完了と時間の経過だけ）。そのため、数回まちがえたあとに成功しても、同じ期間（`LOGIN_FAILURE_WINDOW_MIN`）の中でさらにまちがえると止まります
+- **Redis の認証**: 下の「Redis の認証」
 - **接続元 IP**: 監査ログ・ログインの制限で使う接続元 IP は、nginx が付ける `X-Forwarded-For`（利用者が送った値は nginx で上書き）から取ります。backend のポートを外部に公開しないでください（公開すると接続元を偽装できます）
 - **コンプライアンスの正規表現**: 利用者が入力した正規表現は `regex` パッケージで照合し、1回の評価（ルール × 機器）あたり `COMPLIANCE_REGEX_TIMEOUT` 秒（既定 2 秒）で打ち切ります（照合に時間のかかるパターン＝ReDoS で API・worker が止まらないように）。打ち切った評価は「エラー」になります。保存前の「試す」はオペレーター以上
 - **利用者が入力する正規表現の制限**: 無視する行・コンプライアンス（ルール・セクションの見出し・例外）・コンフィグ検索・ターミナル記録の検索の正規表現は、「読み込み（コンパイル）の重さの確認 → コンパイル → 時間切れ付きの照合」の順で扱います（`backend/app/core/safe_regex.py`）
@@ -1553,7 +1688,27 @@ bash /opt/netconfig-manager/scripts/collect_logs.sh
   - `X-Content-Type-Options: nosniff`・`X-Frame-Options: DENY`（CSP の `frame-ancestors 'none'` と同じく、ほかのサイトの枠内に表示させない）・`Referrer-Policy: same-origin`・`Permissions-Policy`（カメラ・マイク・位置情報などを使わない）
   - nginx の `location` の中に `add_header` を書くと、その場所では上のヘッダーが付かなくなります。設定を変えるときは `csp.inc` の `map` で値を切り替えてください
 - **依存パッケージの脆弱性**: GitHub Actions（`.github/workflows/audit.yml`）で push のたびと毎週月曜に `pip-audit`（backend）と `npm audit --omit=dev`（frontend）を実行します。backend の依存はロックファイルで全部の版を固定しており、`pip-audit` は本番に入る版そのものを検査します（更新の手順は「テスト」の「依存パッケージの更新」）
+  - CI の action はコミットの SHA で固定しています。CI で使う道具（`pip-audit`・`uv`）も、版を固定したハッシュ付きのロック（`backend/requirements-ci-tools.txt`。`scripts/lock_deps.sh` が生成）から、テストの環境とは別の venv に `--require-hashes` で入れます
   - 例外: paramiko の `PYSEC-2026-2858`（ssh-rsa＝SHA-1 署名を許可している）は除外しています。修正版の paramiko 5 は ssh-rsa を廃止しており、ssh-rsa しか使えない古いネットワーク機器へ接続できなくなるためです。古い機器が無くなったら paramiko 5 へ更新して除外を外してください
+
+### Redis の認証
+
+Redis（収集のキュー・ログインの試行回数・ログアウトの記録などを置く）は、コンテナの内部のネットワークだけで使いますが、ほかのコンテナを乗っ取られると Celery のキューにタスクを入れられる可能性があるため、パスワードを設定できます（`.env` の `REDIS_PASSWORD`）。
+
+- **空（既定）なら、今までどおり認証なし**です。既存の環境は、更新しても動きは変わりません（「システム状態」の「通信の設定の注意」に、正常のまま「Redis に認証を設定していません」と文だけ出します）
+- 設定すると、redis のコンテナが `--requirepass` で起動し（値はコンテナの中のシェルで展開するので、compose のコマンドの定義には出ません。他の秘密と同じく、コンテナの環境変数には入ります）、backend・worker・beat は `REDIS_URL`（`redis://redis:6379/0`）に認証情報を入れて接続します（Celery の broker・結果の保存先も同じ）。healthcheck・`collect_logs.sh`・`restore.sh` の `redis-cli` は、パスワードをコマンドの引数ではなく環境変数 `REDISCLI_AUTH` で渡します
+- **使える文字は英数字と `-` `.` `_` `~` だけ**です（URL にそのまま入れるため。ほかの文字は起動時のエラーで、値はエラーに出しません）。作り方の例: `openssl rand -hex 16`
+- **新規の導入**: `setup.sh` が英数字 32 文字の値を作って `.env` に書きます
+- **既存の環境で有効にする**: `bash scripts/setup.sh --reconfigure` を実行し、「Redis の認証を有効にしますか？」で `y` を選びます（`.env` に値を足し、redis とアプリのコンテナを一緒に作り直します）。手で `.env` に書いた場合も、`setup.sh`（または `podman-compose -f docker-compose.prod.yml up -d --force-recreate`）ですべてのコンテナを作り直してください。redis だけ・アプリだけを作り直すと、片方が古い設定のまま接続できなくなります
+- **無効に戻す**: `.env` の `REDIS_PASSWORD` を空にして `setup.sh` を実行します
+- ログ・画面に値は出しません（`collect_logs.sh` と `podman-compose` の出力の伏せ字は `PASSWORD` を含むキーを伏せます。Celery の起動の表示・接続の失敗のログは URL のパスワードを `**` にします）
+- `restore.sh` の `all`（`.env` を丸ごと戻す）でも、`REDIS_PASSWORD` は今の `.env` の値のままにします
+
+### 初期管理者のパスワード（控え方と、失ったとき）
+
+- `setup.sh` の「この表示は 1 回だけ」は**画面への表示**のことです。値は `.env` の `ADMIN_PASSWORD` に残り（行を消すまで）、`setup.sh` が取る `.env` の控え（`/root/netconfig-manager-backup/env-<日時>`。root だけが読める）と、バックアップ（`backup.sh` の `env`）にも入ります。確かめ方: `sudo grep '^ADMIN_PASSWORD=' /opt/netconfig-manager/.env`
+- `.env` の行を消すのは、次の順にしてください: ① 初期管理者で最初のログインをし、パスワードを変更する → ② 新しいパスワードを控える（パスワード管理ツールなど） → ③ できれば、ほかにも管理者のアカウントを作る → ④ `.env` の `ADMIN_PASSWORD=…` の行を消して `setup.sh` を実行する。残っていること自体の害は小さい（利用者がいる DB では使われません）ので、急いで消す必要はありません。まだ変更していないときは「システム状態」が注意を出します
+- **管理者がだれもログインできなくなったときに、パスワードを戻す手段は今は用意していません**（ほかの管理者がいれば、その人が「ユーザー管理」でリセットできます）。上の順序を守ってください（今後の拡張ポイント）
 
 ## 暗号鍵の入れ替え
 
@@ -1624,6 +1779,26 @@ bash /opt/netconfig-manager/scripts/collect_logs.sh
 ## 旧バージョンからの移行
 
 版ごとの変更（追加・変更・修正・セキュリティ・更新時の注意）は、[CHANGELOG.md](CHANGELOG.md) にまとめています。版を上げるコミットで、その版の項目を CHANGELOG.md の先頭に足します（`backend/tests/test_changelog.py` が足し忘れを検出します）。
+
+**v1.71.0 のまとめ**: 更新は今までどおり `setup.sh` で行えます。マイグレーションは `0044_user_must_change_password`（パスワードの変更待ちの印）と `0045_device_attributes`（機器の設置場所・担当・タグ）で、起動時に自動で適用されます。`.env` の新しい項目は `REDIS_PASSWORD`・`HTTPS_REQUIRED`・`STARTUP_DB_WAIT_SEC`・`METRICS_ENABLED`・`METRICS_TOKEN`・`CONFIG_EXPORT_MAX_CONCURRENT`・`CONFIG_EXPORT_MAX_MB` で、どれも書かなければ今までどおりです（Redis の認証・HTTPS の必須化・監視システム向けの出力は、設定したときだけ有効になります）。機器台帳の CSV は、末尾に 3 列（設置場所・担当・タグ）が増えます。**既存の環境は何もしなくてかまいません**（初回のパスワードの変更は新規の導入の初期管理者だけ。**動きが変わる点**: これからは、管理者がパスワードをリセットした利用者も、次のログインで変更を求められます）。例外: バックアップの暗号化のパスフレーズのファイル（`BACKUP_ENCRYPT_PASSPHRASE_FILE`）の権限が緩いと、「システム状態」の「バックアップ」が注意になり、通知も届きます（直し方: `sudo chown root:root <ファイル> && sudo chmod 600 <ファイル>`）。更新の直後に、「システム状態」に通知を伴わない注意が出ることがあります。1 つは「通信の設定の注意」で、初期管理者のパスワードが `.env` の `ADMIN_PASSWORD` のままのときに出ます（パスワードを変えると消えます。Redis の認証が無いことは、同じ項目に文として出るだけで、注意にはなりません）。もう 1 つは「HTTPS の証明書」で、`PUBLIC_URL` が `https://` なのに画面のコンテナの 443 番に届かないときに出ます。定期バックアップのユニットは、`setup.sh` の再実行で root 所有の写しを呼ぶものに置き換わります。下の節にまとめます。
+
+### v1.71.0 への更新で変わる点（#39 の残りの対応・起動の順序）
+
+更新は今までどおり `setup.sh` で行えます。マイグレーションは `0044_user_must_change_password`（起動時に自動で適用）です。
+
+- **動きが変わる**: 管理者がパスワードをリセットした利用者は、次のログインでパスワードの変更を求められます（「ユーザーと権限」。更新の前にリセットされた人は対象外）。`GET /api/users/` の各ユーザーに `must_change_password` が増えました
+- **最初のログインでのパスワードの変更**: 起動時に作る初期管理者だけが対象です。**更新では既存の利用者はすべて対象外**（列の既定は false）なので、誰も締め出されません。新規の導入では、初期管理者が最初のログインで変更を求められます（「セキュリティ」の「初期管理者のパスワード」）。`POST /api/auth/change-password` は、変更が必要な人が今と同じパスワードを送ると 400 です。`GET /api/auth/me` の応答に `must_change_password` が増えました
+- **`.env` に残った `ADMIN_PASSWORD`**: 利用者がいる DB では使われません。「システム状態」の「通信の設定の注意」は、**初期管理者がまだそのパスワードのままのときだけ**注意（ナビの印）になり、変更済みなら正常のまま「残っています。消してかまいません」と文だけ出します（通知はしません）。`setup.sh` は既存の `.env` を変えず、更新のたびに案内します。消す順序は「初期管理者のパスワード（控え方と、失ったとき）」
+- **Redis の認証**: `REDIS_PASSWORD` が未設定（既存の環境）なら今までどおり認証なしです。`setup.sh` は既存の `.env` に足しません（有効にする手順は「Redis の認証」）。新規の導入だけ、`setup.sh` が作ります。redis のコンテナの起動コマンド・healthcheck の書き方が変わるので、更新では redis のコンテナも作り直されます（データ＝ `redis_data` のボリュームはそのまま）
+- **定期バックアップは root 所有の写しを呼ぶようになります**: `setup.sh` の再実行で、`/usr/local/libexec/netconfig-manager/` に `backup.sh`（と `lib/os.sh`）を写し、ユニット（`netconfig-backup.service`）をそちらを呼ぶものに置き換えます（`setup.sh` を実行するまでは、今までどおりリポジトリの中のものが動きます）。手で `bash scripts/backup.sh` を実行する使い方は変わりません。戻すには、ユニットの `ExecStart` をリポジトリの `scripts/backup.sh` に書き換えて `systemctl daemon-reload`（`setup.sh` を実行すると、また写しを呼ぶものになります）
+- **バックアップのパスフレーズのファイル**: 権限が緩い（所有者が root でない・グループかほかの人の権限がある）と、`restore.sh` も警告し、「システム状態」の「バックアップ」が注意になり、「システムの異常」として通知されます（バックアップ・復元は止めません）。`sudo chown root:root <ファイル> && sudo chmod 600 <ファイル>` で直ります
+- **HTTPS**: `HTTPS_REQUIRED`（既定 `false`＝今までどおり）が増えました（「HTTPS の必須化」）。`PUBLIC_URL` が `https://` なのに frontend の HTTPS に届かないとき、「システム状態」の「HTTPS の証明書」が「—」ではなく注意になります（画面に出すだけで、通知はしません）。外部の装置で HTTPS を終端している構成なら `SYSTEM_CERT_ENDPOINT=` を空にするとこの確認を止められます
+- **worker・beat の起動の待ち**: worker・beat は起動時に、DB のマイグレーションの版がコードと一致するまで待ちます（2 秒ごと、上限 `STARTUP_DB_WAIT_SEC`＝既定 180 秒）。上限を過ぎた・DB に届かないときは、警告を出してそのまま起動します（backend が壊れていても worker が永久に起動しない、を避けるため）。待ちたくないときは `STARTUP_DB_WAIT_SEC=0`
+- **CI**: `pip-audit`・`uv` をハッシュ付きのロック（`backend/requirements-ci-tools.txt`）から入れるようにしました（運用への影響はありません）
+
+### v1.71.0 への更新で変わる点（機器の設置場所・担当・タグ）
+
+DB の変更はマイグレーション `0045_device_attributes`（`devices` に `location`・`owner`、タグの `tags`・`device_tags`）で、起動時に自動で適用されます。**既存の環境は何もしなくてかまいません**（既存の機器は設置場所・担当が空、タグなしになります）。API は項目が増えるだけで、既存の項目は変わりません。**機器台帳の CSV の末尾に「設置場所」「担当」「タグ」の 3 列が増えます**（列の順で読んでいる取り込み側のスクリプトなどがあれば確かめてください。既存の列の順は変わりません）。
 
 **v1.70.0 のまとめ**: 更新は今までどおり `setup.sh` で行えます。マイグレーションは `0042_user_last_login`（最終ログインの記録）と `0043_maintenance_windows`（メンテナンス時間帯）で、起動時に自動で適用されます。`.env` の新しい項目は `DEVICE_ENCRYPTION_KEY_OLD`（暗号鍵の入れ替え）と `USER_INACTIVE_DAYS`（使われていないアカウント）で、どちらも書かなくてかまいません。**既存の環境は何もしなくてかまいません**。下の 3 つの節は、機能ごとの変わる点です。
 
@@ -1837,7 +2012,7 @@ netconfig-manager/
 │   ├── check_env.sh             # 導入前チェック
 │   ├── import_cert.sh           # HTTPS 化（証明書の取り込み）
 │   ├── lock_deps.sh             # backend の依存のロックファイルの生成・確認（uv）
-│   ├── backup.sh                # バックアップ（setup.sh が毎日実行するよう登録）・サーバー外へのコピー・結果の報告
+│   ├── backup.sh                # バックアップ（setup.sh が root 所有の写し＝/usr/local/libexec/netconfig-manager/ を毎日実行するよう登録）・サーバー外へのコピー・結果の報告
 │   ├── restore.sh               # バックアップからの復元
 │   └── collect_logs.sh          # 調査用のログをまとめる（起動しない・動きがおかしいとき）
 ├── backend/
@@ -1847,6 +2022,8 @@ netconfig-manager/
 │   ├── requirements.txt         # ロックファイル（全部の版とハッシュ。lock_deps.sh で生成し、手で編集しない）
 │   ├── requirements-dev.in      # テスト用の依存パッケージ
 │   ├── requirements-dev.txt     # テスト用のロックファイル（本番の依存も同じ版で含む）
+│   ├── requirements-ci-tools.in # CI の道具（pip-audit・uv）
+│   ├── requirements-ci-tools.txt # CI の道具のロックファイル（ハッシュ付き。CI が別の venv に --require-hashes で入れる）
 │   ├── alembic.ini              # DBマイグレーション設定
 │   ├── migrations/versions/     # マイグレーション
 │   ├── tests/                   # pytest
@@ -1860,6 +2037,7 @@ netconfig-manager/
 │       │   ├── image_report.py  # コンテナのイメージの作成日時をアプリに記録（setup.sh が podman exec で実行）
 │       │   ├── encrypt_recordings.py  # 既存の平文のターミナル記録を暗号化（podman exec で実行）
 │       │   ├── rotate_key.py    # 暗号鍵の入れ替え: 古い鍵（DEVICE_ENCRYPTION_KEY_OLD）のデータを今の鍵で暗号化し直す（podman exec で実行）
+│       │   ├── wait_for_db.py   # worker・beat の起動時に、DB のマイグレーションの完了を待つ（Celery の起動のシグナルから呼ぶ。上限 STARTUP_DB_WAIT_SEC）
 │       │   └── selfcheck.py     # 更新後の自己診断（worker・スケジューラーが動くか。setup.sh が実行）
 │       ├── core/
 │       │   ├── api_docs.py      # API の一覧（DOCS_ENABLED のときの /docs・/openapi.json。外部のスクリプトを使わない）
@@ -1879,7 +2057,7 @@ netconfig-manager/
 │       ├── models/
 │       │   ├── __init__.py      # モデル登録
 │       │   ├── base.py
-│       │   ├── device.py        # Device / DeviceGroup / JumpHost / CredentialProfile / ConfigSnapshot / ConfigComment / CollectLog / Schedule
+│       │   ├── device.py        # Device / DeviceGroup / Tag / DeviceTag / JumpHost / CredentialProfile / ConfigSnapshot / ConfigComment / CollectLog / Schedule
 │       │   ├── topology.py      # TopologyMap（構成図）
 │       │   ├── compliance.py    # ComplianceRule / ComplianceResult / ComplianceException
 │       │   ├── ignore_rule.py   # ConfigIgnoreRule（収集時に無視する行の正規表現。機種・機器ごと）
@@ -1921,6 +2099,7 @@ netconfig-manager/
 │       │   ├── notifications.py # 通知設定（自分）・ユーザーグループ・通知先の確認
 │       │   ├── ping.py          # Ping監視の対象 CRUD・WebSocket で結果を配信・常時監視の登録 / 状態 / 推移
 │       │   ├── system.py        # システムの状態（worker・スケジューラーの稼働など）
+│       │   ├── metrics.py       # 外部の監視システム向けの出力 GET /api/metrics（Prometheus 形式。専用のトークンで認証。METRICS_ENABLED のときだけ有効）
 │       │   ├── dashboard.py     # ダッシュボードの要約（収集状況・直近の変更・違反・次のスケジュール）
 │       │   ├── monitoring.py    # モニタリング（SNMP 設定・帯域・FW ヒット数。MONITORING_ENABLED のときだけ有効）
 │       │   ├── vulns.py         # 脆弱性・サポート期限（要約・一覧・機器別・確認済み・サポート終了日の手入力・いま取得。VULN_ENABLED のときだけ有効）
@@ -1936,10 +2115,14 @@ netconfig-manager/
 │           ├── collect_state.py # 収集の進み具合（待ち・収集中・再試行待ち）を Redis に置く
 │           ├── device_lock.py   # 機器ごとのロック（同じ機器への SSH 処理を 1 つずつ）の延長・途中で外れたことの検出
 │           ├── hostkeys.py      # TOFU で新しく登録した SSH ホスト鍵をアクティビティ・監査ログに残す
+│           ├── config_export.py # 最新コンフィグの一括ダウンロード（ZIP。一時ファイルに作る・同時実行と大きさの上限・ファイル名の無害化）
+│           ├── overview.py      # ダッシュボードと /api/metrics が共通で使う集計（最新の収集結果・違反・保存し忘れ）
+│           ├── metrics.py       # /api/metrics の集計と書式（Prometheus の text 形式。結果を 15 秒覚える）
 │           ├── config_search.py # コンフィグの横断検索（最新コンフィグを1行ずつ照合、時間制限つき。CSV 用に全行も返す）
 │           ├── inventory.py     # 機器台帳の自動取得（機種ごとのコマンドと show version などの読み取り）
 │           ├── startup_check.py # 保存し忘れの検出（startup-config と running-config の比較）
 │           ├── device_import.py # 機器の CSV 一括登録（文字コードの判別・列の対応・行ごとの検証）
+│           ├── device_tags.py   # 機器のタグ（正規化・付け外し・付いていないタグの掃除・同時に作っても壊れない作り）
 │           ├── activity.py      # アクティビティログの記録とイベントの一覧
 │           ├── audit.py         # 操作履歴の記録・ターミナルの記録（asciicast とテキスト）・保持期間
 │           ├── terminal_text.py # ターミナルの画面出力を読めるテキストに直す（制御文字・打ち直しの跡を除く）
@@ -1966,7 +2149,7 @@ netconfig-manager/
 └── frontend/
     ├── Dockerfile               # dev / prod マルチステージ
     ├── build-ca/                # ビルド用の追加の CA の写し（backend と同じ。npm ci・apk upgrade の間だけ使う）
-    ├── nginx/                   # 本番用 nginx 設定（HTTP / HTTPS を起動時に自動選択・セキュリティヘッダー。CSP の値は csp.inc）
+    ├── nginx/                   # 本番用 nginx 設定（HTTP / HTTPS を起動時に自動選択（40-netconfig-tls.sh。HTTPS_REQUIRED=true なら証明書が無い・読めないときに起動を止める）・セキュリティヘッダー。CSP の値は csp.inc）
     ├── package.json
     ├── package-lock.json
     ├── tsconfig.json
@@ -1984,13 +2167,16 @@ netconfig-manager/
         ├── help/                # アプリ内のヘルプの文（types.ts・topics.ts と、大項目ごとの content/。画面を足したら項目も足す）
         ├── components/
         │   ├── CsvButton.tsx    # CSV・ファイルのダウンロード（監査ログ・アクティビティ・世代管理）
+        │   ├── ConfigExportModal.tsx # 最新のコンフィグをまとめて保存（ZIP）。対象（すべて・グループ・機器）を選ぶ
         │   ├── DeviceImportModal.tsx # 機器の CSV 一括登録（内容の確認 → 登録）
+        │   ├── TagInput.tsx     # タグの入力（Enter・カンマで確定するチップ・既存のタグの候補・貼り付け）
         │   ├── MaintenanceActive.tsx # 実施中のメンテナンス時間帯の取得・ダッシュボードの印
         │   ├── MailServerTab.tsx # 通知設定の「メールサーバー」（SMTP Auth・OAuth 2.0 の設定・テストメール）
         │   ├── BaselineModal.tsx # 基準にする・解除するモーダル・「基準」のバッジ（世代管理・変更の確認で共通）
         │   ├── StartupDiffModal.tsx # 保存されていない変更（startup → running の差分）のモーダル
         │   ├── MfaModal.tsx     # 2 段階認証の設定（QR コード・確認・予備コード・解除）
         │   ├── HelpLink.tsx     # 画面の見出しの横の「?」（その画面のヘルプの項目へ）
+        │   ├── FirstPasswordChange.tsx # 最初のログインでのパスワードの変更（変更が済むまで、この画面だけを出す）
         │   ├── ApiTokenModal.tsx # API トークンの一覧・発行（値は発行直後に 1 回だけ表示）・失効
         │   └── ReviewModal.tsx  # 変更の確認のモーダル・状態のバッジ（変更の確認・世代管理で共通）
         └── pages/
@@ -2024,6 +2210,21 @@ netconfig-manager/
 
 ---
 
+## ライセンス
+
+[MIT License](LICENSE) です。
+
+依存しているライブラリは、それぞれのライセンスに従います（2026-12 時点の調査）。
+
+- backend（Python）: 大半は MIT・BSD・Apache-2.0。LGPL のものは Paramiko・scp（LGPL-2.1）と icmplib（LGPL-3.0）の 3 つで、どれも改変せずに依存として使っています
+- frontend（npm）: 直接の依存は MIT（開発用の TypeScript・Playwright は Apache-2.0）
+- 同梱しているフォント（Inter・JetBrains Mono・Noto Sans JP）: SIL Open Font License 1.1
+- GPL・AGPL のものはありません
+
+依存を足す・更新するときは、ライセンスも確かめてください。
+
+---
+
 ## 今後の拡張ポイント
 
 - **脆弱性・サポート期限の拡張**: NVD による「候補」（Palo Alto・Fortinet 以外の機種。IOS XE・ASA・NX-OS・IOS の完全一致・EOS が候補。Junos は版の対応が確かめられず見送り。CPE が付いていない CVE は照合できない。NVD の利用条件の表示が必要）、Cisco の公開 CSAF（`www.cisco.com/.well-known/csaf/`。アプリのサーバーから取れるかの確認が先）。FortiOS で「機器の系列が勧告に載っているどの系列よりも新しい」ときに、系列の最初の公開日（endoflife.date の FortiOS の系列の公開日など。根拠のデータを確かめてから）を使って非該当にする案（いまは候補のまま。画面では折りたたむ）。FortiGate 6000 / 7000 系（FortiOS-6K7K）の照合、Fortinet の過去の勧告の一括の取り込み（ID と文書の URL の種を同梱する案）。Cisco の登録制の API（Cisco PSIRT openVuln）は対象外です（登録して鍵を設定する形で追加できます）。機器のカードへの表示、機能の設定（特定の機能を使っている機器だけ）まで見た絞り込み
@@ -2036,6 +2237,10 @@ netconfig-manager/
 - **通知機能の拡張**: Teams の実環境での確認と、Teams 宛の本文の改良（Adaptive Card の色・列の表示、特定の人へのメンション）、Teams のチャネルへ直接送る Graph API 方式（アプリ登録が必要）、メールの Microsoft Graph（HTTPS）での送信（SMTP のポートを開けられない環境向け）、クライアントシークレットの期限の通知
 - **定期レポートの拡張**: 集計を期間ごとに 1 回だけ集めて設定ごとの範囲をメモリで絞る作り直し（設定が多いとき）、PDF / CSV の添付、任意の期間（日付を指定したレポート）、ユーザーグループの設定のプレビュー・「いま送る」、期間内の件数を履歴として残していない項目（基準のずれ・保存し忘れ・未確認の変更）の推移、レポートごとの項目の選択
 - **バックアップの拡張**: S3 などへの転送の組み込み（今は `BACKUP_POST_COMMAND` で対応）、公開鍵での暗号化（age など。サーバーに復号の鍵を置かない形）、署名か HMAC による出どころの確認（暗号化していないバックアップも確かめられるように）、平文の作業用のファイルを置かずに書庫へ流し込む形、定期バックアップが root で動かすスクリプトを root 所有の場所（`/usr/local/libexec/` など）へ写して動かす形（今はリポジトリの中のものを動かし、所有者が root でなければ警告するだけ）
+- **管理者のパスワードを戻すコマンド**: 管理者がだれもログインできなくなったときに、サーバーで実行して一時的なパスワードを設定する（`podman exec` で実行。次のログインで変更を求める）
+- **パスワードの変更の強制の拡張**: 管理者が新しく作った利用者にも最初のログインで変更を求める（既存のテスト・使い方の見直しが要るため今回は見送り）、パスワードの有効期限・過去のパスワードの再利用の禁止・強さの基準（文字の種類）
+- **Redis の認証の拡張**: ACL（利用者ごとの権限。worker と API で使えるコマンドを分ける）、TLS での接続、パスワードの入れ替えの手順（今は `.env` を変えて全コンテナを作り直す）
+- **HTTPS の必須化の拡張**: `HTTPS_REQUIRED=true` を新規の導入の既定にする（証明書を取り込むまで画面に入れないため、今は案内だけ）、証明書の自動更新（ACME）
 - **パスワード管理**: HashiCorp Vault 連携
 - **暗号鍵の入れ替えの拡張**: `SECRET_KEY` を入れ替えても全員がログアウトしない形（古い値でも検証する期間を設ける）、古い鍵のままの件数をシステム状態で数え直す仕組み（今は最後の `rotate_key` の結果を出すだけ。全部を復号するので worker の定期処理にする案）、画面からの `rotate_key` の実行、古いバックアップを新しい鍵で作り直す仕組み（今は手順で扱う）
 - **踏み台の多段化**: 2段以上の踏み台経由（現在は1段まで）
@@ -2054,11 +2259,14 @@ netconfig-manager/
 - **モニタリング（試験導入）の本採用**: 既定を有効に切り替え。使用率のしきい値超えの通知、構成図の接続線への使用率の表示、FortiGate の VDOM・PAN-OS の複数 vsys 対応、他機種（Cisco ASA など）のヒット数
 - **ルール集の拡張**: 実機での書式の確認（全機種）と、確かめきれなかったひな形の追加（Yamaha の SNMP・UPnP・ログインタイマーなど）、ほかの機種（Huawei・HPE・Dell・MikroTik など）、バージョンごとの出力の違いへの対応、ひな形の更新を既存のルールへ反映する仕組み（いまは名前が同じものは追加しないだけで、内容は更新しない）、直し方の機器への投入（コマンド実行との連携。確認と承認の流れが要る）、直し方の検索・並べ替え
 - **コンプライアンスの検査の非同期化**: ルールの作成・更新の直後の全機器の検査（照合）が API のイベントループの上で動くため、機器が多いと応答が遅れる。スレッドか worker へ移す
+- **機器の設置場所・担当・タグの拡張**: コンフィグ収集・コマンド実行・メンテナンス時間帯・通知・スケジュールの対象を「タグで選ぶ」、通知の本文・ダッシュボードへの設置場所・担当・タグの表示、タグの管理の画面（名前の変更・統合・色）、機器の一覧の API への絞り込みの引数（`tag`・`location`・`owner`。いまは画面で絞り込み）、複数台まとめてのタグの付け外し、タグ・担当ごとの集計、担当をログインのユーザー・ユーザーグループとひもづける案
 - **CSV 一括登録の拡張**: 既存の機器の CSV による更新（上書き）、SSH 鍵での一括登録、未登録のグループの自動作成、タブ区切り（TSV）の貼り付け
 - **Ubuntu 24.04 LTS の実機での確認と対応 OS の拡張**: 実機での導入・更新の確認（「Ubuntu 24.04 LTS で使う」の確認項目）、Podman・podman-compose の版の差で出た問題の吸収、Debian 12 の確認、ユニットそのものが無い環境への `podman-restart.service` の自動配置、RHEL 系の `podman-restart.service` が `unless-stopped` のコンテナを起動するかの本番での確認、Ubuntu の `podman-compose` を新しい版へ上げる手順
 - **コマンド実行専用のキューと worker**: いまは worker 1 つ（`-c 4`）の中で、同時に接続するコマンド実行を `COMMAND_RUN_WORKER_SLOTS`（既定 2）に抑えて枠を残しています。専用のキュー（`task_routes` で `run_command_device` を `commands` キューへ）と、それだけを受ける worker のコンテナ（`-Q commands -c N`）に分けると、ほかの処理と完全に切り離せます。そのためには compose（両方の `docker-compose*.yml`）へのサービスの追加、既存の worker を `-Q celery` に限る変更、`setup.sh` の起動・確認の対象、システム状態の worker の生存確認（今はハートビート 1 つ）を専用の worker にも広げること、`collect_logs.sh` の対象、README の構成図・運用手順の更新が要ります
 - **SSH ホスト鍵の管理画面**: known_hosts の行の一覧・削除（機器の入れ替え時に今はファイルを直接編集）、TOFU での新規登録をシステム状態・通知に出すこと、`strict` の事前登録を画面から行うこと
 - **コマンド実行の拡張**: MikroTik RouterOS への対応（メニュー名の許可リスト方式で対応する想定）、スケジュール実行（定期的に `show` を取って比べる）、設定の投入（承認・確認の仕組みとセットで）、時刻・カウンタなど毎回変わる部分を除いた「同じ出力」のまとめ、機器グループ単位の権限、実機での機種ごとの許可リストの確認（Yamaha・NetScaler・Nokia などの絞り込み）、出力が大きいときの分割取得（今は 1 回の応答にまとめて返す）、失敗したコマンドまでの出力の保持（今は 1 台の接続が途中で失敗するとその機器の出力は残らない）
+- **まとめて保存（ZIP）の拡張**: 過去の世代の指定（日付・コミットを選んで、その時点のコンフィグをまとめる）、パスワード付き（暗号化）の ZIP、定期的な書き出し（スケジュール＋保存先の指定）、閲覧者への秘密の伏せ字（Issue #8 の判断しだい）、機種・条件で絞った対象
+- **外部の監視システム向けの出力の拡張**: 機器ごとの値（応答なし・収集の失敗の機器名。出す範囲の判断が先）、SNMP・Ping の応答時間・帯域の使用率、OpenMetrics 形式、ヒストグラム（収集にかかった時間）、通信を許す接続元 IP の指定、トークンの複数発行・期限
 - **コンフィグ検索の拡張**: 世代の多い環境向けに過去の世代の検索を Celery のタスクにして結果を後で受け取る形、登録済みの機器がある機種だけを選択肢にする
 - **API トークンの拡張**: 権限を細かく選べるトークン（API・機器グループごと）、接続元 IP の制限、期限が近いトークンの通知、ログインした人だけが見られる API の一覧（今は本番では `python -m app.tools.api_list` だけ）、トークンで使える API の拡大（認証情報を扱う操作を、別の確認の仕組みとセットで）
 - **導入・更新のプロキシの拡張**: 秘密を compose の `environment:` ではなく `env_file:` で渡す形への移行（`podman run` の引数・プロセスの一覧に出なくなる。既存の秘密すべてに及ぶ）、`setup.sh` だけをダウンロードした初回の clone での追加の CA、AlmaLinux 10（Podman 5・SELinux）の実機での確認

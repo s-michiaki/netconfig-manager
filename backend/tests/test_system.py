@@ -449,3 +449,48 @@ def urllib_host(url: str) -> str:
     from urllib.parse import urlsplit
 
     return urlsplit(url).hostname or ""
+
+
+def test_backup_weak_passphrase_file_is_flagged():
+    """#39 の 8: backup.sh が「パスフレーズのファイルの権限が緩い」と伝えたら、成功のまま注意（warn）にする"""
+    from app.tools import backup_report
+
+    report(*ok_args(**{"--encrypted": "yes"}), "--passphrase-weak")
+    state = asyncio.run(system.load_backup_state())
+    assert state["last"]["passphrase_weak"] is True
+    c = asyncio.run(system.check_backup(utcnow()))
+    assert c.status == "warn" and "パスフレーズのファイル" in c.summary and c.items == ["passphrase"]
+    report(*ok_args(**{"--encrypted": "yes"}))  # 付けなければ今までどおり（古い backup.sh の呼び出しも同じ）
+    assert "passphrase_weak" not in asyncio.run(system.load_backup_state())["last"]
+    assert asyncio.run(system.check_backup(utcnow())).status == "ok"
+    assert backup_report.parse_args(["result", "--status", "ok"]).passphrase_weak is False
+
+
+def test_https_down_is_shown_but_not_notified(ctx, monkeypatch):
+    """#39 の 6: PUBLIC_URL が https:// なのに HTTPS に届かない（https_down）は画面に出すだけで通知しない
+    （外部の装置で HTTPS を終端している構成・frontend の再起動と重なったときに誤って通知しないように）。期限の通知は今までどおり"""
+    c, admin, sent = ctx["c"], ctx["admin"], ctx["sent"]
+    c.put("/api/notifications/me", json={"mode": "custom", "slack_webhook": SLACK, "on_change": False, "on_system": True},
+          headers=admin)
+    monkeypatch.setattr(settings, "SYSTEM_CERT_ENDPOINT", "frontend:443")
+    monkeypatch.setattr(settings, "PUBLIC_URL", "https://netconfig.example.test")
+    now = utcnow()
+    beat(now)
+
+    def down(h, p):
+        raise OSError("connection refused")
+    monkeypatch.setattr(system, "fetch_cert_expiry", down)
+    wd = system.Watchdog()
+    tick(wd, now)
+    sent.clear()
+    assert not [x for x in tick(wd, now) if x[0] == "cert"]
+    cert = by_key(c, admin)[1]["cert"]
+    assert cert["status"] == "warn" and "SYSTEM_CERT_ENDPOINT を空にするとこの確認を止められます" in cert["summary"]
+    # 届くようになっても「復旧」の通知は出ない（異常として覚えていないので）
+    monkeypatch.setattr(system, "fetch_cert_expiry", lambda h, p: now + timedelta(days=300))
+    assert not [x for x in tick(wd, now) if x[0] == "cert"]
+    # 期限が近い → 今までどおり通知する
+    monkeypatch.setattr(system, "fetch_cert_expiry", lambda h, p: now + timedelta(days=5))
+    assert ("cert", "alert") in tick(wd, now)
+    assert not [x for x in sent if "cert" in str(x) and "HTTPS で応答がありません" in str(x)]
+    c.put("/api/notifications/me", json={"mode": "off", "slack_webhook": ""}, headers=admin)  # ほかのテストに残さない

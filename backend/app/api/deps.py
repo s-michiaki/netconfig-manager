@@ -18,6 +18,23 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/token")
 
 SESSION_REQUIRED = "この操作は API トークンでは行えません。ログインして操作してください"
 
+# 求められたパスワードの変更（users.must_change_password。初期管理者・管理者のリセットのあと）。
+# true の間に使える API は下の一覧だけ。ほかは 403 と決まった理由
+# （ヘッダー X-Password-Change: required。画面はこれを見てパスワード変更の画面を出す）
+PASSWORD_CHANGE_DETAIL = ("パスワードを変更してください（初期のパスワード・管理者が設定したパスワードのままです。"
+                          "変更するまで、ほかの操作はできません）")
+PASSWORD_CHANGE_TOKEN_DETAIL = ("この利用者は求められたパスワードの変更が済んでいないため、API トークンは使えません。"
+                                "画面でログインしてパスワードを変更してください")
+PASSWORD_CHANGE_HEADER = "X-Password-Change"
+PASSWORD_CHANGE_CODE = "required"
+PASSWORD_CHANGE_ALLOWED = frozenset({
+    ("GET", "/api/auth/me"),
+    ("POST", "/api/auth/change-password"),
+    ("POST", "/api/auth/logout"),
+    ("POST", "/api/auth/logout-all"),
+    ("POST", "/api/auth/activity"),  # 無操作のログアウトの数え直し（変更の画面を開いたまま切れないように）
+})
+
 
 class IdleExpired(Exception):
     """無操作の時間を過ぎたログイン（services/idle.py）。画面が理由を出せるよう、ほかの 401 と分ける"""
@@ -62,6 +79,12 @@ def _unauthorized(detail: str = "認証情報が無効です") -> HTTPException:
     return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail, headers={"WWW-Authenticate": "Bearer"})
 
 
+def password_change_required(detail: str = PASSWORD_CHANGE_DETAIL) -> HTTPException:
+    """初回のパスワード変更が済んでいない利用者の 403（画面は X-Password-Change を見て、変更の画面を出す）"""
+    return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail,
+                         headers={PASSWORD_CHANGE_HEADER: PASSWORD_CHANGE_CODE})
+
+
 def _idle_unauthorized() -> HTTPException:
     """無操作でログアウトしたときの 401（画面は X-Logout-Reason を見て、ログイン画面に理由を出す）"""
     return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=idle.DETAIL,
@@ -97,6 +120,9 @@ async def _load_api_token_user(request: Request, db: AsyncSession, value: str) -
     user = await db.get(User, t.user_id)
     if user is None or not user.is_active:
         raise _unauthorized()
+    # 最初のパスワードの変更が済むまでは、発行済みのトークンも使わせない（どの API も）
+    if user.must_change_password:
+        raise password_change_required(PASSWORD_CHANGE_TOKEN_DETAIL)
     if not token_allowed(request):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=SESSION_REQUIRED)
     if t.scope != TOKEN_SCOPE_FULL and request.method not in READ_METHODS:
@@ -121,6 +147,8 @@ async def get_current_user(
         raise _idle_unauthorized() from None
     if user is None:
         raise _unauthorized()
+    if user.must_change_password and (request.method, request.url.path) not in PASSWORD_CHANGE_ALLOWED:
+        raise password_change_required()
     return user
 
 
@@ -171,4 +199,7 @@ async def authenticate_ws(token: str, ip: str | None = None) -> tuple[User | Non
             user = await _load_active_user(db, token, ip)
         except IdleExpired:
             return None, idle.REASON_CODE
+    # 初回のパスワード変更が済むまでは、ターミナル・Ping 監視も使わせない
+    if user is not None and user.must_change_password:
+        return None, "password_change_required"
     return user, "unauthorized"

@@ -88,6 +88,35 @@ class DeviceGroup(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 
+class Tag(Base):
+    """機器のタグ（横断的な分類。「本番」「検証」など）。大文字小文字は区別せず、name_key（casefold）で一意
+
+    name は最初に登録した表記。どの機器にも付いていないタグは、機器の保存のときに消す（services/device_tags.py）
+    """
+
+    __tablename__ = "tags"
+    __table_args__ = (UniqueConstraint("name_key", name="uq_tags_name_key"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    name: Mapped[str] = mapped_column(String(30), nullable=False)
+    name_key: Mapped[str] = mapped_column(String(100), nullable=False)  # casefold は文字が増えることがある
+
+
+class DeviceTag(Base):
+    """機器とタグの中間の表。機器・タグを消すとこの行も消える
+    （SQLite では外部キーの CASCADE が効かないので、機器の削除は明示して消す）"""
+
+    __tablename__ = "device_tags"
+
+    device_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("devices.id", name="fk_device_tags_device_id", ondelete="CASCADE"), primary_key=True
+    )
+    tag_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("tags.id", name="fk_device_tags_tag_id", ondelete="CASCADE"), primary_key=True,
+        index=True,
+    )
+
+
 class Device(Base):
     __tablename__ = "devices"
 
@@ -104,6 +133,9 @@ class Device(Base):
     key_passphrase: Mapped[str | None] = mapped_column(EncryptedString(256), nullable=True)
     enable_secret: Mapped[str | None] = mapped_column(EncryptedString(256), nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 設置場所・担当（どちらも自由な文字。担当は利用者（users）とはひもづけない）。タグは tags / device_tags（下）
+    location: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    owner: Mapped[str | None] = mapped_column(String(100), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     # 応答待ち時間（秒）。NULL なら既定値（SSH_READ_TIMEOUT）。応答の遅い機器向け
     read_timeout: Mapped[int | None] = mapped_column(Integer, nullable=True)

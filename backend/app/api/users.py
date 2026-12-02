@@ -69,6 +69,8 @@ class UserResponse(BaseModel):
     last_login_ip: str | None = None
     # 有効なアカウントが、最後のログイン（無ければ作成）から USER_INACTIVE_DAYS 日を過ぎている（0 のときは常に false）
     inactive: bool = False
+    # 次のログインでパスワードの変更を求められる（初期管理者・管理者がパスワードをリセットした人。本人が変えると false）
+    must_change_password: bool = False
 
 
 class ForceLogoutResponse(BaseModel):
@@ -95,6 +97,7 @@ def _to_response(u: User, tokens: int = 0) -> UserResponse:
         mfa_enabled=bool(u.mfa_enabled), api_tokens=tokens,
         last_login_at=u.last_login_at, last_login_ip=u.last_login_ip,
         inactive=user_activity.inactive_days(u) is not None,
+        must_change_password=bool(u.must_change_password),
     )
 
 
@@ -229,11 +232,16 @@ async def update_user(
     if payload.password:
         user.hashed_password = await run_in_threadpool(hash_password, payload.password)
         changes.append("password reset")
+        # 管理者が決めたパスワードのまま使わせない: 本人は次のログインで変更を求められる（app/api/deps.py。自分自身は
+        # この経路でリセットできない＝上で 400）。変更が済むまで、API トークンの発行・利用もできない
+        user.must_change_password = True
         revoke = revoke or "パスワードのリセット"
         # 管理者によるリセットは、パスワードが漏れたときなどに行うので、API トークンも失効させる
         # （本人の「パスワード変更」では失効させない。README の「API トークン」）
         revoke_tokens = True
     detail: dict = {"changes": changes}
+    if payload.password:
+        detail["must_change_password"] = True  # 次のログインで変更を求めた
     if revoke_tokens:
         detail["revoked_tokens"] = await api_tokens.revoke_all(db, user.id)
     if changes:

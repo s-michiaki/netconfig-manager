@@ -38,6 +38,20 @@ class AuditLogItem(BaseModel):
     detail: str | None
     ip: str | None
     success: bool
+    detail_truncated: bool = False  # detail を一覧用に切ったとき true（全文は GET /logs/{log_id}）
+
+
+LIST_DETAIL_MAX = 4000  # 一覧で返す detail の文字数（config.export などの長い記録で応答が膨らまないように）
+CSV_CELL_MAX = 16_000  # CSV の 1 セルの文字数（Excel の上限 32,767 は UTF-16 の単位。2 単位の文字が続いても収まる余裕）
+CSV_CUT_MARK = "…（以下省略。全文は画面で確認）"
+
+
+def _list_item(r: AuditLog) -> AuditLogItem:
+    item = AuditLogItem.model_validate(r)
+    if item.detail and len(item.detail) > LIST_DETAIL_MAX:
+        item.detail = item.detail[:LIST_DETAIL_MAX]
+        item.detail_truncated = True
+    return item
 
 
 class AuditLogPage(BaseModel):
@@ -115,7 +129,13 @@ async def list_logs(
     rows = (
         await db.execute(select(AuditLog).where(*cond).order_by(AuditLog.at.desc()).limit(limit).offset(offset))
     ).scalars().all()
-    return AuditLogPage(items=[AuditLogItem.model_validate(r) for r in rows], total=total)
+    return AuditLogPage(items=[_list_item(r) for r in rows], total=total)
+
+
+def _cut_cell(text: str | None) -> str | None:
+    if text and len(text) > CSV_CELL_MAX:
+        return text[:CSV_CELL_MAX - len(CSV_CUT_MARK)] + CSV_CUT_MARK
+    return text
 
 
 @router.get("/logs/export", dependencies=[Depends(require(Perm.AUDIT_READ))])
@@ -143,8 +163,17 @@ async def export_logs(
     header = [f"日時（{settings.TIMEZONE}）", "ユーザー", "操作", "操作コード", "対象の種類", "対象", "対象ID", "詳細",
               "接続元IP", "結果"]
     data = [[r.at, r.username, ACTIONS.get(r.action, r.action), r.action, r.target_type, r.target_name, r.target_id,
-             r.detail, r.ip, "成功" if r.success else "失敗"] for r in rows]
+             _cut_cell(r.detail), r.ip, "成功" if r.success else "失敗"] for r in rows]
     return csv_response(header, data, export_name("audit_logs"))
+
+
+@router.get("/logs/{log_id}", response_model=AuditLogItem, dependencies=[Depends(require(Perm.AUDIT_READ))])
+async def get_log(log_id: str, db: AsyncSession = Depends(get_db)):
+    """1 件の全文（一覧で detail が切られた行の詳細を開いたとき用）"""
+    row = await db.get(AuditLog, log_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="記録が見つかりません")
+    return AuditLogItem.model_validate(row)
 
 
 def _session_conditions(username, device, since, until) -> list:

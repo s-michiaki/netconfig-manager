@@ -14,10 +14,10 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.permissions import Perm, has_permission
 from app.core.timeutil import utcnow
-from app.models.compliance import ComplianceResult, ComplianceRule
+from app.models.compliance import ComplianceRule
 from app.models.device import CollectLog, ConfigComment, ConfigReview, ConfigSnapshot, Device, DeviceGroup, Schedule
 from app.models.user import User
-from app.services.config_service import PLATFORMS
+from app.services import overview
 
 router = APIRouter()
 VULN_EOL_DAYS = 90  # タイルの「サポート終了まで」の日数
@@ -57,13 +57,8 @@ async def dashboard(db: AsyncSession = Depends(get_db), user: User = Depends(get
     names = {d.id: d.name for d in devices}
     active = [d for d in devices if d.is_active]
 
-    # 機器ごとの最新の収集結果
-    latest_at = select(CollectLog.device_id, func.max(CollectLog.started_at).label("at")).group_by(
-        CollectLog.device_id).subquery()
-    logs = (await db.execute(select(CollectLog).join(
-        latest_at, (CollectLog.device_id == latest_at.c.device_id) & (CollectLog.started_at == latest_at.c.at)
-    ))).scalars().all()
-    last_log = {log.device_id: log for log in logs}
+    # 機器ごとの最新の収集結果（services/overview.py。/api/metrics と同じ数え方）
+    last_log = await overview.latest_collect_logs(db)
     failing = sorted(
         ({"id": d.id, "name": d.name, "hostname": d.hostname, "message": (last_log[d.id].message or "")[:300],
           "at": last_log[d.id].finished_at or last_log[d.id].started_at}
@@ -82,11 +77,7 @@ async def dashboard(db: AsyncSession = Depends(get_db), user: User = Depends(get
                                  .where(ConfigSnapshot.collected_at >= now - delta))).scalar_one()
 
     # コンプライアンス違反（重要度別・違反のある機器数）
-    fails = (await db.execute(
-        select(ComplianceResult.device_id, ComplianceRule.severity)
-        .join(ComplianceRule, ComplianceRule.id == ComplianceResult.rule_id)
-        .where(ComplianceResult.status == "fail", ComplianceRule.enabled.is_(True))
-    )).all()
+    fails = await overview.compliance_failures(db)
     by_severity = {"high": 0, "medium": 0, "low": 0}
     for device_id, sev in fails:
         if device_id in names:
@@ -144,11 +135,8 @@ async def dashboard(db: AsyncSession = Depends(get_db), user: User = Depends(get
     baselines = await count_baselines(db) if has_permission(user.role, Perm.CONFIG_READ) else None
 
     # 保存し忘れ（startup と running の不一致）。対象の機種の機器が無く、未保存も無ければ画面には出さない
-    startup_platforms = {k for k, v in PLATFORMS.items() if v.startup_command}
-    startup = {"enabled": settings.STARTUP_CHECK_ENABLED,
-               "targets": sum(1 for d in devices if d.platform in startup_platforms),
-               "unsaved": sum(1 for d in devices if d.startup_state == "unsaved" and d.platform in startup_platforms)
-               if settings.STARTUP_CHECK_ENABLED else 0}
+    startup_targets, startup_unsaved = overview.startup_counts(devices)
+    startup = {"enabled": settings.STARTUP_CHECK_ENABLED, "targets": startup_targets, "unsaved": startup_unsaved}
 
     # 脆弱性（VULN_ENABLED のときだけ。無効のときは項目ごと出さない）
     vuln = await vuln_tile(db, devices) if settings.VULN_ENABLED else None

@@ -3,6 +3,7 @@ import { Link, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { api, clearToken, errorMessage, getToken, setToken } from "./api/client";
 import { AuthProvider, PERM, Perm, RequirePerm, useAuth } from "./auth";
 import ApiTokenModal from "./components/ApiTokenModal";
+import FirstPasswordChange from "./components/FirstPasswordChange";
 import MfaModal from "./components/MfaModal";
 import { IdleGuard } from "./idle";
 import DevicesPage from "./pages/DevicesPage";
@@ -413,6 +414,13 @@ function Layout() {
   );
 }
 
+/** 最初のログインのパスワードの変更が済むまでは、変更の画面だけを出す（サーバーもほかの API を断る） */
+function Main() {
+  const { me } = useAuth();
+  if (me?.must_change_password) return <FirstPasswordChange />;
+  return <Layout />;
+}
+
 function RequireAuth({ children }: { children: JSX.Element }) {
   const location = useLocation();
   if (!getToken()) {
@@ -431,7 +439,7 @@ export default function App() {
         element={
           <RequireAuth>
             <AuthProvider>
-              <Layout />
+              <Main />
             </AuthProvider>
           </RequireAuth>
         }

@@ -34,7 +34,7 @@ from zoneinfo import ZoneInfo
 import redis
 from celery import Celery
 from celery.exceptions import Retry
-from celery.signals import worker_ready
+from celery.signals import beat_init, worker_init, worker_ready
 from croniter import croniter
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -96,9 +96,24 @@ logger = logging.getLogger(__name__)
 
 celery_app = Celery(
     "netconfig",
-    broker=settings.REDIS_URL,
-    backend=settings.REDIS_URL,
+    broker=settings.redis_url,
+    backend=settings.redis_url,
 )
+
+
+@worker_init.connect
+def _wait_db_for_worker(**_kw) -> None:
+    """更新の直後に、backend のマイグレーションの適用より先にタスクを動かさない（待つ上限は STARTUP_DB_WAIT_SEC）"""
+    from app.tools.wait_for_db import wait_for_migrations
+
+    wait_for_migrations(who="worker")
+
+
+@beat_init.connect
+def _wait_db_for_beat(**_kw) -> None:
+    from app.tools.wait_for_db import wait_for_migrations
+
+    wait_for_migrations(who="beat")
 
 
 @worker_ready.connect
@@ -296,7 +311,7 @@ REDIS_SOCKET_TIMEOUT = 5
 
 @lru_cache
 def _redis() -> redis.Redis:
-    return redis.Redis.from_url(settings.REDIS_URL, socket_timeout=REDIS_SOCKET_TIMEOUT,
+    return redis.Redis.from_url(settings.redis_url, socket_timeout=REDIS_SOCKET_TIMEOUT,
                                 socket_connect_timeout=REDIS_SOCKET_TIMEOUT)
 
 

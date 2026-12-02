@@ -21,6 +21,8 @@ os.environ.update(
     TERMINAL_LOG_PATH=f"{TMP}/terminal-logs",
     ADMIN_USERNAME="admin",
     ADMIN_PASSWORD="initial-pass-123",
+    # 共有の初期管理者（ほとんどのテストが使う）には変更を求めない。求める動きは test_first_login.py で確かめる
+    ADMIN_MUST_CHANGE_PASSWORD="false",
     ALLOWED_ORIGINS="",
     SYSTEM_WATCHDOG_ENABLED="false",  # テストでは定期確認を動かさない（必要なテストが直接呼ぶ）
     NOTIFY_FAILURE_BATCH_SEC="0",  # 収集失敗の通知はすぐ送る（まとめる動きは test_failure_batch.py で確かめる）
@@ -56,3 +58,10 @@ def _login_limit_redis(monkeypatch):
     monkeypatch.setattr(idle, "_skip_until", 0.0)
     monkeypatch.setattr(idle, "_warned", False)
     monkeypatch.setattr(idle, "_error_logged", -1e9)
+    # テストの環境は ADMIN_PASSWORD を設定したまま、初期管理者がそのパスワードで使い続けるので、システム状態の
+    # 「初期管理者が ADMIN_PASSWORD のまま」の注意（notes の warn）がすべてのテストに出る。確かめるテスト（test_redis_auth.py）だけが元に戻す
+    from app.services import system
+
+    async def _no_admin_password_note(db):
+        return None
+    monkeypatch.setattr(system, "admin_password_state", _no_admin_password_note)

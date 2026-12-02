@@ -38,9 +38,11 @@ jobs:
         run: pip install --require-hashes -r requirements-dev.txt
       - name: ロックファイルが requirements*.in と合っているか
         # .in を変えたのにロックを生成し直していない・ロックを手で書き換えた、を検出する
+        # uv は版を固定し、ハッシュを確かめて、テストの環境とは別の venv に入れる（requirements-ci-tools.txt）
         run: |
-          pip install uv==0.11.32
-          bash ../scripts/lock_deps.sh --check
+          python -m venv /tmp/ci-tools
+          /tmp/ci-tools/bin/pip install --require-hashes -r requirements-ci-tools.txt
+          PATH="/tmp/ci-tools/bin:$PATH" bash ../scripts/lock_deps.sh --check
       - name: ruff（リンター）
         run: ruff check --output-format=github .
       - name: 導入・運用スクリプトの構文検査（bash -n）
@@ -143,9 +145,38 @@ jobs:
           curl -s -o /dev/null -D - http://127.0.0.1:8081/ | tr -d '\r' | tee /tmp/ncm/plain
           grep -qi "^content-security-policy: default-src 'self'; script-src 'self';" /tmp/ncm/plain
           if grep -qi "strict-transport-security" /tmp/ncm/plain; then echo "HTTP の応答に HSTS が付いている"; exit 1; fi
+      - name: HTTPS_REQUIRED（本番と同じく、イメージの docker-entrypoint.sh から 40-netconfig-tls.sh を動かす）
+        # frontend/Dockerfile と同じく /docker-entrypoint.d/ に実行できる形で置く（リポジトリのファイルは実行の権限が無いので写す）
+        #   true・証明書なし → entrypoint が止まり、終了コードが 0 でなく、ログに理由が出る（HTTP で起動しない。#39 の 6）
+        #   未設定・証明書なし → 今までどおり HTTP で起動する
+        run: |
+          install -m 755 frontend/nginx/40-netconfig-tls.sh /tmp/ncm/40-netconfig-tls.sh
+          run_entry() { # $1 = コンテナの名前、残り = docker run の追加の引数
+            local name="$1"; shift
+            docker run --name "$name" --add-host backend:127.0.0.1 "$@" \
+              -v "$PWD/frontend/nginx:/etc/nginx/netconfig:ro" -v /tmp/ncm/html:/usr/share/nginx/html:ro \
+              -v /tmp/ncm/40-netconfig-tls.sh:/docker-entrypoint.d/40-netconfig-tls.sh:ro "$IMAGE"
+          }
+          set +e
+          timeout 60 bash -c "$(declare -f run_entry); run_entry ncm-required -e HTTPS_REQUIRED=true" > /tmp/ncm/required.log 2>&1
+          rc=$?
+          set -e
+          echo "終了コード: $rc"; cat /tmp/ncm/required.log
+          [ "$rc" -ne 124 ] || { echo "HTTPS_REQUIRED=true・証明書なしで、60 秒たっても止まらない（HTTP で起動した可能性）"; exit 1; }
+          [ "$rc" -ne 0 ] || { echo "HTTPS_REQUIRED=true・証明書なしで、終了コードが 0"; exit 1; }
+          grep -q "HTTPS_REQUIRED=true ですが、証明書" /tmp/ncm/required.log || { echo "ログに理由が無い"; exit 1; }
+          if grep -q "HTTP で起動します" /tmp/ncm/required.log; then echo "HTTP で起動している"; exit 1; fi
+          # 未設定なら今までどおり起動する
+          run_entry ncm-default -d -p 8082:80 > /dev/null
+          sleep 3
+          docker logs ncm-default 2>&1 | tee /tmp/ncm/default.log
+          [ "$(docker inspect -f '{{.State.Running}}' ncm-default)" = true ] || { echo "未設定で起動しない"; exit 1; }
+          grep -q "証明書が無いため HTTP で起動します" /tmp/ncm/default.log
+          curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8082/ | grep -qx 200
       - name: 失敗時のログ
         if: failure()
-        run: docker logs ncm-https 2>&1 || true; docker logs ncm-http 2>&1 || true
+        run: |
+          for c in ncm-https ncm-http ncm-required ncm-default; do echo "== $c"; docker logs "$c" 2>&1 || true; done
 
   e2e:
     runs-on: ubuntu-24.04

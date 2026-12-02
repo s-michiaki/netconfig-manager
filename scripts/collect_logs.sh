@@ -77,7 +77,7 @@ redact() {
   sed -E \
     -e 's#(https://(discord(app)?\.com/api/webhooks|hooks\.slack\.com/services)/)[A-Za-z0-9/_.-]+#\1***#g' \
     -e 's#(https://[A-Za-z0-9.-]+\.environment\.api\.powerplatform\.com)(:[0-9]+)?/[^[:space:]"'"'"']+#\1/***#Ig' \
-    -e 's#(://[^/:@[:space:]]+:)[^@/[:space:]]+@#\1***@#g' \
+    -e 's#(://[^/:@[:space:]]*:)[^@/[:space:]]+@#\1***@#g' \
     -e 's#eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}#***TOKEN***#g' \
     -e 's#gAAAA[A-Za-z0-9_=-]{40,}#***ENCRYPTED***#g' \
     -e 's#(-----BEGIN [A-Z ]*PRIVATE KEY-----).*#\1 ***#g' \
@@ -263,7 +263,9 @@ from activity_logs where level <> 'info' and at > now() - interval '${DAYS} days
     echo "db.txt: db コンテナが動いていません" >> "$ERRORS"
   fi
   if [ -n "$REDIS" ]; then
-    save app/redis.txt "${CC[@]}" exec "$REDIS" sh -c 'redis-cli ping; redis-cli info server | grep -E "redis_version|uptime_in_seconds"; redis-cli info memory | grep -E "used_memory_human|maxmemory_human"; redis-cli dbsize'
+    # Redis の認証（REDIS_PASSWORD）があれば、コンテナの環境変数から REDISCLI_AUTH で渡す（値はコマンドの引数・この記録に出さない）
+    # shellcheck disable=SC2016  # $REDIS_PASSWORD はコンテナの中のシェルで展開する
+    save app/redis.txt "${CC[@]}" exec "$REDIS" sh -c '[ -z "${REDIS_PASSWORD:-}" ] || export REDISCLI_AUTH="$REDIS_PASSWORD"; redis-cli ping; redis-cli info server | grep -E "redis_version|uptime_in_seconds"; redis-cli info memory | grep -E "used_memory_human|maxmemory_human"; redis-cli dbsize'
   else
     echo "redis コンテナが動いていません" > "$ROOT/app/redis.txt"
     echo "redis.txt: redis コンテナが動いていません" >> "$ERRORS"

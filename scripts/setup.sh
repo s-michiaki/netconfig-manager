@@ -35,7 +35,7 @@ done
 
 # テスト用の差し替えが設定されていれば知らせる（本番では設定しない。設定すると、バックアップ先の差し替えには
 # chmod 700 をかけ、systemd が読まない場所にユニットを書いて enable に失敗する）
-for v in NCM_ENV_BACKUP_DIR NCM_SYSTEMD_UNIT_DIR NCM_OS_RELEASE_FILE NCM_SYSTEMD_DROPIN_DIR NCM_OS_CA_BUNDLE; do
+for v in NCM_ENV_BACKUP_DIR NCM_SYSTEMD_UNIT_DIR NCM_LIBEXEC_DIR NCM_OS_RELEASE_FILE NCM_SYSTEMD_DROPIN_DIR NCM_OS_CA_BUNDLE; do
   [ -z "${!v:-}" ] || echo "[WARN] テスト用の差し替え（$v）が設定されています"
 done
 
@@ -253,7 +253,9 @@ if [ "$FIRST_INSTALL" -eq 1 ]; then
   read -r -p "ADMIN_USERNAME Please Enter [${ADMIN_USERNAME}]: " Red_ADMIN_USERNAME
   if [ -n "${Red_ADMIN_USERNAME}" ]; then ADMIN_USERNAME="${Red_ADMIN_USERNAME}" ; fi
 
-  read -r -p "ADMIN_PASSWORD Please Enter [${ADMIN_PASSWORD}]: " Red_ADMIN_PASSWORD
+  # 初期のパスワードは、最後の案内で 1 回だけ表示する（ここ・途中のログには出さない。入力も画面に出さない）
+  read -r -s -p "ADMIN_PASSWORD Please Enter [Enter で自動生成]: " Red_ADMIN_PASSWORD
+  echo
   if [ -n "${Red_ADMIN_PASSWORD}" ]; then ADMIN_PASSWORD="${Red_ADMIN_PASSWORD}" ; fi
   [ "${#ADMIN_PASSWORD}" -ge 10 ] || { echo "ADMIN_PASSWORD は10文字以上にしてください"; exit 1; }
 
@@ -262,6 +264,15 @@ if [ "$FIRST_INSTALL" -eq 1 ]; then
   case "$SSH_HOST_KEY_POLICY" in tofu|strict) ;; *) echo "tofu か strict を指定してください"; exit 1 ;; esac
 else
   echo "[INFO] 既存の $INSTALL_DIR/.env を使用します（暗号化キー・パスワードは変更しません）"
+  # 既存の .env の Redis の認証（REDIS_PASSWORD）の文字を、何かを変える前に確かめる（使えない文字だと backend・worker・beat が
+  # 設定のエラーで起動を繰り返す）。値は表示しない
+  REDIS_PW_CUR=$(env_get REDIS_PASSWORD "$INSTALL_DIR/.env")
+  if [ -n "$REDIS_PW_CUR" ] && ! [[ "$REDIS_PW_CUR" =~ ^[A-Za-z0-9._~-]+$ ]]; then
+    echo "❌ .env の REDIS_PASSWORD に使えない文字があります（英数字と - . _ ~ だけ。値は表示していません）。"
+    echo "   直してから、もう一度実行してください（パッケージ・.env・コンテナは何も変えていません）: bash $INSTALL_DIR/scripts/setup.sh"
+    exit 1
+  fi
+  unset REDIS_PW_CUR
   if [ "$ASK" -eq 0 ]; then
     echo "[INFO] 更新モード: HTTP_PORT=${HTTP_PORT} / HTTPS_PORT=${HTTPS_PORT}（.env の設定のまま更新します）"
     echo "       ポートなどを変えるときは: bash $INSTALL_DIR/scripts/setup.sh --reconfigure"
@@ -271,8 +282,10 @@ fi
 # テスト用の差し替え（本番では設定しない。tests/test_setup_script.py が、実際の /root・/etc に触れずに通すために使う）
 #   NCM_ENV_BACKUP_DIR      .env のバックアップ先（既定 /root/netconfig-manager-backup）
 #   NCM_SYSTEMD_UNIT_DIR    定期バックアップの systemd ユニットの置き場（既定 /etc/systemd/system）
+#   NCM_LIBEXEC_DIR         定期バックアップが実行する backup.sh の root 所有の写しの置き場（既定 /usr/local/libexec/netconfig-manager）
 ENV_BACKUP_DIR="${NCM_ENV_BACKUP_DIR:-/root/netconfig-manager-backup}"
 SYSTEMD_UNIT_DIR="${NCM_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
+LIBEXEC_DIR="${NCM_LIBEXEC_DIR:-/usr/local/libexec/netconfig-manager}"
 TS=$(date +%Y%m%d-%H%M%S)
 
 # =========================
@@ -445,6 +458,8 @@ if [ "$FIRST_INSTALL" -eq 1 ]; then
   POSTGRES_PASSWORD=$(gen_secret 32)
   SECRET_KEY=$(gen_secret 64)
   DEVICE_ENCRYPTION_KEY=$(gen_fernet_key)
+  # Redis の認証（新規の導入だけ。英数字だけ＝ URL にそのまま入れられる）。既存の環境には足さない（README「Redis の認証」）
+  REDIS_PASSWORD=$(gen_secret 32)
 
   TMP_ENV=$(mktemp)
   chmod 600 "$TMP_ENV"
@@ -454,8 +469,11 @@ if [ "$FIRST_INSTALL" -eq 1 ]; then
 POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
 SECRET_KEY=${SECRET_KEY}
 DEVICE_ENCRYPTION_KEY=${DEVICE_ENCRYPTION_KEY}
+# 初期管理者（最初のログインでパスワードの変更を求める）。作成後は使われないので、ADMIN_PASSWORD の行は消してかまわない
 ADMIN_USERNAME=${ADMIN_USERNAME}
 ADMIN_PASSWORD=${ADMIN_PASSWORD}
+# Redis の認証（英数字と - . _ ~ だけ）
+REDIS_PASSWORD=${REDIS_PASSWORD}
 SSH_HOST_KEY_POLICY=${SSH_HOST_KEY_POLICY}
 ALLOWED_ORIGINS=
 HTTP_PORT=${HTTP_PORT}
@@ -482,6 +500,31 @@ else
   done
   # 環境変数で渡されたプロキシ・追加の CA で、.env にキーが無いものだけを足す（既存の行は変えない）
   px save_missing .env
+  # Redis の認証（REDIS_PASSWORD）: 既存の環境には勝手に足さない（手で podman-compose up している環境で、redis とアプリの
+  # 設定が食い違わないように）。--reconfigure のときだけ聞いて足す（この後、redis とアプリのコンテナを一緒に作り直す）
+  if [ -z "$(env_get REDIS_PASSWORD .env)" ]; then
+    Red_REDIS=""
+    if [ "$ASK" -eq 1 ]; then
+      read -r -p "Redis の認証を有効にしますか？（REDIS_PASSWORD を作って .env に足します） [y/N]: " Red_REDIS || true
+    fi
+    if [ "$Red_REDIS" = "y" ] || [ "$Red_REDIS" = "Y" ]; then
+      # 空の行（REDIS_PASSWORD=）があれば除いてから足す。値は標準入力で渡す（sudo のコマンドライン・ログに出さない）
+      # CRLF の .env（REDIS_PASSWORD=\r）も空の行として扱う。値のある行には触れない（既存の値は変えない）
+      ! sudo grep -qE $'^REDIS_PASSWORD=\r?$' .env || sudo sed -i $'/^REDIS_PASSWORD=\r\\{0,1\\}$/d' .env
+      ncm_env_append .env "REDIS_PASSWORD=$(gen_secret 32)"
+      echo "[INFO] Redis の認証を有効にします（.env に REDIS_PASSWORD を足しました。redis とアプリのコンテナを作り直します）"
+    else
+      echo "[INFO] Redis の認証は未設定です（今までどおり認証なし）。有効にするには: bash $INSTALL_DIR/scripts/setup.sh --reconfigure で y を選ぶ"
+      echo "       （README「Redis の認証」）"
+    fi
+  fi
+  # 初期管理者の作成が済んだあとも .env に ADMIN_PASSWORD が残っている（setup.sh は .env の既存の値を変えない）
+  if [ -n "$(env_get ADMIN_PASSWORD .env)" ]; then
+    # 残っていること自体の害は小さい（利用者がいる DB では使われない）。危ないのは、初期管理者がまだそのパスワードのときだけ
+    echo "[INFO] .env に ADMIN_PASSWORD（初期管理者の最初のパスワード）が残っています（利用者がいる DB では使われません）。"
+    echo "       消すのは、初期管理者が最初のパスワードの変更を済ませ、新しいパスワードを控えてから（ほかにも管理者がいれば、なお安心）。"
+    echo "       まだ変えていなければ、画面の「システム状態」の「通信の設定の注意」が注意を出します"
+  fi
 fi
 
 # =========================
@@ -566,8 +609,11 @@ elif ! systemd-analyze calendar "$BACKUP_ON_CALENDAR" >/dev/null 2>&1; then
 else
   BACKUP_TIMER="on"
   echo "[INFO] Enabling scheduled backup ($BACKUP_ON_CALENDAR)..."
-  # タイマーは root でリポジトリの中の backup.sh（と lib/os.sh）を実行する。root 以外が書き換えられると、その人が root の権限で
-  # コマンドを動かせてしまうので、所有者と書き込みの権限を確かめて知らせる（止めない。直し方を表示する）
+  # タイマーは root で backup.sh を実行する。リポジトリの中のもの（所有者が一般ユーザーのことがある）を直接動かすと、その人が
+  # backup.sh を書き換えて root の権限でコマンドを動かせるので、root 所有の場所（$LIBEXEC_DIR）へ写し、ユニットはそちらを呼ぶ。
+  # 写しは setup.sh を実行するたびに作り直す（更新で backup.sh が変われば反映される）。手で bash scripts/backup.sh を実行する
+  # 今までの使い方はそのまま（その場合はリポジトリの中のものが動く）
+  # 写す元（と setup.sh 自身）を root 以外が書き換えられるなら知らせる（止めない。直し方を表示する）
   WEAK=()
   for f in "$INSTALL_DIR" "$INSTALL_DIR/scripts" "$INSTALL_DIR/scripts/lib" "$INSTALL_DIR/scripts/backup.sh" "$INSTALL_DIR/scripts/lib/os.sh"; do
     st=$(stat -c '%u %a %U' "$f" 2>/dev/null || true)   # 所有者と権限はディレクトリをたどれれば読める（sudo は要らない）
@@ -578,11 +624,17 @@ else
     fi
   done
   if [ ${#WEAK[@]} -gt 0 ]; then
-    echo "[WARN] 定期バックアップは root で $INSTALL_DIR/scripts/backup.sh を実行しますが、次のものを root 以外が書き換えられます:"
+    echo "[WARN] 定期バックアップは root 所有の写し（$LIBEXEC_DIR）を実行しますが、写す元（setup.sh の実行のたびに写す）と"
+    echo "       setup.sh 自身がある $INSTALL_DIR の、次のものを root 以外が書き換えられます:"
     for f in "${WEAK[@]}"; do echo "       - $f"; done
-    echo "       書き換えられる人は root の権限でコマンドを動かせるため、そのアカウントは root と同じように守ってください。"
+    echo "       書き換えた内容は次の setup.sh の実行で root の権限で動くため、そのアカウントは root と同じように守ってください。"
     echo "       root だけが書き換えられるようにするには（README「バックアップと復元」）: sudo chown -R root:root $INSTALL_DIR && sudo chmod -R go-w $INSTALL_DIR"
   fi
+  # root 所有の写し（backup.sh と、それが読む lib/os.sh）。所有者 root・グループとほかの人は書き込めない
+  sudo install -d -m 755 -o root -g root "$LIBEXEC_DIR" "$LIBEXEC_DIR/lib"
+  sudo install -m 755 -o root -g root "$INSTALL_DIR/scripts/backup.sh" "$LIBEXEC_DIR/backup.sh"
+  sudo install -m 644 -o root -g root "$INSTALL_DIR/scripts/lib/os.sh" "$LIBEXEC_DIR/lib/os.sh"
+  # 写しは自分の場所から設置場所を決められないので、INSTALL_DIR を渡す（.env・compose のプロジェクト名をそこから読む）
   sudo tee "$SYSTEMD_UNIT_DIR/netconfig-backup.service" >/dev/null <<UNIT
 [Unit]
 Description=NetConfig Manager backup (DB / config history / .env)
@@ -590,7 +642,8 @@ After=podman-restart.service
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash $INSTALL_DIR/scripts/backup.sh
+Environment="INSTALL_DIR=$INSTALL_DIR"
+ExecStart=/bin/bash $LIBEXEC_DIR/backup.sh
 UNIT
   sudo tee "$SYSTEMD_UNIT_DIR/netconfig-backup.timer" >/dev/null <<UNIT
 [Unit]
@@ -666,10 +719,19 @@ else
 fi
 
 # 証明書を置いているのに HTTPS で応答しないとき（証明書を読み込めないと、frontend は画面に入れなくならないよう HTTP で起動する）は知らせる
+HTTPS_REQUIRED_VAL=$(env_get HTTPS_REQUIRED "$INSTALL_DIR/.env" | tr '[:upper:]' '[:lower:]')
 if [ "$HTTPS_ENABLED" -eq 1 ] && ! curl --noproxy '*' -fsSk -m 5 "https://localhost:${HTTPS_PORT}/api/health" 2>/dev/null | grep -q '"ok"'; then
   echo "[WARN] certs/ に証明書がありますが、HTTPS（${HTTPS_PORT} 番）で応答がありません。証明書を読み込めず HTTP で動いている可能性があります"
   echo "       確かめ方: cd $INSTALL_DIR && sudo podman-compose -f $COMPOSE_FILE logs --tail 20 frontend（「証明書を読み込めません」の行）"
   echo "       証明書を取り込み直す: bash $INSTALL_DIR/scripts/import_cert.sh"
+elif [ "$HTTPS_ENABLED" -eq 1 ]; then
+  case "$HTTPS_REQUIRED_VAL" in
+    true|1|yes) ;;
+    *)
+      # 証明書を読めなくなったときに、黙って HTTP で起動しないようにする設定（.env は書き換えない。案内だけ）
+      echo "[INFO] HTTPS で動いています。証明書を読み込めないときに HTTP へ切り替えず止めるには、.env に HTTPS_REQUIRED=true を書いて"
+      echo "       setup.sh を実行してください（README「HTTPS の必須化」）" ;;
+  esac
 fi
 
 # 定期バックアップの登録状況をアプリへ伝える（失敗しても更新は続ける）
@@ -717,9 +779,12 @@ else
 fi
 echo ""
 if [ "$FIRST_INSTALL" -eq 1 ]; then
-  echo "■ 初期管理者（ログイン後「パスワード変更」で変更してください）"
+  echo "■ 初期管理者（最初のログインでパスワードの変更を求めます。この表示は 1 回だけです）"
   echo "ユーザー名: ${ADMIN_USERNAME}"
   echo "パスワード: ${ADMIN_PASSWORD}"
+  echo "※ 画面への表示はこの 1 回だけですが、パスワードは .env の ADMIN_PASSWORD（と $ENV_BACKUP_DIR の控え）に残っています"
+  echo "  （確かめ方: sudo grep '^ADMIN_PASSWORD=' $INSTALL_DIR/.env）。.env の行を消すのは、最初のログインでパスワードを変更し、"
+  echo "  新しいパスワードを控えてから（ほかにも管理者を作っておけば、なお安心）にしてください"
   echo ""
 else
   echo "■ 更新しました（ログイン情報は変更していません）"

@@ -262,3 +262,49 @@ def test_csv_export(ctx):
     assert r.status_code == 200
     head = next(csv.reader(io.StringIO(r.content.decode("utf-8-sig"))))
     assert head[3] == "ユーザー" and head[-1] == "記録の打ち切り"
+
+
+def _long_export_log(n=60):
+    """config.export のように detail が長い記録（4,000 文字を超える）を 1 件作る"""
+    detail = json.dumps({"scope": "all", "exported": [{"id": str(i), "name": f"Core-SW{i:03d}", "commit": "a" * 8}
+                                                       for i in range(n * 3)]}, ensure_ascii=False)
+    log_id = str(uuid.uuid4())
+
+    async def add():
+        async with AsyncSessionLocal() as db:
+            db.add(AuditLog(id=log_id, at=utcnow(), username="admin", action="config.export", detail=detail, success=True))
+            await db.commit()
+    asyncio.run(add())
+    return log_id, detail
+
+
+def test_list_cuts_long_detail_and_get_returns_full(ctx):
+    c, admin, op = ctx["c"], ctx["admin"], ctx["op"]
+    log_id, detail = _long_export_log()
+    assert len(detail) > 4000
+    item = next(x for x in logs(c, admin, action="config.export", limit=500)["items"] if x["id"] == log_id)
+    assert len(item["detail"]) == 4000 and item["detail_truncated"] is True
+    short = logs(c, admin, action="audit.export", limit=1)["items"]
+    assert not short or short[0]["detail_truncated"] is False  # 短いものは切らない
+    r = c.get(f"/api/audit/logs/{log_id}", headers=admin)
+    assert r.status_code == 200 and r.json()["detail"] == detail
+    assert c.get(f"/api/audit/logs/{log_id}", headers=op).status_code == 403  # 権限は一覧と同じ
+    assert c.get("/api/audit/logs/no-such-id", headers=admin).status_code == 404
+    # 絞り込み（詳細の部分一致）は全文に対して効く
+    assert any(x["id"] == log_id for x in logs(c, admin, q="Core-SW170", limit=500)["items"])
+    assert c.get("/api/audit/logs/export", headers=admin).status_code == 200  # /logs/export が {log_id} に取られない
+
+
+def test_csv_cell_is_cut(ctx, monkeypatch):
+    import csv
+    import io
+
+    from app.api import audit as audit_api
+    c, admin = ctx["c"], ctx["admin"]
+    _, detail = _long_export_log(n=4000)
+    assert len(detail) > audit_api.CSV_CELL_MAX
+    r = c.get("/api/audit/logs/export", params={"action": "config.export"}, headers=admin)
+    rows = list(csv.reader(io.StringIO(r.content.decode("utf-8-sig"))))
+    cells = [row[7] for row in rows[1:]]
+    assert max(len(x) for x in cells) <= audit_api.CSV_CELL_MAX
+    assert any(x.endswith(audit_api.CSV_CUT_MARK) for x in cells)

@@ -42,7 +42,7 @@ _client: aioredis.Redis | None = None
 def client() -> aioredis.Redis:
     global _client
     if _client is None:
-        _client = aioredis.from_url(settings.REDIS_URL, socket_timeout=2, socket_connect_timeout=2)
+        _client = aioredis.from_url(settings.redis_url, socket_timeout=2, socket_connect_timeout=2)
     return _client
 
 

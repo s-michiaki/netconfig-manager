@@ -1,0 +1,4 @@
+# CI だけで使う道具（.github/workflows）。本番・テストの環境とは別の venv に、ハッシュ付きで入れる（#39 の 9）
+#   ロック: bash scripts/lock_deps.sh（requirements-ci-tools.txt を生成する。版を上げるときは下の == を変えてから）
+pip-audit==2.10.1  # audit.yml: 依存パッケージの脆弱性の検査
+uv==0.11.32  # ci.yml: ロックファイルの確認（scripts/lock_deps.sh --check）。lock_deps.sh の UV_VERSION と合わせる

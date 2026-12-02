@@ -25,6 +25,7 @@ from app.api import (
     jump_hosts,
     mail,
     maintenance,
+    metrics,
     monitoring,
     notifications,
     ping,
@@ -46,6 +47,7 @@ from app.core.migrate import run_migrations
 from app.core.permissions import Perm
 from app.models import Device
 from app.services import idle
+from app.services import metrics as metrics_service
 from app.services import system as system_service
 from app.services.config_service import migrate_legacy_repo
 
@@ -117,6 +119,8 @@ async def lifespan(app: FastAPI):
     outbound.startup_log(logger)
     # 無操作でのログアウトの時間が、ログインの期限以上なら知らせる
     idle.startup_log(logger)
+    # 外部の監視システム向けの出力が有効なのにトークンが無ければ知らせる
+    metrics_service.startup_log(logger)
     # DBスキーマを最新化（Alembic）。Alembic 導入前のDBも自動で引き継ぐ
     await asyncio.to_thread(run_migrations)
     await _encrypt_legacy_passwords()
@@ -135,7 +139,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="NetConfig Manager API",
     description="ネットワーク機器のコンフィグ収集・世代管理システム",
-    version="1.70.0",
+    version="1.71.0",
     lifespan=lifespan,
     # Swagger UI・ReDoc（CDN のスクリプトを読む）は使わない。API の一覧は DOCS_ENABLED のときだけ、外部のスクリプトを
     # 使わない /docs と /openapi.json を出す（下の install_api_docs）。本番では python -m app.tools.api_list で見る
@@ -188,6 +192,8 @@ app.include_router(ping.router, prefix="/api/ping", tags=["ping"], dependencies=
 app.include_router(system.router, prefix="/api/system", tags=["system"], dependencies=protected)
 app.include_router(mail.router, prefix="/api/mail", tags=["mail"], dependencies=protected + session_only)
 app.include_router(dashboard.router, prefix="/api/dashboard", tags=["dashboard"], dependencies=protected)
+# 外部の監視システム向け。ログインではなく専用のトークン（METRICS_TOKEN）で認証する（api/metrics.py）ので protected を付けない
+app.include_router(metrics.router, prefix="/api/metrics", tags=["metrics"])
 app.include_router(monitoring.router, prefix="/api/monitoring", tags=["monitoring"], dependencies=protected)
 app.include_router(vulns.router, prefix="/api/vulns", tags=["vulns"], dependencies=protected)
 app.include_router(

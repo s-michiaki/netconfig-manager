@@ -50,3 +50,21 @@ def test_lock_files_are_fully_pinned_with_hashes():
         for entry in entries:
             assert PIN.match(entry), entry.splitlines()[0]
             assert "--hash=sha256:" in entry, entry.splitlines()[0]
+
+
+def test_ci_tools_are_pinned_with_hashes():
+    """#39 の 9: CI の道具（pip-audit・uv）も版を固定し、ハッシュ付きのロック（requirements-ci-tools.txt）から入れる"""
+    lock = pins("requirements-ci-tools.txt")
+    for name, version in pins("requirements-ci-tools.in").items():
+        assert lock.get(name) == version, name
+    text = (BACKEND / "requirements-ci-tools.txt").read_text(encoding="utf-8")
+    blocks = re.split(r"\n(?=[A-Za-z0-9_.-]+==)", text.split("\n", 2)[2])
+    assert blocks and all("--hash=sha256:" in b for b in blocks if PIN.match(b))
+    # lock_deps.sh の uv の版と同じ
+    lock_deps = (BACKEND.parent / "scripts" / "lock_deps.sh").read_text(encoding="utf-8")
+    assert f'UV_VERSION="{lock["uv"]}"' in lock_deps
+    # ワークフローは、版の指定だけ（ハッシュなし）の pip install をしない
+    for wf in (BACKEND.parent / ".github" / "workflows").glob("*.yml"):
+        for line in wf.read_text(encoding="utf-8").splitlines():
+            if re.search(r"\bpip install\b", line):
+                assert "--require-hashes" in line, f"{wf.name}: {line.strip()}"

@@ -30,7 +30,8 @@
 #   7. .env の DEVICE_ENCRYPTION_KEY・DEVICE_ENCRYPTION_KEY_OLD（暗号鍵の入れ替えの途中の古い鍵）がバックアップと違えば、
 #      .env を戻す（違う鍵では機器のパスワードを復号できないため。入れ替えの途中で取ったバックアップには、古い鍵で
 #      暗号化したデータが残っている）。DEVICE_ENCRYPTION_KEY_OLD は、無いのと空は同じとみなす
-#        all : .env を丸ごとバックアップのものにする（別のサーバーへ移すとき。以前からの動き）
+#        all : .env を丸ごとバックアップのものにする（別のサーバーへ移すとき。以前からの動き）。ただし REDIS_PASSWORD
+#              （Redis の認証）は今の .env の値のまま（Redis は復元の対象ではないため）
 #        keys: 今の .env のまま、DEVICE_ENCRYPTION_KEY・DEVICE_ENCRYPTION_KEY_OLD・SECRET_KEY だけをバックアップの値にする
 #              （バックアップに DEVICE_ENCRYPTION_KEY_OLD が無ければ、今の .env の値のまま）
 #      DB ユーザーのパスワードを（戻した）.env に合わせる
@@ -65,12 +66,12 @@ CERT_FILES="server.crt server.key ca.crt"
 #     COPY_KEEP_DAYS を 0 にすると次の定期バックアップで世代が消える。ON_CALENDAR・COPY_REQUIRE_MOUNT・TERMINAL_LOGS・STALE_HOURS も）、
 #     ENV_BACKUP_KEEP、GIT_EXPORT_*（コンフィグを外部の Git へ送る）
 #   外への口・接続先: OUTBOUND_*、PUBLIC_URL、ALLOWED_ORIGINS、HTTP_PORT・HTTPS_PORT、VULN_ENABLED・VULN_SOURCES（外部へ取りに行く）
-#   守りを弱める: SSH_HOST_KEY_POLICY、TERMINAL_LOG_ENCRYPT・TERMINAL_LOG_TEXT、LOGIN_*（ログインの制限）、
+#   守りを弱める: SSH_HOST_KEY_POLICY、HTTPS_REQUIRED（証明書を読めないときに HTTP へ切り替えるか）、TERMINAL_LOG_ENCRYPT・TERMINAL_LOG_TEXT、LOGIN_*（ログインの制限）、
 #     IDLE_TIMEOUT_MIN（無操作でのログアウト）、USER_INACTIVE_DAYS（0 で使われていないアカウントの注意が消える）、SYSTEM_*（監視・通知）、ADMIN_*（ユーザーがいないときに作る管理者）
-#   できることを広げる: API_TOKEN*、COMMAND_RUN_ENABLED
+#   できることを広げる: API_TOKEN*、METRICS_*（外部の監視システム向けの出力）、COMMAND_RUN_ENABLED
 #   データを消す: *_RETENTION_DAYS、PING_HISTORY_DAYS（記録を残す日数）
 #   podman・podman-compose の動き: PODMAN_*、COMPOSE_*
-DANGER_KEYS_RE='^(BACKUP_[A-Z0-9_]+|ENV_BACKUP_KEEP|GIT_EXPORT_[A-Z0-9_]+|OUTBOUND_[A-Z0-9_]+|PUBLIC_URL|ALLOWED_ORIGINS|HTTPS?_PORT|VULN_ENABLED|VULN_SOURCES|SSH_HOST_KEY_POLICY|TERMINAL_LOG_(ENCRYPT|TEXT)|LOGIN_[A-Z0-9_]+|IDLE_TIMEOUT_MIN|USER_INACTIVE_DAYS|SYSTEM_[A-Z0-9_]+|ADMIN_[A-Z0-9_]+|API_TOKEN[A-Z0-9_]*|COMMAND_RUN_ENABLED|[A-Z0-9_]+_RETENTION_DAYS|PING_HISTORY_DAYS|PODMAN_[A-Z0-9_]+|COMPOSE_[A-Z0-9_]+)$'
+DANGER_KEYS_RE='^(BACKUP_[A-Z0-9_]+|ENV_BACKUP_KEEP|GIT_EXPORT_[A-Z0-9_]+|OUTBOUND_[A-Z0-9_]+|PUBLIC_URL|ALLOWED_ORIGINS|HTTPS?_PORT|VULN_ENABLED|VULN_SOURCES|SSH_HOST_KEY_POLICY|HTTPS_REQUIRED|TERMINAL_LOG_(ENCRYPT|TEXT)|LOGIN_[A-Z0-9_]+|IDLE_TIMEOUT_MIN|USER_INACTIVE_DAYS|SYSTEM_[A-Z0-9_]+|ADMIN_[A-Z0-9_]+|API_TOKEN[A-Z0-9_]*|METRICS_[A-Z0-9_]+|COMMAND_RUN_ENABLED|[A-Z0-9_]+_RETENTION_DAYS|PING_HISTORY_DAYS|PODMAN_[A-Z0-9_]+|COMPOSE_[A-Z0-9_]+)$'
 # keys のときにバックアップから戻すキー（DEVICE_ENCRYPTION_KEY: 機器のパスワードの復号。DEVICE_ENCRYPTION_KEY_OLD: 入れ替えの
 # 途中の古い鍵（復号だけに使う）。SECRET_KEY: ログインの署名）
 SECRET_KEYS="DEVICE_ENCRYPTION_KEY DEVICE_ENCRYPTION_KEY_OLD SECRET_KEY"
@@ -258,6 +259,15 @@ if [[ "$FILE" == *.gpg ]]; then
     printf '%s' "$pass" > "$PASS_FILE"
     unset pass
   fi
+  # パスフレーズのファイルは root（実行者）だけが読めること。違っても止めない（復元を止めないため）が、知らせる（backup.sh と同じ）
+  if [ "$PASS_FILE" != "$WORK/.pass" ]; then
+    pass_st=$(stat -L -c '%u %a' "$PASS_FILE" 2>/dev/null || true)
+    read -r pass_uid pass_mode <<<"$pass_st"
+    if [ "${pass_uid:-}" != "$(id -u)" ] || ! [[ "${pass_mode:-}" =~ ^[0-7]+$ ]] || [ $(( 8#$pass_mode & 8#077 )) -ne 0 ]; then
+      echo "[WARN] パスフレーズのファイル（$PASS_FILE）が root だけが読める形ではありません（所有者 uid ${pass_uid:-?}・権限 ${pass_mode:-?}）。"
+      echo "       ほかの人が読めると暗号化の意味がありません: sudo chown root:root $PASS_FILE && sudo chmod 600 $PASS_FILE"
+    fi
+  fi
   GNUPG_TMP=$(mktemp -d)
   set +e
   GNUPGHOME="$GNUPG_TMP" gpg --batch --quiet --pinentry-mode loopback --passphrase-file "$PASS_FILE" \
@@ -413,10 +423,12 @@ same_value() { # $1 = キー
   [ "${B_DOT[$1]-}" = "${C_DOT[$1]-}" ] && [ "${B_HOST[$1]-}" = "${C_HOST[$1]-}" ]
 }
 if [ -f "$X/env" ] && { ! same_key DEVICE_ENCRYPTION_KEY || ! same_value DEVICE_ENCRYPTION_KEY_OLD; }; then
-  CHANGED_KEYS=(); ONLY_BACKUP=(); ONLY_CURRENT=(); DANGER=()
+  CHANGED_KEYS=(); ONLY_BACKUP=(); ONLY_CURRENT=(); DANGER=(); REDIS_PW_DIFF=0
   while IFS= read -r k; do
     [ -n "$k" ] || continue
     same_key "$k" && continue
+    # REDIS_PASSWORD は今の .env の値のまま（Redis は戻さない。動いている redis と、これから作り直す redis に合う値を使う）
+    if [ "$k" = REDIS_PASSWORD ]; then REDIS_PW_DIFF=1; continue; fi
     if [ -z "${B_DOT[$k]+x}${B_HOST[$k]+x}" ]; then ONLY_CURRENT+=("$k")
     elif [ -z "${C_DOT[$k]+x}${C_HOST[$k]+x}" ]; then ONLY_BACKUP+=("$k")
     else CHANGED_KEYS+=("$k"); fi
@@ -429,6 +441,7 @@ if [ -f "$X/env" ] && { ! same_key DEVICE_ENCRYPTION_KEY || ! same_value DEVICE_
   echo "    値が変わるキー           : ${CHANGED_KEYS[*]:-（なし）}"
   echo "    バックアップにだけあるキー : ${ONLY_BACKUP[*]:-（なし）}"
   echo "    今の .env にだけあるキー   : ${ONLY_CURRENT[*]:-（なし）}（丸ごと置き換えると消えます）"
+  [ "$REDIS_PW_DIFF" -eq 0 ] || echo "    REDIS_PASSWORD はバックアップと違いますが、all でも今の .env の値のままにします（Redis は復元の対象ではないため）"
   if [ ${#DANGER[@]} -gt 0 ]; then
     echo "  ⚠ 注意が要るキーが変わります: ${DANGER[*]}"
     echo "    （BACKUP_POST_COMMAND は root でコマンドとして実行され、BACKUP_COPY_DIR・OUTBOUND_*・GIT_EXPORT_* などは、データの送り先・"
@@ -451,6 +464,10 @@ if [ -f "$X/env" ] && { ! same_key DEVICE_ENCRYPTION_KEY || ! same_value DEVICE_
     *) die "RESTORE_ENV は all か keys を指定してください: ${RESTORE_ENV}" ;;
   esac
   [ "$ENV_MODE" != "keys" ] || [ -f "$INSTALL_DIR/.env" ] || die "今の .env が無いため keys は選べません（all を選んでください。何も変えていません）"
+  # all: 今の REDIS_PASSWORD を、KEY=値 の 1 行で書き戻せること（使える文字は英数字と - . _ ~ だけ。アプリの検査と同じ）
+  if [ "$ENV_MODE" = "all" ] && [ -n "${C_DOT[REDIS_PASSWORD]-}" ] && ! [[ "${C_DOT[REDIS_PASSWORD]}" =~ ^[A-Za-z0-9._~-]+$ ]]; then
+    die "今の .env の REDIS_PASSWORD に使えない文字があります（英数字と - . _ ~ だけ）。直してからもう一度復元してください（何も変えていません）"
+  fi
   # keys: 戻す鍵の値を、KEY=値 の 1 行で書ける形で取り出せること（バックアップの書き方に左右されないよう、python-dotenv の読み方の値を書く）
   if [ "$ENV_MODE" = "keys" ]; then
     for k in $SECRET_KEYS; do
@@ -559,7 +576,9 @@ DB_STATE="バックアップの内容に戻しました"
 # （システム状態は鍵の組み合わせの印が合う結果しか使わないので、.env の鍵が変わったときはそれでも防げる）
 REDIS=$(container_of redis || true)   # podman ps に失敗しても、復元は止めない（この後のボリュームの入れ替えへ進む）
 if [ -n "$REDIS" ]; then
-  $CONTAINER_CMD exec "$REDIS" redis-cli DEL netconfig:system:key_rotation >/dev/null 2>&1 \
+  # Redis の認証（REDIS_PASSWORD）があれば、redis のコンテナの環境変数から redis-cli の REDISCLI_AUTH で渡す（値はコマンドの引数に出さない）
+  # shellcheck disable=SC2016  # $REDIS_PASSWORD はコンテナの中のシェルで展開する
+  $CONTAINER_CMD exec "$REDIS" sh -c '[ -z "${REDIS_PASSWORD:-}" ] || export REDISCLI_AUTH="$REDIS_PASSWORD"; exec redis-cli DEL netconfig:system:key_rotation' >/dev/null 2>&1 \
     || echo "[WARN] Redis の rotate_key の最後の結果を消せませんでした（暗号鍵を入れ替えていれば、rotate_key を実行し直してください）"
 fi
 
@@ -598,7 +617,20 @@ if [ -n "$ENV_MODE" ]; then
   STAGE=".env の書き換え"
   NEW_ENV="$WORK/env.new"
   if [ "$ENV_MODE" = "all" ]; then
-    cp "$X/env" "$NEW_ENV"
+    # バックアップの env のまま。ただし REDIS_PASSWORD（Redis の認証）は今の .env の値にする（Redis は復元の対象ではないので、
+    # バックアップの時点の値に戻す理由が無い。今の値を消すと、認証が黙って外れる）
+    if [ -z "${B_DOT[REDIS_PASSWORD]+x}${B_HOST[REDIS_PASSWORD]+x}" ] && [ -z "${C_DOT[REDIS_PASSWORD]-}" ]; then
+      cp "$X/env" "$NEW_ENV"   # どちらにも無い（今までの環境）: 以前と同じく、そのまま写す
+    else
+      : > "$NEW_ENV"
+      while IFS= read -r line || [ -n "$line" ]; do
+        if [[ "${line%$'\r'}" =~ ^[[:space:]]*(export[[:space:]]+)?REDIS_PASSWORD[[:space:]]*= ]]; then continue; fi
+        printf '%s\n' "$line" >> "$NEW_ENV"
+      done < "$X/env"
+    fi
+    if [ -n "${C_DOT[REDIS_PASSWORD]-}" ]; then
+      printf 'REDIS_PASSWORD=%s\n' "${C_DOT[REDIS_PASSWORD]}" >> "$NEW_ENV"
+    fi
     PGPW="${B_DOT[POSTGRES_PASSWORD]-}"
   else
     # 今の .env の行のまま、SECRET_KEYS のキーを定める行（export つき・空白つきも）を、最初の 1 つはバックアップの値の
