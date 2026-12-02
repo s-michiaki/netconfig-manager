@@ -1,6 +1,6 @@
 """暗号鍵（DEVICE_ENCRYPTION_KEY）の入れ替え: 古い鍵で暗号化されたデータを、今の鍵で暗号化し直す
 
-実行は app/tools/rotate_key.py（コンテナの中で python -m app.tools.rotate_key）。手順は README「暗号鍵の入れ替え」。
+実行は app/tools/rotate_key.py（コンテナの中で python -m app.tools.rotate_key）。手順は docs/operations.md「暗号鍵の入れ替え」。
 
 対象（DEVICE_ENCRYPTION_KEY で暗号化しているものすべて）
   - DB の列: EncryptedString / EncryptedText の列（app/core/crypto.py。値は「enc:」+ Fernet のトークン）。

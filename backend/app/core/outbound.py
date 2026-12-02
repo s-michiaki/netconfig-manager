@@ -16,7 +16,8 @@
 
 秘密の扱い: プロキシの URL・ユーザー名・パスワード（URL エンコードの前と後）・Proxy-Authorization の値は、
 エラーの文・ログ・画面に出さない（scrub）。画面に出すのは「ホスト:ポート」と認証の有無だけ（display）。
-プロキシまでの区間は暗号化されない（http:// のプロキシ）ので、認証情報（Basic）はその区間を平文で流れる（README に明記）。
+プロキシまでの区間は暗号化されない（http:// のプロキシ）ので、認証情報（Basic）はその区間を平文で流れる
+（docs/configuration.md に明記）。
 """
 from __future__ import annotations
 
@@ -56,7 +57,7 @@ CA_WARN_DAYS = 30
 
 _CA_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _HOST_ENTRY = re.compile(r"^\.?(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)*[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$")
-_MIN_SECRET = 3  # これより短い認証情報は伏せ字の対象にしない（1 文字を伏せると文が読めなくなるため。README に明記）
+_MIN_SECRET = 3  # これより短い認証情報は伏せない（1 文字を伏せると文が読めなくなるため。docs/configuration.md に明記）
 
 
 def _settings():

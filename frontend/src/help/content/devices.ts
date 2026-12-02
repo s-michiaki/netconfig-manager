@@ -213,8 +213,8 @@ export const devicesTopics: HelpTopic[] = [
       "パスワードと秘密鍵の両方を設定したときは、鍵、パスワードの順に試します。",
       "SNMP を使うモニタリングは、踏み台の先の機器には届きません。",
     ],
-    readme: [
-      { heading: "踏み台サーバ経由の接続" },
+    docs: [
+      { doc: "docs/features.md", heading: "踏み台サーバ経由の接続" },
     ],
   },
   {
@@ -253,9 +253,9 @@ export const devicesTopics: HelpTopic[] = [
       "編集・削除できるのは、所有者と「管理」のユーザーグループのメンバーです。管理者でも、他の人のプロファイルは勝手に編集できません。",
       "所有者が不在で誰も編集できないときは、管理者が「引き継ぐ」で所有者を自分に変えられます（監査ログに残り、前の所有者へ通知されます）。",
     ],
-    readme: [
-      { heading: "認証情報プロファイル" },
-      { heading: "機器への SSH 認証" },
+    docs: [
+      { doc: "docs/features.md", heading: "認証情報プロファイル" },
+      { doc: "docs/features.md", heading: "機器への SSH 認証" },
     ],
   },
 ];

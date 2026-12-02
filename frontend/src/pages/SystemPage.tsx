@@ -84,7 +84,7 @@ const HELP: Record<string, string> = {
   notes: "メールサーバー・外部 Git の設定のうち、盗み見につながるもの（暗号化なしのパスワード・証明書の未検証・http://）と、初期管理者がまだ .env のパスワード（ADMIN_PASSWORD）のままであることを注意にします。宛先のドメインの制限なし・Redis の認証なし（REDIS_PASSWORD）・変更済みの初期管理者の ADMIN_PASSWORD が .env に残っていることは、正常のまま文だけ出します。送信は止めず、画面に出すだけです（通知はしません）",
   vuln: "脆弱性・サポート終了日の外部からの取得（.env の VULN_ENABLED=true のときだけ）。3 日以上取得できていないと注意",
   accounts: "有効なアカウントのうち、最後のログイン（一度もなければ作成）から長く経っているものの数（.env の USER_INACTIVE_DAYS。既定 90 日、0 で確認しない）。どのアカウントかは「ユーザー管理」の一覧（「最終ログイン」の列と「未使用 N 日」の印）で確かめ、使っていないものは無効にするか削除してください。画面に出すだけです（通知はしません）",
-  key_rotation: "機器の認証情報などを暗号化する鍵（.env の DEVICE_ENCRYPTION_KEY）の入れ替え。古い鍵（DEVICE_ENCRYPTION_KEY_OLD）が設定されている間は注意にします。画面に出すだけです（通知はしません）。手順は README の「暗号鍵の入れ替え」",
+  key_rotation: "機器の認証情報などを暗号化する鍵（.env の DEVICE_ENCRYPTION_KEY）の入れ替え。古い鍵（DEVICE_ENCRYPTION_KEY_OLD）が設定されている間は注意にします。画面に出すだけです（通知はしません）。手順は docs/operations.md の「暗号鍵の入れ替え」",
   outbound: "Webhook の送信・メールの OAuth 2.0 のトークン・脆弱性情報の取り込みで、インターネットへ出るときの経路（.env の OUTBOUND_PROXY・OUTBOUND_CA_FILE）。SMTP・機器への接続はプロキシを通しません",
 };
 

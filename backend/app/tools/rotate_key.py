@@ -1,7 +1,7 @@
 """暗号鍵（DEVICE_ENCRYPTION_KEY）の入れ替え: 古い鍵のデータを、今の鍵で暗号化し直す
 
 .env の DEVICE_ENCRYPTION_KEY を新しい鍵にし、入れ替える前の鍵を DEVICE_ENCRYPTION_KEY_OLD に書いて setup.sh で
-反映したあとに実行する（手順は README「暗号鍵の入れ替え」）:
+反映したあとに実行する（手順は docs/operations.md「暗号鍵の入れ替え」）:
 
     podman exec <backend コンテナ> python -m app.tools.rotate_key            # 確認だけ（データは書き換えない）
     podman exec <backend コンテナ> python -m app.tools.rotate_key --apply    # 今の鍵で暗号化し直す

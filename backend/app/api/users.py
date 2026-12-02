@@ -237,7 +237,7 @@ async def update_user(
         user.must_change_password = True
         revoke = revoke or "パスワードのリセット"
         # 管理者によるリセットは、パスワードが漏れたときなどに行うので、API トークンも失効させる
-        # （本人の「パスワード変更」では失効させない。README の「API トークン」）
+        # （本人の「パスワード変更」では失効させない。docs/security.md の「API トークン」）
         revoke_tokens = True
     detail: dict = {"changes": changes}
     if payload.password:

@@ -44,7 +44,7 @@ ncm_compose_build() {
   # 追加で信頼する CA を、ビルドの中の apt-get・pip・npm・apk に渡す（各ビルドコンテキストの build-ca/。無ければ消す）
   if declare -F ncm_proxy_stage_build_ca >/dev/null; then ncm_proxy_stage_build_ca "$dir" || return 1; fi
   # OS_UPGRADE: Dockerfile の OS のパッケージの更新（apt-get upgrade / apk upgrade）を、キャッシュがあっても日に 1 回はやり直す
-  # ビルドにはプロキシの環境変数を引き継ぐ（podman build は既定で RUN に渡すが、イメージには保存しない。README「確かめ方」）
+  # ビルドにはプロキシの環境変数を引き継ぐ（podman build は既定で RUN に渡すが、イメージには保存しない。docs/setup.md「確かめ方」）
   ( cd "$dir" && _ncm_compose_sudo_out env OS_UPGRADE="$(date +%Y%m%d)" podman-compose -f "$file" build 2>&1 ) | _ncm_compose_redact
 }
 

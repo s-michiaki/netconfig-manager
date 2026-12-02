@@ -2,7 +2,7 @@ import { Fragment, ReactNode, useEffect, useMemo, useState } from "react";
 import { Link, Navigate, useParams } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../auth";
-import { findTopic, HELP_GROUPS, HELP_TOPICS, README_URL, readmeAnchor, searchText, type HelpTopic } from "../help/topics";
+import { findTopic, HELP_GROUPS, HELP_TOPICS, DOCS_BASE_URL, docAnchor, searchText, type HelpTopic } from "../help/topics";
 
 /** 本文の `コード` を等幅（<code>）にする。ほかの記法は使わない */
 type Features = Record<string, boolean> | null | undefined; // undefined: 読み込み中、null: 読めなかった
@@ -36,25 +36,26 @@ function ScreenAccess({ topic, features }: { topic: HelpTopic; features: Feature
   );
 }
 
-/** README の案内（管理者向けの項目だけ） */
-function ReadmeLinks({ topic }: { topic: HelpTopic }) {
-  if (!topic.readme?.length) return null;
+/** ドキュメント（docs/・CHANGELOG.md）の案内（管理者向けの項目だけ） */
+function DocLinks({ topic }: { topic: HelpTopic }) {
+  if (!topic.docs?.length) return null;
   return (
     <section className="help-section">
-      <h3>くわしい手順（README）</h3>
-      <ul className="help-readme">
-        {topic.readme.map((r) => {
-          const anchor = readmeAnchor(r.heading);
+      <h3>くわしい手順（ドキュメント）</h3>
+      <ul className="help-docs">
+        {topic.docs.map((r) => {
+          const anchor = docAnchor(r.heading);
           return (
-            <li key={r.heading}>
-              <a href={anchor ? `${README_URL}#${anchor}` : README_URL} target="_blank" rel="noopener noreferrer">{r.heading}</a>
-              {!anchor && <span className="topo-muted topo-small">（README を開いて、この見出しの節を探してください）</span>}
+            <li key={`${r.doc}#${r.heading}`}>
+              <a href={anchor ? `${DOCS_BASE_URL}${r.doc}#${anchor}` : `${DOCS_BASE_URL}${r.doc}`} target="_blank" rel="noopener noreferrer">{r.heading}</a>
+              <span className="topo-muted topo-small">（{r.doc}）</span>
+              {!anchor && <span className="topo-muted topo-small">（このファイルを開いて、この見出しの節を探してください）</span>}
               {r.note && <span className="topo-muted topo-small"> {r.note}</span>}
             </li>
           );
         })}
       </ul>
-      <p className="topo-muted topo-small">GitHub を開けない環境では、サーバーの <code className="mono">/opt/netconfig-manager/README.md</code> を参照してください。</p>
+      <p className="topo-muted topo-small">GitHub を開けない環境では、サーバーの <code className="mono">/opt/netconfig-manager/docs/</code>（変更履歴は <code className="mono">/opt/netconfig-manager/CHANGELOG.md</code>）の同じファイルを参照してください。</p>
     </section>
   );
 }
@@ -83,7 +84,7 @@ function Article({ topic, features }: { topic: HelpTopic; features: Features }) 
           {topic.tips.map((t, i) => <li key={i}>{inline(t)}</li>)}
         </ul>
       </section>
-      <ReadmeLinks topic={topic} />
+      <DocLinks topic={topic} />
     </article>
   );
 }
@@ -101,7 +102,7 @@ function Intro() {
         <li>探したい言葉は、左上の検索欄に入力すると絞り込めます。</li>
         {me && <li>いまのロールは「{me.role_label}」です。使えない画面の項目にも、どのロールが使えるかが書かれています。</li>}
         <li>ログイン・2 段階認証・API トークン・ロールについては、「共通」の項目を参照してください。</li>
-        <li>導入・更新・サーバーの設定は、画面ではなくサーバーで行います。「導入・更新・バックアップ」から、くわしい手順（README）へ進めます。</li>
+        <li>導入・更新・サーバーの設定は、画面ではなくサーバーで行います。「導入・更新・バックアップ」から、くわしい手順（ドキュメント）へ進めます。</li>
       </ul>
     </article>
   );

@@ -4,7 +4,7 @@
 #
 # scripts/ のスクリプトが source して使う（単独では実行しない）。os.sh と同じ置き場所に置く。
 #
-# 設定の出どころ（アプリと同じ .env の 3 つ。意味は README「外部への通信のプロキシ」）:
+# 設定の出どころ（アプリと同じ .env の 3 つ。意味は docs/configuration.md「外部への接続」）:
 #   OUTBOUND_PROXY     http://[ユーザー:パスワード@]ホスト:ポート。.env が空・無ければ、実行時の環境変数
 #                      （https_proxy → HTTPS_PROXY → http_proxy → HTTP_PROXY の順に最初の値）
 #   OUTBOUND_NO_PROXY  プロキシを通さない宛先（カンマ区切り）。.env が空・無ければ環境変数 no_proxy → NO_PROXY
@@ -621,7 +621,7 @@ ncm_proxy_fail_hint() {
   if [ -n "$_NCM_PX_ENV_BAD" ] && ! ncm_proxy_active; then
     echo ""
     echo "[WARN] ${1:-外部への接続} に失敗しました。環境変数 ${_NCM_PX_ENV_BAD} のプロキシは形式が違うため使わず、直接つないでいます。"
-    echo "       プロキシが必要なら、http://[ユーザー:パスワード@]ホスト:ポート の形で .env の OUTBOUND_PROXY に書くか、環境変数を直して再実行してください（README「プロキシ環境での導入」）"
+    echo "       プロキシが必要なら、http://[ユーザー:パスワード@]ホスト:ポート の形で .env の OUTBOUND_PROXY に書くか、環境変数を直して再実行してください（docs/setup.md「プロキシ環境での導入」）"
     return 0
   fi
   ncm_proxy_active || return 0

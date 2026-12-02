@@ -27,7 +27,7 @@ for arg in "$@"; do
       echo "使い方: bash setup.sh [--reconfigure]"
       echo "  初回は対話形式でセットアップし、2回目以降は .env の設定のまま更新します。"
       echo "  --reconfigure  2回目以降でも設定（ポート・IP アドレスなど）を聞き直す"
-      echo "  プロキシが必要な環境: export https_proxy=http://ホスト:ポート してから実行（README「プロキシ環境での導入」）"
+      echo "  プロキシが必要な環境: export https_proxy=http://ホスト:ポート してから実行（docs/setup.md「プロキシ環境での導入」）"
       exit 0 ;;
     *) echo "不明なオプションです: $arg（--help で使い方を表示）"; exit 1 ;;
   esac
@@ -153,7 +153,7 @@ setup_proxy() { # $1 = 設置場所。設定を読み、以後のコマンドに
   PROXY_DIR="$1"
   if ! ncm_proxy_load "$1"; then
     echo "❌ $(ncm_proxy_error)"
-    echo "   値は表示していません。README「プロキシ環境での導入」の書き方（http://[ユーザー:パスワード@]ホスト:ポート）を確かめてください"
+    echo "   値は表示していません。docs/setup.md「プロキシ環境での導入」の書き方（http://[ユーザー:パスワード@]ホスト:ポート）を確かめてください"
     exit 1
   fi
   ncm_proxy_apply
@@ -458,7 +458,7 @@ if [ "$FIRST_INSTALL" -eq 1 ]; then
   POSTGRES_PASSWORD=$(gen_secret 32)
   SECRET_KEY=$(gen_secret 64)
   DEVICE_ENCRYPTION_KEY=$(gen_fernet_key)
-  # Redis の認証（新規の導入だけ。英数字だけ＝ URL にそのまま入れられる）。既存の環境には足さない（README「Redis の認証」）
+  # Redis の認証（新規の導入だけ。英数字だけ＝ URL にそのまま入れられる）。既存の環境には足さない（docs/security.md「Redis の認証」）
   REDIS_PASSWORD=$(gen_secret 32)
 
   TMP_ENV=$(mktemp)
@@ -515,7 +515,7 @@ else
       echo "[INFO] Redis の認証を有効にします（.env に REDIS_PASSWORD を足しました。redis とアプリのコンテナを作り直します）"
     else
       echo "[INFO] Redis の認証は未設定です（今までどおり認証なし）。有効にするには: bash $INSTALL_DIR/scripts/setup.sh --reconfigure で y を選ぶ"
-      echo "       （README「Redis の認証」）"
+      echo "       （docs/security.md「Redis の認証」）"
     fi
   fi
   # 初期管理者の作成が済んだあとも .env に ADMIN_PASSWORD が残っている（setup.sh は .env の既存の値を変えない）
@@ -628,7 +628,7 @@ else
     echo "       setup.sh 自身がある $INSTALL_DIR の、次のものを root 以外が書き換えられます:"
     for f in "${WEAK[@]}"; do echo "       - $f"; done
     echo "       書き換えた内容は次の setup.sh の実行で root の権限で動くため、そのアカウントは root と同じように守ってください。"
-    echo "       root だけが書き換えられるようにするには（README「バックアップと復元」）: sudo chown -R root:root $INSTALL_DIR && sudo chmod -R go-w $INSTALL_DIR"
+    echo "       root だけが書き換えられるようにするには（docs/operations.md「バックアップと復元」）: sudo chown -R root:root $INSTALL_DIR && sudo chmod -R go-w $INSTALL_DIR"
   fi
   # root 所有の写し（backup.sh と、それが読む lib/os.sh）。所有者 root・グループとほかの人は書き込めない
   sudo install -d -m 755 -o root -g root "$LIBEXEC_DIR" "$LIBEXEC_DIR/lib"
@@ -730,7 +730,7 @@ elif [ "$HTTPS_ENABLED" -eq 1 ]; then
     *)
       # 証明書を読めなくなったときに、黙って HTTP で起動しないようにする設定（.env は書き換えない。案内だけ）
       echo "[INFO] HTTPS で動いています。証明書を読み込めないときに HTTP へ切り替えず止めるには、.env に HTTPS_REQUIRED=true を書いて"
-      echo "       setup.sh を実行してください（README「HTTPS の必須化」）" ;;
+      echo "       setup.sh を実行してください（docs/setup.md「HTTPS の必須化」）" ;;
   esac
 fi
 
@@ -798,7 +798,7 @@ echo "■ バックアップ（毎日自動。保存先は .env の BACKUP_DIR�
 echo "今すぐ実行: sudo bash $INSTALL_DIR/scripts/backup.sh  / 一覧: sudo bash $INSTALL_DIR/scripts/backup.sh --list"
 echo "次回の実行: systemctl list-timers netconfig-backup.timer"
 echo "復元: sudo bash $INSTALL_DIR/scripts/restore.sh <バックアップファイル>"
-echo "サーバー外への保管: .env の BACKUP_COPY_DIR（NAS などをマウントした場所）・BACKUP_POST_COMMAND（README「バックアップと復元」）"
+echo "サーバー外への保管: .env の BACKUP_COPY_DIR（NAS などをマウントした場所）・BACKUP_POST_COMMAND（docs/operations.md「バックアップと復元」）"
 echo "結果: 画面の「システム状態」（失敗したときは「システムの異常」の通知先へ送ります）"
 echo ""
 echo "■ コンテナ状態"

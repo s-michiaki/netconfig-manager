@@ -99,7 +99,7 @@ done
 # プロキシの設定が不正なら、証明書・.env に触れる前に止める（値は表示しない）
 if ! ncm_proxy_load "$INSTALL_DIR"; then
   echo "❌ $(ncm_proxy_error)"
-  echo "   値は表示していません。README「プロキシ環境での導入」の書き方（http://[ユーザー:パスワード@]ホスト:ポート）を確かめてください"
+  echo "   値は表示していません。docs/setup.md「プロキシ環境での導入」の書き方（http://[ユーザー:パスワード@]ホスト:ポート）を確かめてください"
   exit 1
 fi
 ncm_proxy_apply
@@ -405,7 +405,7 @@ case "$REQ" in
   *)
     echo "■ HTTPS の必須化（推奨）"
     echo "  証明書を読み込めないとき、今は HTTP に切り替えて起動します。切り替えずに止めるには、.env に"
-    echo "  HTTPS_REQUIRED=true を書いて bash $INSTALL_DIR/scripts/setup.sh を実行してください（README「HTTPS の必須化」）"
+    echo "  HTTPS_REQUIRED=true を書いて bash $INSTALL_DIR/scripts/setup.sh を実行してください（docs/setup.md「HTTPS の必須化」）"
     echo "" ;;
 esac
 echo "■ HTTP に戻す"

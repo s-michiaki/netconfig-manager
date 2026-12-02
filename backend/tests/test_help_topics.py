@@ -1,8 +1,8 @@
-"""アプリ内のヘルプ（frontend/src/help/）を、画面の定義・README・ロールの定義と静的に突き合わせる
+"""アプリ内のヘルプ（frontend/src/help/）を、画面の定義・ドキュメント（docs/・CHANGELOG.md）・ロールの定義と静的に突き合わせる
 
 ヘルプの中身は TypeScript のデータなので、ファイルを文字として読んで確かめる。
 画面を足したのにヘルプの項目が無い、画面の権限を変えたのにヘルプの「使えるロール」が古い、
-README の見出しを変えたのにヘルプの案内が古い、を検出する。
+ドキュメントの見出しを変えたのにヘルプの案内が古い、を検出する。
 """
 import re
 from pathlib import Path
@@ -15,8 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "frontend" / "src"
 HELP = SRC / "help"
 
-# backend だけをマウントしたコンテナで pytest を実行した場合は frontend・README が無いので飛ばす
-pytestmark = pytest.mark.skipif(not HELP.is_dir() or not (ROOT / "README.md").is_file(), reason="frontend/src/help が見つからない")
+# backend だけをマウントしたコンテナで pytest を実行した場合は frontend・docs が無いので飛ばす
+pytestmark = pytest.mark.skipif(not HELP.is_dir() or not (ROOT / "docs").is_dir(), reason="frontend/src/help が見つからない")
 
 GROUPS = ["ダッシュボード", "機器", "コンフィグ", "監視", "管理", "共通"]
 ROLES = {"管理者", "オペレーター以上", "すべてのロール"}
@@ -110,13 +110,14 @@ def role_for(perm_value: str) -> str:
     return "管理者"
 
 
-def readme_headings() -> set[str]:
+def doc_headings(doc: str) -> set[str]:
+    """ドキュメント（docs/*.md・CHANGELOG.md）の「# 」「## 」の見出し（コードブロックの中は除く）"""
     out, fenced = set(), False
-    for line in (ROOT / "README.md").read_text(encoding="utf-8").splitlines():
+    for line in (ROOT / doc).read_text(encoding="utf-8").splitlines():
         if line.startswith("```"):
             fenced = not fenced
-        elif not fenced and line.startswith("## "):
-            out.add(line[3:].strip())
+        elif not fenced and (line.startswith("## ") or line.startswith("# ")):
+            out.add(line.lstrip("#").strip())
     return out
 
 
@@ -170,17 +171,21 @@ def test_perm_and_roles_match_routes_and_backend():
                 f"{t['id']}: 使えるロールが backend の ROLE_PERMISSIONS と違う（正しくは {role_for(values[t['perm']])}）")
 
 
-def test_readme_headings_exist():
-    headings = readme_headings()
+def test_doc_headings_exist():
     for t in topics():
-        for h in re.findall(r'heading: "([^"]+)"', t["body"]):
-            assert h in headings, f"{t['id']}: README に「## {h}」が無い"
+        entries = re.findall(r'\{ doc: "([^"]+)", heading: "([^"]+)"', t["body"])
+        # 書式の崩れで取りこぼしていないこと
+        assert len(entries) == len(re.findall(r"heading: ", t["body"])), t["id"]
+        for doc, h in entries:
+            assert doc == "CHANGELOG.md" or re.fullmatch(r"docs/[a-z]+\.md", doc), f"{t['id']}: 案内先 {doc} は docs/*.md か CHANGELOG.md"
+            assert (ROOT / doc).is_file(), f"{t['id']}: {doc} が無い"
+            assert h in doc_headings(doc), f"{t['id']}: {doc} に「## {h}」が無い"
 
 
-def test_readme_guide_is_for_admin_topics_only():
+def test_doc_guide_is_for_admin_topics_only():
     for t in topics():
-        if "readme:" in t["body"]:
-            assert t["roles"] == "管理者", f"{t['id']}: README の案内は管理者向けの項目だけに付ける"
+        if re.search(r"^\s*docs:\s*\[", t["body"], re.M):
+            assert t["roles"] == "管理者", f"{t['id']}: ドキュメントの案内は管理者向けの項目だけに付ける"
 
 
 def test_topics_are_short_enough_for_one_screen():

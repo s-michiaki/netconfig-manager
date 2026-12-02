@@ -85,7 +85,7 @@ class Settings(BaseSettings):
     # --- 機器パスワードの暗号化（Fernetキー）---
     DEVICE_ENCRYPTION_KEY: str
     # 入れ替える前の鍵（複数ならカンマ区切り）。復号だけに使う（今の鍵 → 古い鍵の順に試す。暗号化は常に今の鍵）。
-    # 入れ替えの手順は README の「暗号鍵の入れ替え」。app.tools.rotate_key で今の鍵に暗号化し直したら外す
+    # 入れ替えの手順は docs/operations.md の「暗号鍵の入れ替え」。app.tools.rotate_key で今の鍵に暗号化し直したら外す
     DEVICE_ENCRYPTION_KEY_OLD: str = ""
 
     # カンマ区切り。フロントを同一オリジン（Viteプロキシ / nginx）で配信する場合は空でよい

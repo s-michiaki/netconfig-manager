@@ -295,7 +295,7 @@ EXTRA_DENIED = (
                  "display x flash:/x.txt", "display x cfcard:", "display x sd1:", "display x slot1#flash:", "display x usb0:",
                  "display x /x", "display x config.cfg", "display x backup.zip", "display x vrpcfg.zip", "dis cur x.log",
                  "display logbuffer cfa0:", "display saved-configuration cfa0:/a", "display x CFA0:", "display x flash:a")]
-    # #34: シェル経由の機種は、本体の語で「/」（ファイルのパス）を拒否する（README の「show file /path は通らない」）
+    # #34: シェル経由の機種は、本体の語で「/」（ファイルのパス）を拒否する（docs/features.md の「show file /path は通らない」）
     + [(p, c) for p in SHELL
        for c in ("show file /config/config.boot", "show file /etc/shadow", "show log file /var/log/messages", "show x a/b",
                  "show x /", "show x ../x", "show x 10.0.0.0/24/x")]

@@ -150,7 +150,7 @@ export const commonTopics: HelpTopic[] = [
     title: "導入・更新・バックアップ（管理者向け）",
     group: "共通",
     roles: "管理者",
-    summary: "導入・更新・サーバーの設定・バックアップは、画面ではなくサーバーで行います。くわしい手順は GitHub の README にまとまっています。",
+    summary: "導入・更新・サーバーの設定・バックアップは、画面ではなくサーバーで行います。くわしい手順は GitHub のドキュメント（docs/）にまとまっています。",
     steps: [
       {
         title: "導入と更新",
@@ -168,22 +168,23 @@ export const commonTopics: HelpTopic[] = [
         title: "バックアップと復元",
         body: [
           "バックアップは `setup.sh` が毎日の実行を登録します。結果は「システム状態」の「バックアップ」で確認します。",
-          "復元の手順は、README の「バックアップと復元」を参照します。",
+          "復元の手順は、docs/operations.md の「バックアップと復元」を参照します。",
         ],
       },
     ],
     tips: [
       "`.env` の `DEVICE_ENCRYPTION_KEY` を失うと、登録した機器の認証情報を復号できなくなります。バックアップには `.env` が含まれるので、持ち出すときの取り扱いに注意してください。",
-      "鍵（`DEVICE_ENCRYPTION_KEY`・`SECRET_KEY`）が漏れた疑いがあるときは、README の「暗号鍵の入れ替え」の手順で入れ替えます（古い鍵を先に消さないでください）。",
+      "鍵（`DEVICE_ENCRYPTION_KEY`・`SECRET_KEY`）が漏れた疑いがあるときは、docs/operations.md の「暗号鍵の入れ替え」の手順で入れ替えます（古い鍵を先に消さないでください）。",
       "更新では、既存の `.env` の設定がそのまま使われます。",
-      "古いバージョンから更新するときは、先に README の「旧バージョンからの移行」を確認してください。",
+      "古いバージョンから更新するときは、先に CHANGELOG.md の、更新する版の「更新で変わる点」を確認してください。",
     ],
-    readme: [
-      { heading: "セットアップ", note: "「自動セットアップ」「バックアップと復元」「HTTPS 化」などの節があります。" },
-      { heading: "旧バージョンからの移行" },
-      { heading: "セキュリティ" },
-      { heading: "暗号鍵の入れ替え" },
-      { heading: "RHEL 10 本番設定" },
+    docs: [
+      { doc: "docs/setup.md", heading: "導入と更新", note: "「自動セットアップ」「HTTPS 化」などの節があります。" },
+      { doc: "docs/operations.md", heading: "バックアップと復元" },
+      { doc: "CHANGELOG.md", heading: "変更履歴（CHANGELOG）", note: "更新する版の「更新で変わる点」を確認します。" },
+      { doc: "docs/security.md", heading: "セキュリティ" },
+      { doc: "docs/operations.md", heading: "暗号鍵の入れ替え" },
+      { doc: "docs/setup.md", heading: "RHEL 10 本番設定" },
     ],
   },
 ];

@@ -1,9 +1,9 @@
 import { expect, test, type Page } from "@playwright/test";
 import { USERS, login, openNav } from "./helpers";
 
-// アプリ内のヘルプ（/help）。左ペインの「ヘルプ」・見出しの「?」・検索・権限による表示の違い・README への案内
+// アプリ内のヘルプ（/help）。左ペインの「ヘルプ」・見出しの「?」・検索・権限による表示の違い・ドキュメントへの案内
 
-const README = "https://github.com/s-michiaki/netconfig-manager/blob/master/README.md";
+const DOCS = "https://github.com/s-michiaki/netconfig-manager/blob/master/";
 const article = (page: Page) => page.locator("article.help-article");
 const articleTitle = (page: Page) => page.locator("article.help-article h2");
 const helpNav = (page: Page) => page.locator("nav.help-nav");
@@ -125,27 +125,29 @@ test("管理者には「この画面を開く」が出る。機能が無効の�
   await expect(article(page).getByRole("link", { name: "この画面を開く" })).toHaveAttribute("href", "/vulns");
 });
 
-test("README への案内は管理者向けの項目だけにあり、別のタブで開く", async ({ page }) => {
+test("ドキュメントへの案内は管理者向けの項目だけにあり、別のタブで開く", async ({ page }) => {
   await login(page);
   await page.goto("/help/install");
-  const links = article(page).locator(".help-readme a");
+  const links = article(page).locator(".help-docs a");
   await expect(links).not.toHaveCount(0);
   for (const a of await links.all()) {
     await expect(a).toHaveAttribute("target", "_blank");
     await expect(a).toHaveAttribute("rel", /noopener/);
-    await expect(a).toHaveAttribute("href", new RegExp(`^${README.replace(/[.]/g, "\\.")}`));
+    await expect(a).toHaveAttribute("href", new RegExp(`^${DOCS.replace(/[.]/g, "\\.")}(docs/[a-z]+\\.md|CHANGELOG\\.md)`));
   }
-  // 記号の無い見出しにはアンカー、記号を含む見出しは README の先頭
-  await expect(links.getByText("セットアップ", { exact: true })).toHaveAttribute("href", `${README}#セットアップ`);
-  await expect(links.getByText("RHEL 10 本番設定")).toHaveAttribute("href", `${README}#rhel-10-本番設定`);
+  // 記号の無い見出しにはアンカー、記号を含む見出しはそのファイルの先頭
+  await expect(links.getByText("導入と更新", { exact: true })).toHaveAttribute("href", `${DOCS}docs/setup.md#導入と更新`);
+  await expect(links.getByText("RHEL 10 本番設定")).toHaveAttribute("href", `${DOCS}docs/setup.md#rhel-10-本番設定`);
+  await expect(links.getByText("バックアップと復元")).toHaveAttribute("href", `${DOCS}docs/operations.md#バックアップと復元`);
+  await expect(links.getByText("変更履歴（CHANGELOG）")).toHaveAttribute("href", `${DOCS}CHANGELOG.md`);
   await page.goto("/help/system");
-  const sys = article(page).locator(".help-readme a", { hasText: "システム状態（止まっていることに気づく）" });
-  await expect(sys).toHaveAttribute("href", README);
-  await expect(article(page).getByText("/opt/netconfig-manager/README.md")).toBeVisible();
+  const sys = article(page).locator(".help-docs a", { hasText: "システム状態（止まっていることに気づく）" });
+  await expect(sys).toHaveAttribute("href", `${DOCS}docs/operations.md`);
+  await expect(article(page).getByText("/opt/netconfig-manager/docs/").first()).toBeVisible();
 
-  // 管理者でない人が使う項目には、README の案内は無い
+  // 管理者でない人が使う項目には、ドキュメントの案内は無い
   await page.goto("/help/devices");
-  await expect(article(page).locator(".help-readme")).toHaveCount(0);
+  await expect(article(page).locator(".help-docs")).toHaveCount(0);
 });
 
 test("知らない項目の URL は /help に戻る", async ({ page }) => {

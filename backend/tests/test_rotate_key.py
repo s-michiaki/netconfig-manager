@@ -137,7 +137,7 @@ def all_readable(engine, base) -> None:
 
 
 def test_columns_cover_every_encrypted_field():
-    """洗い出した列（README の一覧と同じ）がすべて対象になっている"""
+    """洗い出した列（docs/operations.md の一覧と同じ）がすべて対象になっている"""
     cols = {f"{t}.{c}" for t, _, c in key_rotation.encrypted_columns()}
     for name in ("devices.password", "devices.private_key", "devices.key_passphrase", "devices.enable_secret",
                  "devices.startup_diff", "jump_hosts.password", "jump_hosts.private_key", "jump_hosts.key_passphrase",

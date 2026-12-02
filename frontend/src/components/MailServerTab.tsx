@@ -280,7 +280,7 @@ export default function MailServerTab() {
           <Secret id="mail-mssecret" label="クライアントシークレット（値）" has={data.has_ms_client_secret} value={form.ms_client_secret} onChange={(v) => set("ms_client_secret", v)} />
           <p className="ntf-muted mail-hint">
             Entra ID のアプリに API のアクセス許可「Office 365 Exchange Online → SMTP.SendAsApp（アプリケーション）」を付けて管理者の同意を行い、
-            Exchange Online でアプリのサービスプリンシパルを登録して、送信に使うメールボックスへの権限を与えてください（手順は README）。
+            Exchange Online でアプリのサービスプリンシパルを登録して、送信に使うメールボックスへの権限を与えてください（手順は docs/features.md の「メール通知」）。
             シークレットには有効期限があります。
           </p>
         </>

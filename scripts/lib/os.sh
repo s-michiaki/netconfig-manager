@@ -42,7 +42,7 @@ ncm_detect_os() {
     rhel|rocky|almalinux|centos)
       NCM_OS_FAMILY="rhel"
       if [ "$major" = "10" ]; then NCM_OS_LEVEL="ok"
-      else NCM_OS_LEVEL="warn"; NCM_OS_NOTE="README の手順は RHEL 10 前提です。コンテナが動けば利用できます"; fi ;;
+      else NCM_OS_LEVEL="warn"; NCM_OS_NOTE="docs/setup.md の手順は RHEL 10 前提です。コンテナが動けば利用できます"; fi ;;
     fedora)
       NCM_OS_FAMILY="rhel"; NCM_OS_LEVEL="warn"; NCM_OS_NOTE="Fedora は未確認です（RHEL 系と同じ手順で試します）" ;;
     ubuntu)
@@ -311,7 +311,7 @@ ncm_enable_autostart() {
       || echo "[WARN] podman-restart.service を有効にできませんでした。再起動後にコンテナが自動で起動しない可能性があります"
   else
     echo "[WARN] podman-restart.service が見つかりません。"
-    echo "       再起動後にコンテナを自動で起動するには、README「Ubuntu 24.04 LTS で使う」の手順（podman-restart.service を自分で用意する）を行ってください"
+    echo "       再起動後にコンテナを自動で起動するには、docs/setup.md「Ubuntu 24.04 LTS で使う」の手順（podman-restart.service を自分で用意する）を行ってください"
   fi
 }
 

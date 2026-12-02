@@ -254,7 +254,7 @@ cert_hint() {
   if [ -n "$(declare -F ncm_proxy_ca_path >/dev/null && ncm_proxy_ca_path)" ]; then
     info "追加の CA（$(ncm_proxy_ca_path)）が、プロキシの証明書の発行元か確かめてください"
   else
-    info "HTTPS の中身を検査するプロキシなら、組織の CA（PEM）を certs-outbound/ に置き、.env の OUTBOUND_CA_FILE に名前を書いてください（README「プロキシ環境での導入」）"
+    info "HTTPS の中身を検査するプロキシなら、組織の CA（PEM）を certs-outbound/ に置き、.env の OUTBOUND_CA_FILE に名前を書いてください（docs/setup.md「プロキシ環境での導入」）"
   fi
 }
 check_url() { # $1=name $2=url
@@ -323,7 +323,7 @@ section "6. SELinux・AppArmor / ファイアウォール / 時刻"
 if have getenforce; then
   SE="$(getenforce)"
   if [ "$SE" = "Enforcing" ]; then
-    warn "SELinux: Enforcing（Podman でソースをマウントする開発構成では volumes に :z が必要。README 参照）"
+    warn "SELinux: Enforcing（Podman でソースをマウントする開発構成では volumes に :z が必要。docs/setup.md「RHEL 10 本番設定」参照）"
   else
     ok "SELinux: $SE"
   fi

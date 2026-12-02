@@ -16,7 +16,7 @@ x-backend-env: &backend-env
   SSH_KNOWN_HOSTS: /data/ssh/known_hosts
   SECRET_KEY: ${SECRET_KEY:?SECRET_KEY を .env に設定してください}
   DEVICE_ENCRYPTION_KEY: ${DEVICE_ENCRYPTION_KEY:?DEVICE_ENCRYPTION_KEY を .env に設定してください}
-  # 暗号鍵の入れ替えの途中だけ使う古い鍵（復号だけ。カンマ区切り。README「暗号鍵の入れ替え」）
+  # 暗号鍵の入れ替えの途中だけ使う古い鍵（復号だけ。カンマ区切り。docs/operations.md「暗号鍵の入れ替え」）
   DEVICE_ENCRYPTION_KEY_OLD: ${DEVICE_ENCRYPTION_KEY_OLD:-}
   ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
   ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}

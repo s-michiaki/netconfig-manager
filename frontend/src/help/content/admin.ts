@@ -123,9 +123,9 @@ export const adminTopics: HelpTopic[] = [
       "パスワードの入れ直しでの入力の誤りも、ログインの失敗と同じ枠で数えられ、続けるとログインが一時的に止まります（くわしくは「ログインと 2 段階認証」）。",
       "操作は監査ログに残ります。",
     ],
-    readme: [
-      { heading: "ユーザーと権限（RBAC）" },
-      { heading: "API トークン（スクリプト・ほかのシステムから使う）" },
+    docs: [
+      { doc: "docs/security.md", heading: "ユーザーと権限（RBAC）" },
+      { doc: "docs/security.md", heading: "API トークン（スクリプト・ほかのシステムから使う）" },
     ],
   },
   {
@@ -163,8 +163,8 @@ export const adminTopics: HelpTopic[] = [
       "記録の閲覧や保存をしたことも、操作履歴に残ります。",
       "【管理者向け】保持期間は、`.env` の `AUDIT_LOG_RETENTION_DAYS`（既定 365 日）と `TERMINAL_LOG_RETENTION_DAYS`（既定 180 日）です。`DEVICE_ENCRYPTION_KEY` を変えると、過去のターミナルの記録は読めなくなります。",
     ],
-    readme: [
-      { heading: "監査ログ" },
+    docs: [
+      { doc: "docs/security.md", heading: "監査ログ" },
     ],
   },
   {
@@ -203,10 +203,10 @@ export const adminTopics: HelpTopic[] = [
       "システムの異常は、通知設定で「システムの異常」を選んだ通知先にも届きます。",
       "【管理者向け】収集されていない機器の警告は、`.env` の `SYSTEM_STALE_DAYS`（既定 7 日）で決まります。",
     ],
-    readme: [
-      { heading: "システム状態（止まっていることに気づく）" },
-      { heading: "調査用のログをまとめる（起動しない・動きがおかしいとき）" },
-      { heading: "外部への接続（プロキシ・組織の CA）" },
+    docs: [
+      { doc: "docs/operations.md", heading: "システム状態（止まっていることに気づく）" },
+      { doc: "docs/operations.md", heading: "調査用のログをまとめる（起動しない・動きがおかしいとき）" },
+      { doc: "docs/configuration.md", heading: "外部への接続（プロキシ・組織の CA）" },
     ],
   },
 ];

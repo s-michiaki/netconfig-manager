@@ -2,10 +2,10 @@
 #   土台のイメージ（python・node・nginx は Dockerfile、postgres・redis は compose）、GitHub Actions、npm
 #   pip は対象にしない（ロックファイルを uv で生成しており、Dependabot の PR は CI の lock_deps.sh --check で落ちるため。
 #   pip の更新は audit.yml の pip-audit で知り、scripts/lock_deps.sh で上げる）
-# 方針（README「依存の更新の通知（Dependabot）」）:
+# 方針（docs/development.md「依存の更新の通知（Dependabot）」）:
 #   - 週 1 回（月曜 9 時 日本時間）、ecosystem ごとに PR は 3 件まで。マイナー・パッチはまとめて 1 本の PR にする
 #   - nginx は安定版（偶数のマイナー版。いま 1.30）だけを使う。パッチ（1.30.x）だけ提案させ、マイナー・メジャーは提案させない
-#     （奇数のマイナー版 = mainline を避けるため。安定版の切り替え 1.30 → 1.32 は年 1 回ほど手で行う。README）
+#     （奇数のマイナー版 = mainline を避けるため。安定版の切り替え 1.30 → 1.32 は年 1 回ほど手で行う。docs/development.md）
 #   - python・node・postgres・redis はメジャー版を上げない（postgres はデータの移行が要る）。
 #     python は 3.12 → 3.13 のようなマイナー版も上げない（依存のロックと CI を 3.12 で固定しているため）
 #   - npm の typescript・react・react-dom・@types/react・@types/react-dom はメジャー版を上げない（画面の改修とセットで

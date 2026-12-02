@@ -695,7 +695,7 @@ def test_unconfirmed_os_runs_with_warning(tmp_path):
     b.preinstall(*BASE_PKGS)
     r = b.run(stdin="\n" * 8)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "[WARN] README の手順は RHEL 10 前提です" in r.stdout
+    assert "[WARN] docs/setup.md の手順は RHEL 10 前提です" in r.stdout
     assert_safe(b)
 
 

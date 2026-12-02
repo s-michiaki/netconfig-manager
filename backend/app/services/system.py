@@ -26,7 +26,7 @@
              古い（IMAGE_STALE_DAYS 日より前）・取り直せなかったら warn
   outbound : 外部への接続（core/outbound.py）。プロキシ（ホスト:ポートと認証の有無だけ）・追加の CA の件数と期限・
              最後の「接続を確かめる」の結果。CA の期限切れ・30 日以内・確認の失敗は warn（画面に出すだけで、通知はしない）
-  key_rotation : 暗号鍵の入れ替え（README「暗号鍵の入れ替え」）。DEVICE_ENCRYPTION_KEY_OLD が設定されている間は warn
+  key_rotation : 暗号鍵の入れ替え（docs/operations.md「暗号鍵の入れ替え」）。DEVICE_ENCRYPTION_KEY_OLD が設定されている間は warn
              （rotate_key を実行し、終わったら古い鍵を外す）。古い鍵のままの件数は数え直さず（全部を復号するので重い）、
              今の鍵の組み合わせで最後に実行した rotate_key の結果（Redis）だけを出す。画面に出すだけで、通知はしない
   vuln     : 脆弱性・サポート終了日の外部からの取得（VULN_ENABLED のときだけ）。最後の成功・失敗している情報源・
@@ -526,7 +526,7 @@ async def check_notes(db: AsyncSession) -> Component:
         info.append(".env に ADMIN_PASSWORD が残っています。使われていないので、消してかまいません")
     if not settings.REDIS_PASSWORD:
         # 内部のネットワークだけなので正常のまま文だけ（既存の環境で恒常的な注意にしない）
-        info.append("Redis に認証を設定していません（.env の REDIS_PASSWORD。README「Redis の認証」）")
+        info.append("Redis に認証を設定していません（.env の REDIS_PASSWORD。docs/security.md「Redis の認証」）")
     if danger:
         return Component(key, label, "warn", "。".join(danger + info), {"notes": danger, "info": info}, items=danger)
     if info:

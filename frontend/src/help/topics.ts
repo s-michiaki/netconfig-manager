@@ -25,14 +25,14 @@ export function findTopic(id: string | undefined): HelpTopic | undefined {
   return id ? HELP_TOPICS.find((t) => t.id === id) : undefined;
 }
 
-/** README（GitHub）。GitHub を開けない環境では、サーバーの /opt/netconfig-manager/README.md を参照する */
-export const README_URL = "https://github.com/s-michiaki/netconfig-manager/blob/master/README.md";
+/** ドキュメント（GitHub。docs/ と CHANGELOG.md）。GitHub を開けない環境では、サーバーの /opt/netconfig-manager/ の同じファイルを参照する */
+export const DOCS_BASE_URL = "https://github.com/s-michiaki/netconfig-manager/blob/master/";
 
 /**
- * README の見出しへのリンク用のアンカー（GitHub の規則: 小文字にして、空白をハイフンにする）。
- * 記号（括弧・スラッシュ・全角記号など）を含む見出しは規則に自信が持てないので null（README の先頭へのリンクにする）
+ * ドキュメントの見出しへのリンク用のアンカー（GitHub の規則: 小文字にして、空白をハイフンにする）。
+ * 記号（括弧・スラッシュ・全角記号など）を含む見出しは規則に自信が持てないので null（そのファイルの先頭へのリンクにする）
  */
-export function readmeAnchor(heading: string): string | null {
+export function docAnchor(heading: string): string | null {
   if (!/^[\p{L}\p{N}\p{M}_ -]+$/u.test(heading)) return null;
   return heading.trim().toLowerCase().replace(/ /g, "-");
 }

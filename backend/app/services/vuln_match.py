@@ -248,7 +248,7 @@ def _gate(item: dict, model: str | None) -> str | None:
         if any(_PLAT_PANORAMA.match(x) for x in names):
             return None
         return "skip" if all(_PLAT_FIREWALL.match(x) for x in names) else "platforms"
-    return "platforms"  # PA-3200 などの機種の系列・決められない表記。機器のモデルとの対応は判別しない（README の限界）
+    return "platforms"  # PA-3200 などの機種の系列・決められない表記。機器のモデルとの対応は判別しない（docs/features.md の限界）
 
 
 _BRANCH_TEXT = re.compile(r"^\d+\.\d+\Z", re.A)
@@ -527,7 +527,7 @@ def candidate_reason(platform: str, os_version: str | None, affected: list[dict]
 # FortiGate 6000 / 7000 系（FortiOS-6K7K。勧告では別の製品）。FortiGate-6500F・FortiGate-7121F のほか、後ろに何が付いても
 # （FortiGate-6500F-DC・FortiGate-7121F-2・FortiGate-7060E-8 など）6K7K とする。短い表記（FG-6500F・FGT6500F・FG6500F）も同じ。
 # 台帳の読み取り（inventory.parse_fortinet）は get system status の「Version:」の先頭の語（FortiGate-60F の形）を入れる。
-# モデル名の全体の形は実機で未確認（README の限界）
+# モデル名の全体の形は実機で未確認（docs/features.md の限界）
 FORTIOS_6K7K_MODEL = re.compile(r"^(?:FortiGate|FGT|FG)-?[67]\d{3}", re.I | re.A)
 # ふつうの FortiOS の機器と言えるモデル（FortiGate-60F・FortiGate-VM64-KVM・FortiWiFi-60E・FortiGateRugged-60F など）
 FORTIOS_STD_MODEL = re.compile(r"^Forti(?:Gate|WiFi)(?:Rugged)?-[0-9A-Za-z][0-9A-Za-z\-]{0,40}\Z", re.I | re.A)

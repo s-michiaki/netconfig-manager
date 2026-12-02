@@ -970,7 +970,7 @@ class Pacer:
 
 # ---------------------------------------------------------------- Fortinet（FortiOS）
 #
-# 情報源（2026-11 に本物で確認。research の記録は README の「情報源」）
+# 情報源（2026-11 に本物で確認。research の記録は docs/features.md の「情報源」）
 #   RSS  https://filestore.fortinet.com/fortiguard/rss/ir.xml   最新 50 件。<link>（…/psirt/FG-IR-26-279）と、
 #        <csaf:link>（https://filestore.fortinet.com/fortiguard/psirt/csaf_<題名のスラッグ>_fg-ir-26-279.json）。ETag あり
 #   CSAF 上の csaf:link。1 件 1〜22KB。ETag あり（304 を返す）

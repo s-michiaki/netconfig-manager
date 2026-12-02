@@ -3,7 +3,7 @@
 鍵は .env の DEVICE_ENCRYPTION_KEY（今の鍵）と DEVICE_ENCRYPTION_KEY_OLD（入れ替える前の鍵。カンマ区切りで複数）。
 - 暗号化: 常に今の鍵
 - 復号  : 今の鍵 → 古い鍵の順に試す（MultiFernet）。古い鍵が無ければ今までどおり今の鍵だけ
-古い鍵で暗号化されたデータを今の鍵で暗号化し直すのは app/tools/rotate_key.py（README「暗号鍵の入れ替え」）
+古い鍵で暗号化されたデータを今の鍵で暗号化し直すのは app/tools/rotate_key.py（docs/operations.md「暗号鍵の入れ替え」）
 """
 import hashlib
 import hmac

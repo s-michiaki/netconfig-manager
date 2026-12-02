@@ -15,5 +15,5 @@ export type HelpTopic = {
   summary: string; // 何ができるか（1〜3 文）
   steps: { title: string; body: string[] }[]; // 基本の使い方（操作の順）
   tips: string[]; // よくあるつまずき・注意
-  readme?: { heading: string; note?: string }[]; // README の該当の見出し（管理者向けの案内）
+  docs?: { doc: string; heading: string; note?: string }[]; // ドキュメント（docs/ と CHANGELOG.md）の該当の見出し（管理者向けの案内）。doc はリポジトリのパス
 };

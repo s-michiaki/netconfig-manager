@@ -1193,8 +1193,8 @@ a.link-btn:hover { text-decoration: underline; }
 .help-section { margin-top: 18px; }
 .help-steps { padding-left: 20px; display: flex; flex-direction: column; gap: 10px; }
 .help-steps p { margin-top: 2px; color: var(--color-text); }
-.help-tips, .help-readme { padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
-.help-readme a, .help-article section > p a { color: var(--color-accent); }
+.help-tips, .help-docs { padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
+.help-docs a, .help-article section > p a { color: var(--color-accent); }
 @media (max-width: 900px) {
   .help-layout { flex-direction: column; }
   .help-nav { flex: none; width: 100%; position: static; }

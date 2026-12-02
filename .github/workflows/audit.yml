@@ -38,7 +38,7 @@ jobs:
           /tmp/ci-tools/bin/pip install --require-hashes -r requirements-ci-tools.txt
           echo /tmp/ci-tools/bin >> "$GITHUB_PATH"
       - name: pip-audit
-        # 除外している脆弱性（理由は README の「セキュリティ」を参照）
+        # 除外している脆弱性（理由は docs/security.md の「セキュリティ」を参照）
         #   PYSEC-2026-2858 paramiko: ssh-rsa（SHA-1 署名）を許可している。修正版（5.0）は ssh-rsa を廃止しており、
         #                    ssh-rsa しか使えない古いネットワーク機器へ接続できなくなるため、3.5 系のまま使う
         # --require-hashes --disable-pip: 依存を解決し直さず、ロックファイルに書かれた版（本番に入る版）を

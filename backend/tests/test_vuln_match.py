@@ -543,7 +543,7 @@ REVIEW5_TABLE = [
     ([_p(_row("10.2.0", "10.2.9"), defaultStatus="unknown")], "10.2.10", "PA-440", R),  # lessThan だけ: 既定（unknown）
     ([_p(_row("10.2.5", "10.2.9"), defaultStatus="unknown")], "10.2.1", "PA-440", R),  # 始まりより前は既定（unknown）
     ([_p(_row("10.2.5", "10.2.9"), defaultStatus="unaffected")], "10.2.1", "PA-440", U),  # 既定が影響なし
-    ([_p(_row("10.2.5", "10.2.9"))], "10.2.1", "PA-440", U),  # 既定が無い（規則 6。README の限界 L1）
+    ([_p(_row("10.2.5", "10.2.9"))], "10.2.1", "PA-440", U),  # 既定が無い（規則 6。docs/features.md の限界 L1）
     # M2: 影響なしの "x.y None" は、"x.y All" の影響ありだけと組のときに限って確定。それ以外は判定できない
     ([_p(_row("9.1 None", status="unaffected"), _row("9.1.5", status="unaffected"))], "9.1.3", "PA-440", R),
     ([_p(_row("9.1 None", status="unaffected"), _row("9.1.5", status="unaffected"))], "9.1.6", "PA-440", R),
