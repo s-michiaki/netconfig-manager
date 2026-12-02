@@ -20,7 +20,8 @@ concurrency:
 jobs:
   backend:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # テストが増えて 20 分では終わらなくなったため（v1.71.0 の時点で約 20 分）。止まったテストを見逃さない範囲で余裕を持たせる
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: backend
