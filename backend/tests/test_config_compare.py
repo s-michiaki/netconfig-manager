@@ -118,7 +118,15 @@ def test_compare_limits(client, env):
     assert r.status_code == 422 and "大きすぎる" in r.json()["detail"]
 
 
+def _download_logs(client, env, name="cfgcmp-core1") -> dict:
+    # このテストの機器の記録だけを数える（ほかのテストのダウンロードの記録に左右されないように）
+    return client.get("/api/audit/logs", params={"action": "config.download", "q": name},
+                      headers=env["admin"]).json()
+
+
 def test_download_and_audit(client, env):
+    before = _download_logs(client, env)["total"]
+    before_empty = _download_logs(client, env, "cfgcmp-empty")["total"]
     for role in ("viewer", "operator", "admin"):
         r = client.get(f"/api/configs/{env['a']}/download/{env['a1'][:8]}", headers=env[role])
         assert r.status_code == 200, (role, r.text)
@@ -130,12 +138,17 @@ def test_download_and_audit(client, env):
     assert client.get(f"/api/configs/{env['empty']}/download/{env['a1']}", headers=env["admin"]).status_code == 404
     assert client.get(f"/api/configs/{env['a']}/download/{env['a1']}").status_code == 401
     # ダウンロードは監査ログに残る（画面での表示は残さない）
-    logs = client.get("/api/audit/logs", params={"action": "config.download"}, headers=env["admin"]).json()
-    assert logs["total"] == 3
-    item = logs["items"][0]
-    assert item["target_name"] == "cfgcmp-core1" and json.loads(item["detail"]) == {"commit": env["a1"], "bytes": len(r.content)}
+    logs = _download_logs(client, env)
+    assert logs["total"] == before + 3  # 成功した 3 回だけ（404・401 は残さない）
+    assert _download_logs(client, env, "cfgcmp-empty")["total"] == before_empty  # 404 の機器の記録は増えない
+    # 同じ時刻になりうるので、並びではなく利用者ごとに比べる
+    new = {x["username"]: x for x in logs["items"][:3]}
+    assert set(new) == {"admin", "cfgcmp-op", "cfgcmp-view"}
+    for name, item in new.items():
+        assert item["target_name"] == "cfgcmp-core1" and json.loads(item["detail"]) == {
+            "commit": env["a1"], "bytes": len(r.content), "redacted": name == "cfgcmp-view"}
     client.get(f"/api/configs/{env['a']}/content/{env['a1']}", headers=env["admin"])
-    assert client.get("/api/audit/logs", params={"action": "config.download"}, headers=env["admin"]).json()["total"] == 3
+    assert _download_logs(client, env)["total"] == before + 3
     assert client.get("/api/audit/actions", headers=env["admin"]).json()["config.download"] == "コンフィグのダウンロード"
 
 

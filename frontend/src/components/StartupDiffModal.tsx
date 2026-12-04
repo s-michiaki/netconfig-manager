@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, errorMessage } from "../api/client";
+import RedactedNote from "./RedactedNote";
 
 interface StartupDiff {
   state: "synced" | "unsaved" | "unknown" | null;
@@ -44,6 +45,7 @@ export default function StartupDiffModal({ deviceId, deviceName, onClose }: { de
                 : "この機器は保存し忘れの検出の対象外です。"}
               {data.checked_at && ` 最後に比べた日時: ${fmt(data.checked_at)}`}
             </p>
+            {data.diff && <RedactedNote />}
             {data.diff && <div className="diff-view" aria-label="差分">{lines(data.diff)}</div>}
           </>
         )}

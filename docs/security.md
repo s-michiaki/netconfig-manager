@@ -44,6 +44,7 @@
 | デバイス閲覧 | ✓ | ✓ | ✓ |
 | コンフィグ・差分の閲覧・比較（別の機器とも）・ダウンロード | ✓ | ✓ | ✓ |
 | 最新のコンフィグのまとめて保存（ZIP。`config:read`） | ✓ | ✓ | ✓ |
+| コンフィグのログインのパスワード・ハッシュを伏せずに見る（`config:read_secret`。閲覧者には伏せて表示。下の「閲覧者へのパスワードの伏せ字」） | | ✓ | ✓ |
 | スケジュール閲覧 | ✓ | ✓ | ✓ |
 | 構成図の閲覧 | ✓ | ✓ | ✓ |
 | コンプライアンスの結果・ルールの閲覧 | ✓ | ✓ | ✓ |
@@ -127,6 +128,46 @@
 - 自分自身のロール変更・無効化・削除はできません（有効な管理者が1人もいなくなる操作も拒否されます。管理者 2 人が互いを同時に降格・無効化・削除しても 0 人にならないよう、確認のときに管理者の行をロックします。PostgreSQL の `SELECT ... FOR UPDATE`）
 - 操作の記録は「監査ログ」画面で確認できます（管理者のみ）
 
+### 閲覧者へのパスワードの伏せ字
+
+閲覧者には、コンフィグの中の**機器へログインするためのパスワードとそのハッシュだけ**を `<伏せ字>` に置き換えて見せます（権限 `config:read_secret` を持たない呼び出し元。オペレーター・管理者は今までどおり全文）。キーワードと利用者名は残し、値の部分を置き換えます。値の長さや種類（Cisco の type 5 / 7、Huawei の cipher / irreversible-cipher など）も分からないよう、置き換える文字列は 1 つに固定し、種類番号も一緒に伏せます。
+
+- **伏せないもの**: SNMP のコミュニティ名、IPsec などの事前共有鍵、RADIUS / TACACS+ の鍵、BGP・OSPF などプロトコルの認証のパスワード、PPP の認証（Cisco の `ppp chap password`・Yamaha の `pp auth myname` など）、無線の PSK（運用で参照することが多いため。伏せるのは機器へログインするためのパスワードだけです）。**例外**: MikroTik の `password=` は、`/export` の見出し（`/user`・`/ppp secret` など）で `/user` 以外と分かる行は伏せませんが、差分や 1 行だけの表示で見出しが分からないときは伏せます（安全側）。`service password-encryption`・`password-policy` のように password を含むが値ではない行、コメント・説明（description）の行も伏せません
+- **適用される画面と API**: 世代管理の表示・保存（`GET /api/configs/{id}/content/{hash}`・`/download/{hash}`）、差分（`/diff`）、別の機器との比較（`/compare`）、まとめて保存（`POST /api/configs/export`。ZIP の `_注意.txt` に伏せたことを書きます）、コンフィグ検索と CSV（`POST /api/configs/search`・`/search/export`。過去の世代も含む）、保存し忘れの差分（`GET /api/devices/{id}/startup-diff`）、コンプライアンスの違反箇所（`GET /api/compliance/results`）、アクティビティの違反の記録（`GET /api/activity/logs`・CSV）。伏せた応答には JSON なら `redacted: true`、テキスト・ファイル・CSV・一覧にはヘッダー `X-Config-Redacted: true` を付けます（ダウンロードのファイル名は変えません）。監査ログのダウンロード・まとめて保存・検索の CSV の記録の詳細に `redacted` を残します。画面には「パスワードは伏せて表示しています（オペレーター以上は全文）」と出します
+- **差分**: 本物の本文で差分を作ってから、行ごとに伏せます。パスワードだけを変えた変更も、`-enable secret <伏せ字>` / `+enable secret <伏せ字>` のように「変わったこと」は見えます（値は見えません）。2 台の比較・過去の世代どうしの比較でも同じなので、**差分が出るかどうかから、パスワードが変わったこと・2 台が同じ値かどうかは分かります**（値そのものは分かりません）。git の差分が `@@ … @@` の後ろに付ける「ハンクより前の近い行」は、閲覧者には捨てて `@@ -a,b +c,d @@` だけを返します（git の版・設定・切り詰めに左右されないように）。差分のほかの行も、伏せる処理を通さずには返しません
+- **検索**: 閲覧者の検索は、伏せたあとの本文に対して行います。伏せた値そのものを検索語にしても一致しないので、値の当てずっぽうの確認には使えません（`<伏せ字>` やキーワード（`enable secret` など）では一致します）。過去の世代の検索も同じです
+- **変えないもの**: Git に保存する内容（外部 Git への push・バックアップを含む）・収集・変更の検出・コンプライアンスの検査は全文のままです。保存してある検査の結果・アクティビティの記録も変えず、閲覧者へ返すときだけ伏せます。閲覧者が使えない機能（コマンド実行・ターミナル・監査ログ・無視する行の試し・FW の生の出力・外部 Git への push・ルールの試し）は対象外です（これらの権限を持つロールは `config:read_secret` も持つことをテストで確かめています）
+- **API トークン**: `config:read_secret` は `read` の範囲に含みます。オペレーター・管理者の `read` のトークンは今までどおり全文、閲覧者のトークンは伏せ字です
+- **失敗したとき**: 伏せる処理が失敗したら、本文を返さずに 500 にします（伏せていない本文は返しません）
+- **伏せ漏れはありえます**: 機種・OS の版・書式が多いため、下の規則に当てはまらない書き方のパスワードは伏せられません。**閲覧者に見せてはいけない機器があるなら、閲覧者のアカウントを渡さない運用にしてください**。極端に長い行（2 万文字を超え、規則のキーワードを含む行）は、行ごと伏せます。伏せた行が行末の `\` で次の行へ続くとき（MikroTik の `/export` の折り返し）は、続きの行も行ごと伏せます。ただし差分で続きの行が別のハンクに離れたとき・コンプライアンスの違反箇所（1 行だけを表示）では、続きの行を伏せられません。表の「実機未確認」の書式は、マニュアルの書式から作った規則で、実機の出力では確かめていません
+- **規則の一覧**（`backend/app/services/config_redact.py` の `RULES`。機種が一覧に無い・分からないときは全部の規則を当てます）
+
+| 書式 | 主な機種 |
+|---|---|
+| `enable secret …` / `enable password …`（`level` は残す）、`enable super-user-password …` | Cisco IOS・IOS-XE・ASA・NX-OS・Arista・AlliedWare Plus・Dell・Yamaha SWX・Ruckus など |
+| `username 利用者名 … password / secret …`（値から行末まで） | Cisco 系・Arista・AlliedWare Plus・Dell・Mellanox・Eltex など |
+| 行頭の `password …`（`password {`・`password encryption aes` は除く） | Cisco の line・IOS-XR・HPE Comware の local-user の下・Nokia・Hillstone など |
+| 行頭の `secret …` | Cisco IOS-XR だけ（Junos の RADIUS の `secret` は伏せない） |
+| `password manager / operator user-name 利用者名 …` | HPE ProCurve / Aruba OS-Switch |
+| `passwd …` | Cisco ASA |
+| `aaa root secret …` | Arista EOS |
+| `user 利用者名 … password / secret …`、`users passwd 利用者名 …`、`mgmt-user 利用者名 ロール …` | Aruba AOS-CX・Alcatel-Lucent・TP-Link・NETGEAR・Aruba OS など |
+| `admin 利用者名 password …` | A10 |
+| `local-user 利用者名 … password cipher / simple / hash / irreversible-cipher …`、`super password …`、`set authentication password …` | Huawei VRP・HPE Comware |
+| `set password …` / `set passwd …` | FortiGate（`config system admin`・`config user local` など） |
+| `encrypted-password …`・`plaintext-password …`・`plain-text-password …`（値だけ。`; ## SECRET-DATA` は残す） | Junos（波かっこ形式・`set` 形式）・VyOS・EdgeRouter |
+| `phash …`・`<phash>…</phash>`（閉じタグが無い行は行末まで） | PAN-OS（`set` 形式・XML 形式） |
+| `password-hash …`・`expert-password-hash …` | Check Point Gaia |
+| `login password …`・`administrator password …`・`login user 利用者名 …` | Yamaha RTX |
+| `password=…` | MikroTik RouterOS（`/user` の下。見出しが分からないときも伏せる） |
+| `set admin password …`・`set admin user 利用者名 password …` | Juniper ScreenOS |
+| `add / set system user 利用者名 パスワード …` | Citrix NetScaler |
+| `create / configure account … encrypted …`、`cli password …` | Extreme EXOS・VSP / ERS |
+| `config mgmtuser add / password 利用者名 …` | Cisco WLC |
+| `admin-password …`・`logins username 利用者名 password …`（実機未確認） | Zyxel |
+| `config account 利用者名 encrypt …`・`create account 種類 利用者名 encrypt …`（実機未確認） | D-Link |
+| `<encrypted-password>…</encrypted-password>`・`"encrypted-password" : "…"`（plaintext-password も。実機未確認） | Junos の display xml / json（VyOS・EdgeRouter にも当てる） |
+
 ## API トークン（スクリプト・ほかのシステムから使う）
 
 ログインのトークン（期限 8 時間・2 段階認証あり）は、スクリプトや監視システムなどの外部の仕組みからは使いにくいため、本人が発行する長めの期限の **API トークン** で API を呼べるようにしています。
@@ -136,7 +177,7 @@
   - パスワードの誤りはログインの失敗と同じく数え、続けば一時的に発行できなくなります（「ログインの試行回数の制限」）
   - 有効なトークンは 1 人 10 個まで。失効・期限切れのものは 30 日間は一覧に残り（いつ最後に使われたかを確かめられるように）、その後は毎日の掃除で消えます
 - **範囲**:
-  - `read`（閲覧だけ）: GET だけ、かつ閲覧の権限（デバイス・コンフィグ・スケジュール・構成図・コンプライアンス・Ping監視・アクティビティ・モニタリング・監査ログ・システム状態の閲覧。`backend/app/core/permissions.py` の `READ_ONLY_PERMS`）とロールの権限が重なるものだけ。コンフィグ検索のような POST の閲覧も使えません
+  - `read`（閲覧だけ）: GET だけ、かつ閲覧の権限（デバイス・コンフィグ（パスワードを伏せずに見る `config:read_secret` を含む）・スケジュール・構成図・コンプライアンス・Ping監視・アクティビティ・モニタリング・監査ログ・システム状態の閲覧。`backend/app/core/permissions.py` の `READ_ONLY_PERMS`）とロールの権限が重なるものだけ。コンフィグ検索のような POST の閲覧も使えません
   - `full`（ロールの権限）: 発行した人のロールの権限で使えます（ただし下の「トークンでは使えない操作」を除く）
   - **`full` は必要なときだけ発行してください**。収集・コマンド実行（表示コマンド）のほか、無視する行・基準の世代・変更の確認・コンプライアンスのルールや例外など、**監視の結果を変える操作**もできます。読むだけなら `read` にします
   - どちらも、リクエストのたびに**いまの**ロールで判定します（ユーザーを無効化・削除すればすぐに使えなくなります）。閲覧者が `full` を選んでも閲覧者の権限のままです

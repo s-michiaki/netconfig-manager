@@ -5,6 +5,7 @@ import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
 import { usePlatforms } from "../platforms";
 import HelpLink from "../components/HelpLink";
+import RedactedNote from "../components/RedactedNote";
 
 type Severity = "high" | "medium" | "low";
 type Status = "pass" | "fail" | "error" | "exempt";
@@ -875,6 +876,7 @@ export default function CompliancePage() {
                 </select>
               </label>
             </div>
+            <RedactedNote style={{ margin: "0 0 6px" }} />
             <div className="table-scroll">
               <table className="data-table">
                 <thead><tr><th>重要度</th><th>機器</th><th>ルール</th><th>違反箇所</th><th>検査</th><th /></tr></thead>

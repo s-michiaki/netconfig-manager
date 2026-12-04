@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Response, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import (
     AfterValidator,
@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
 from app.api.credential_profiles import key_info
-from app.api.deps import require
+from app.api.deps import can_read_secrets, get_current_user, redact_or_fail, require
 from app.api.monitoring import delete_device_monitoring
 from app.core.config import settings
 from app.core.csv_export import csv_response, export_name
@@ -46,6 +46,7 @@ from app.models.device import (
     DeviceTag,
     JumpHost,
 )
+from app.models.user import User
 from app.models.vuln import VulnMatch
 from app.services import (
     collect_state,
@@ -58,6 +59,7 @@ from app.services import (
 )
 from app.services.audit import Audit, changed_fields, get_audit
 from app.services.compliance import lock_result_writes
+from app.services.config_redact import REDACTED_HEADER, redact_diff
 from app.services.config_service import PLATFORMS
 from app.services.connection import effective_credentials
 from app.services.notify import notify_profile_owner
@@ -606,15 +608,27 @@ async def get_device(device_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/{device_id}/startup-diff", dependencies=[Depends(require(Perm.CONFIG_READ))])
-async def get_startup_diff(device_id: str, db: AsyncSession = Depends(get_db)):
-    """startup-config → running-config の差分（保存されていない変更）。コンフィグの中身なので閲覧権限が要る"""
+async def get_startup_diff(device_id: str, response: Response, db: AsyncSession = Depends(get_db),
+                           user: User = Depends(get_current_user)):
+    """startup-config → running-config の差分（保存されていない変更）。コンフィグの中身なので閲覧権限が要る
+
+    閲覧者には、保存してある本物の差分の行を伏せて返す（redacted: true）
+    """
     device = await _get_or_404(db, device_id)
+    response.headers["Cache-Control"] = "no-store"
     if not startup_check.enabled_for(device.platform):
         return {"state": None, "added": None, "removed": None, "diff": None, "checked_at": None}
     await db.refresh(device, ["startup_diff"])  # 差分は一覧では読み込まない（deferred）。ここでだけ読む
-    return {"state": device.startup_state, "added": device.startup_added, "removed": device.startup_removed,
-            "diff": device.startup_diff if device.startup_state == "unsaved" else None,
-            "checked_at": device.startup_checked_at}
+    diff = device.startup_diff if device.startup_state == "unsaved" else None
+    redact = not can_read_secrets(user)
+    if redact and diff:
+        diff = await redact_or_fail(redact_diff, diff, device.platform)
+    out = {"state": device.startup_state, "added": device.startup_added, "removed": device.startup_removed,
+           "diff": diff, "checked_at": device.startup_checked_at}
+    if redact:
+        out["redacted"] = True
+        response.headers[REDACTED_HEADER] = "true"
+    return out
 
 
 @router.put("/{device_id}", response_model=DeviceResponse, dependencies=[Depends(require(Perm.DEVICE_WRITE))])

@@ -6,6 +6,7 @@ export const PERM = {
   DEVICE_READ: "device:read",
   DEVICE_WRITE: "device:write",
   CONFIG_READ: "config:read",
+  CONFIG_READ_SECRET: "config:read_secret",
   CONFIG_COMMENT: "config:comment",
   CONFIG_REVIEW: "config:review",
   CONFIG_IGNORE: "config:ignore",

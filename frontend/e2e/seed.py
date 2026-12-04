@@ -20,6 +20,8 @@ from app.services import config_service as cs  # noqa: E402
 # 使い終わっていない人が残るよう、retries + 1 人
 FIRST_LOGIN_USERS = ["first1", "first2"]
 CONFIG_OK = "hostname {name}\nservice password-encryption\ninterface GigabitEthernet0/1\n description uplink\n"
+# 閲覧者へのパスワードの伏せ字（redaction.spec.ts）の確認用に、Core-SW01 だけにログインのパスワードの行を入れる（値は例）
+CORE_SECRETS = "enable secret 5 $1$e2e0$ExampleHash123\nusername netops privilege 15 secret 9 $9$ExampleHash456\n"
 CONFIG_NG = "hostname {name}\nip http server\ninterface GigabitEthernet0/1\n description uplink\ninterface GigabitEthernet0/2\n"
 
 
@@ -44,13 +46,15 @@ def main() -> None:
             d = call("POST", "/devices/", h, json={"name": name, "hostname": host, "platform": "cisco_ios",
                                                    "username": "admin", "password": "pw", "group_id": group["id"]})
             devs[name] = d
-            first_gen[name] = cs.save_config(d["id"], (CONFIG_NG if ng else CONFIG_OK).format(name=name), "manual")
+            first_gen[name] = cs.save_config(d["id"], (CONFIG_NG if ng else CONFIG_OK).format(name=name)
+                                             + (CORE_SECRETS if name == "Core-SW01" else ""), "manual")
         # 脆弱性・サポート期限（vulns.spec.ts）用の Palo Alto の機器 2 台。OS バージョンは台帳の自動取得のかわりに下で入れる
         for name, host in [("FW-Edge01", "10.0.3.1"), ("FW-Edge02", "10.0.3.2")]:
             devs[name] = call("POST", "/devices/", h, json={"name": name, "hostname": host, "platform": "paloalto_panos",
                                                             "username": "admin", "password": "pw", "group_id": dc["id"]})
         # 世代の比較用に Core-SW01 だけ 2 世代にする（検索・コンプライアンスの結果が変わらない行を足す）
-        second = cs.save_config(devs["Core-SW01"]["id"], CONFIG_OK.format(name="Core-SW01") + "logging host 10.0.9.9\n", "schedule")
+        second = cs.save_config(devs["Core-SW01"]["id"], CONFIG_OK.format(name="Core-SW01") + CORE_SECRETS
+                                + "logging host 10.0.9.9\n", "schedule")
         # 変更の確認（reviews.spec.ts）用に SW-3F を 2 世代にする（検索・コンプライアンスの結果が変わらない行を足す）
         sw3f_second = cs.save_config(devs["SW-3F"]["id"], CONFIG_OK.format(name="SW-3F") + "snmp-server location rack-12\n", "schedule")
         # ルールを作ると収集済みのコンフィグを検査する（SW-2F・DC-SW01 が違反）

@@ -17,7 +17,7 @@ from starlette.background import BackgroundTask
 
 from app.api.config_comments import comment_dict, comments_for
 from app.api.config_reviews import review_dict, reviews_for
-from app.api.deps import get_current_user, require
+from app.api.deps import REDACTION_FAILED, can_read_secrets, get_current_user, redact_or_fail, require
 from app.core.config import settings
 from app.core.csv_export import MAX_EXPORT_ROWS, content_disposition, csv_response, export_name
 from app.core.database import get_db
@@ -27,6 +27,7 @@ from app.models.device import ConfigBaseline, Device, DeviceGroup
 from app.models.user import User
 from app.services import config_export, config_search
 from app.services.audit import Audit, get_audit
+from app.services.config_redact import REDACTED_HEADER, RedactionError, redact_diff, redact_text
 from app.services.config_service import (
     MAX_COMPARE_LINES,
     PLATFORMS,
@@ -41,6 +42,16 @@ from app.services.config_service import (
 router = APIRouter()
 
 HASH_PATTERN = r"^[0-9a-fA-F]{7,40}$"
+
+# コンフィグの本文・差分を返す応答はブラウザ・途中の経路に残さない（伏せた版と伏せていない版が混ざらないように）
+NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _mark(response: Response, redacted: bool) -> None:
+    """応答のヘッダー（キャッシュしない・伏せたかの目印）"""
+    response.headers.update(NO_STORE)
+    if redacted:
+        response.headers[REDACTED_HEADER] = "true"
 
 
 async def _ensure_device(db: AsyncSession, device_id: str) -> Device:
@@ -75,22 +86,33 @@ def _side(device: Device, version: dict) -> dict:
 # /{device_id}/... より前に定義する（パスの形は違うが、読み違えを避けるため）
 @router.get("/compare", dependencies=[Depends(require(Perm.CONFIG_READ))])
 async def compare_configs(
+    response: Response,
     device_a: str = Query(..., max_length=36),
     device_b: str = Query(..., max_length=36),
     hash_a: str | None = Query(None, pattern=HASH_PATTERN),
     hash_b: str | None = Query(None, pattern=HASH_PATTERN),
     db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
 ):
-    """2 台の機器（または同じ機器）の世代どうしの差分を返す。世代を省略すると最新を使う"""
+    """2 台の機器（または同じ機器）の世代どうしの差分を返す。世代を省略すると最新を使う
+
+    閲覧者には、本物の本文で作った差分の行を、それぞれの機器の機種の規則で伏せて返す（redacted: true）
+    """
     dev_a, ver_a = await _load_version(db, device_a, hash_a, "元")
     dev_b, ver_b = await _load_version(db, device_b, hash_b, "先")
     diff, truncated = await run_in_threadpool(
         compare_texts, ver_a["content"], ver_b["content"],
         f"{dev_a.name} ({ver_a['hash']})", f"{dev_b.name} ({ver_b['hash']})",
     )
+    redact = not can_read_secrets(user)
+    if redact:
+        diff = await redact_or_fail(redact_diff, diff, dev_a.platform, dev_b.platform)
+    _mark(response, redact)
     res = {"diff": diff, "a": _side(dev_a, ver_a), "b": _side(dev_b, ver_b), "truncated": truncated}
     if not diff:
         res["message"] = "変更なし"
+    if redact:
+        res["redacted"] = True
     return res
 
 
@@ -117,19 +139,26 @@ async def list_history(
 
 @router.get("/{device_id}/diff", dependencies=[Depends(require(Perm.CONFIG_READ))])
 async def get_diff(
+    response: Response,
     device_id: str,
     from_hash: str = Query(..., pattern=HASH_PATTERN),
     to_hash: str = Query(..., pattern=HASH_PATTERN),
     db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
 ):
-    """2つのコミット間の差分をUnified Diff形式で返す"""
-    await _ensure_device(db, device_id)
+    """2つのコミット間の差分をUnified Diff形式で返す（閲覧者には、本物の差分の行を伏せて返す。redacted: true）"""
+    device = await _ensure_device(db, device_id)
     diff = await run_in_threadpool(get_config_diff, device_id, from_hash, to_hash)
     if diff is None:
         raise HTTPException(status_code=404, detail="Commit not found")
+    redact = not can_read_secrets(user)
+    _mark(response, redact)
+    extra = {"redacted": True} if redact else {}
     if not diff:
-        return {"diff": "", "message": "変更なし"}
-    return {"diff": diff}
+        return {"diff": "", "message": "変更なし", **extra}
+    if redact:
+        diff = await redact_or_fail(redact_diff, diff, device.platform)
+    return {"diff": diff, **extra}
 
 
 @router.get(
@@ -141,13 +170,19 @@ async def get_content(
     device_id: str,
     commit_hash: str = Path(..., pattern=HASH_PATTERN),
     db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
 ):
-    """指定コミット時点のコンフィグ内容を返す"""
-    await _ensure_device(db, device_id)
+    """指定コミット時点のコンフィグ内容を返す（閲覧者にはパスワードを伏せて返す。ヘッダー X-Config-Redacted: true）"""
+    device = await _ensure_device(db, device_id)
     content = await run_in_threadpool(get_config_content, device_id, commit_hash)
     if content is None:
         raise HTTPException(status_code=404, detail="Config not found")
-    return content
+    redact = not can_read_secrets(user)
+    if redact:
+        content = await redact_or_fail(redact_text, content, device.platform)
+    resp = PlainTextResponse(content)
+    _mark(resp, redact)
+    return resp
 
 
 @router.get("/{device_id}/download/{commit_hash}", dependencies=[Depends(require(Perm.CONFIG_READ))])
@@ -156,21 +191,29 @@ async def download_config(
     commit_hash: str = Path(..., pattern=HASH_PATTERN),
     db: AsyncSession = Depends(get_db),
     audit: Audit = Depends(get_audit),
+    user: User = Depends(get_current_user),
 ):
-    """指定した世代のコンフィグをテキストファイルとしてダウンロードする（ファイルとして持ち出すので監査ログに残す）"""
+    """指定した世代のコンフィグをテキストファイルとしてダウンロードする（ファイルとして持ち出すので監査ログに残す）
+
+    閲覧者にはパスワードを伏せた内容を返す（ファイル名は同じ。ヘッダー X-Config-Redacted: true、監査ログの redacted）
+    """
     device = await _ensure_device(db, device_id)
     version = await run_in_threadpool(get_config_version, device_id, commit_hash)
     if version is None:
         raise HTTPException(status_code=404, detail="Config not found")
-    body = version["content"].encode("utf-8")
+    redact = not can_read_secrets(user)
+    text = await redact_or_fail(redact_text, version["content"], device.platform) if redact else version["content"]
+    body = text.encode("utf-8")
     # ファイル名は 機器名_世代の日時_ハッシュ8桁.txt（同じ世代なら何度保存しても同じ名前）
     at = datetime.fromisoformat(version["date"]).astimezone(ZoneInfo(settings.TIMEZONE)).strftime("%Y%m%d-%H%M%S")
     filename = f"{device.name}_{at}_{version['hash']}.txt"
     audit("config.download", target_type="device", target_id=device.id, target_name=device.name,
-          detail={"commit": version["full_hash"], "bytes": len(body)})
+          detail={"commit": version["full_hash"], "bytes": len(body), "redacted": redact})
     await db.commit()
-    return Response(content=body, media_type="text/plain; charset=utf-8",
+    resp = Response(content=body, media_type="text/plain; charset=utf-8",
                     headers={"Content-Disposition": content_disposition(filename)})
+    _mark(resp, redact)
+    return resp
 
 
 class ExportRequest(BaseModel):
@@ -222,6 +265,7 @@ def _export_audit_detail(body: ExportRequest, targets: list, result: config_expo
         "devices": len(targets), "files": result.files, "no_config": result.missing,
         "bytes": result.size, "raw_bytes": result.raw_bytes,
         "exported": result.exported[:cap],  # 実際に ZIP に入れた機器（id・名前・世代）
+        "redacted": result.redacted,  # 閲覧者が保存したので、パスワードを伏せた
     }
     if len(result.exported) > cap or len(body.group_ids) > cap or len(body.device_ids) > cap:
         detail["truncated"] = True
@@ -239,6 +283,8 @@ async def export_configs(body: ExportRequest, request: Request, db: AsyncSession
     - 同時実行は 1 人 1 件・全体 CONFIG_EXPORT_MAX_CONCURRENT 件。枠は、応答を送り終えた（または途中で切れた）ときに返す。
       展開後の合計が CONFIG_EXPORT_MAX_MB を超えたら 413
     - 作っている間は 1 秒ごとに接続が切れていないか確かめ、切れたらスレッドを止めて一時ファイルを閉じる
+    - 閲覧者にはパスワードを伏せた内容を入れる（_注意.txt に書き、ヘッダー X-Config-Redacted: true・監査ログの redacted）。
+      伏せる処理に失敗したら 500（伏せていない ZIP は返さない）
     """
     try:
         config_export.acquire_slot(user.id)
@@ -255,7 +301,8 @@ async def export_configs(body: ExportRequest, request: Request, db: AsyncSession
     cancel = threading.Event()
     try:
         targets = await _export_targets(db, body)
-        fut = asyncio.ensure_future(run_in_threadpool(config_export.build_zip, targets, cancel))
+        redact = not can_read_secrets(user)
+        fut = asyncio.ensure_future(run_in_threadpool(config_export.build_zip, targets, cancel, redact))
     except BaseException:
         release()
         raise
@@ -285,6 +332,9 @@ async def export_configs(body: ExportRequest, request: Request, db: AsyncSession
             detail=f"コンフィグの合計が大きすぎます（展開後 {settings.CONFIG_EXPORT_MAX_MB} MB まで）。"
                    "グループや機器を絞ってください",
         ) from e
+    except RedactionError as e:
+        release()
+        raise HTTPException(status_code=500, detail=REDACTION_FAILED) from e
     except LookupError as e:
         release()
         raise HTTPException(
@@ -318,7 +368,8 @@ async def export_configs(body: ExportRequest, request: Request, db: AsyncSession
     resp = StreamingResponse(
         stream(), media_type="application/zip", background=BackgroundTask(finish),
         headers={"Content-Disposition": content_disposition(f"netconfig-configs-{stamp}.zip"),
-                 "Content-Length": str(result.size), "Cache-Control": "no-store"},
+                 "Content-Length": str(result.size), "Cache-Control": "no-store",
+                 **({REDACTED_HEADER: "true"} if result.redacted else {})},
     )
     weakref.finalize(resp, finish)  # 一度も読まれずに捨てられたとき
     return resp
@@ -368,19 +419,25 @@ def _search_slot(user: User):
             del _running[user.id]
 
 
-def _run_search(body: SearchRequest, targets: list, context: int, max_lines: int, max_total: int | None):
+def _run_search(body: SearchRequest, targets: list, context: int, max_lines: int, max_total: int | None,
+                redact: bool = False):
+    """redact: 閲覧者の検索。伏せたあとの本文を検索する（伏せた値そのものを検索語にしても一致しない）"""
     if body.scope == "history":
         since, until = _period(body)
         return config_search.search_history(targets, body.query, body.mode, body.case_sensitive, since, until,
-                                            max_lines, max_total)
-    return config_search.search(targets, body.query, body.mode, body.case_sensitive, context, max_lines, max_total)
+                                            max_lines, max_total, redact=redact)
+    return config_search.search(targets, body.query, body.mode, body.case_sensitive, context, max_lines, max_total,
+                                redact=redact)
 
 
-async def _threadpool_search(body: SearchRequest, targets: list, context: int, max_lines: int, max_total: int | None):
+async def _threadpool_search(body: SearchRequest, targets: list, context: int, max_lines: int, max_total: int | None,
+                             redact: bool = False):
     try:
-        return await run_in_threadpool(_run_search, body, targets, context, max_lines, max_total)
+        return await run_in_threadpool(_run_search, body, targets, context, max_lines, max_total, redact)
     except PatternUnavailable as e:  # 検証のあとに確かめ直すことになり、それが一時的に失敗した
         raise HTTPException(status_code=503, detail=str(e)) from e
+    except RedactionError as e:  # 伏せる処理に失敗した（伏せていない行は返さない）
+        raise HTTPException(status_code=500, detail=REDACTION_FAILED) from e
 
 
 def _local_str(iso: str) -> str:
@@ -421,16 +478,22 @@ async def _search_targets(db: AsyncSession, body: SearchRequest) -> list[config_
 
 # 検索語を URL（アクセスログ）に残さないよう POST にしている
 @router.post("/search", dependencies=[Depends(require(Perm.CONFIG_READ))])
-async def search_configs(body: SearchRequest, db: AsyncSession = Depends(get_db),
+async def search_configs(body: SearchRequest, response: Response, db: AsyncSession = Depends(get_db),
                          user: User = Depends(get_current_user)):
-    """全機器（または絞り込んだ機器）の最新コンフィグ（scope=history なら過去の世代も）を横断検索する"""
+    """全機器（または絞り込んだ機器）の最新コンフィグ（scope=history なら過去の世代も）を横断検索する
+
+    閲覧者は、パスワードを伏せたあとの本文を検索する（結果の行も伏せた形。redacted: true）
+    """
+    redact = not can_read_secrets(user)
     # 検索語の検証（正規表現の読み込みの重さを子プロセスで測ることがある）も、同時に実行できる数の内側で行う
     with _search_slot(user):
         targets = await _search_targets(db, body)
         if body.scope == "history":
             _period(body)  # 期間の確認（スレッドへ渡す前にエラーを返す）
-        res = await _threadpool_search(body, targets, body.context, config_search.MAX_LINES_PER_DEVICE, None)
+        res = await _threadpool_search(body, targets, body.context, config_search.MAX_LINES_PER_DEVICE, None, redact)
+    _mark(response, redact)
     return {
+        **({"redacted": True} if redact else {}),
         "scope": body.scope,
         "commits_searched": res.commits_searched,
         "partial": [_target_dict(t) for t in res.partial],
@@ -453,12 +516,14 @@ async def export_search(body: SearchRequest, db: AsyncSession = Depends(get_db),
     - 合計の上限は MAX_EXPORT_ROWS 行、時間の制限は検索と同じ。前後の行は含めない。1 行は検索と同じ長さで切る
     - 調べきれなかった機器の数・上限で打ち切ったかは応答ヘッダーで返す（画面で知らせる）
     - 検索語は URL にも監査ログにも残さない（出力した件数と絞り込み条件だけを残す）
+    - 閲覧者は、パスワードを伏せたあとの本文を検索する（ヘッダー X-Config-Redacted: true、監査ログの redacted）
     """
+    redact = not can_read_secrets(user)
     with _search_slot(user):  # 検索語の検証も同時に実行できる数の内側で行う
         targets = await _search_targets(db, body)
         if body.scope == "history":
             _period(body)
-        res = await _threadpool_search(body, targets, 0, MAX_EXPORT_ROWS, MAX_EXPORT_ROWS)
+        res = await _threadpool_search(body, targets, 0, MAX_EXPORT_ROWS, MAX_EXPORT_ROWS, redact)
     if body.scope == "history":
         header = ["機器名", "ホスト / IP", "機種", "グループ", "いまもある", "最初に見つかった世代", "その日時",
                   "最後に見つかった世代", "その日時", "一致した行"]
@@ -480,10 +545,12 @@ async def export_search(body: SearchRequest, db: AsyncSession = Depends(get_db),
         "rows": len(rows), "devices": len(res.hits), "truncated": truncated, "timed_out": len(res.timed_out),
         "mode": body.mode, "group_id": body.group_id, "platform": body.platform, "scope": body.scope,
         "since": body.since.isoformat() if body.since else None, "until": body.until.isoformat() if body.until else None,
+        "redacted": redact,
     })
     await db.commit()
     resp = csv_response(header, rows, export_name("config_search"))
     resp.headers["X-Search-Rows"] = str(len(rows))
     resp.headers["X-Search-Total-Lines"] = str(res.total_lines)
     resp.headers["X-Search-Timed-Out"] = str(len(res.timed_out))
+    _mark(resp, redact)
     return resp

@@ -23,6 +23,7 @@ import git
 
 from app.core.config import settings
 from app.core.csv_export import csv_cell
+from app.services.config_redact import REDACTED, redact_text
 from app.services.config_service import CONFIG_FILENAME, PLATFORMS, _open_repo, get_config_version
 from app.services.git_export import UNGROUPED, safe_name
 
@@ -38,6 +39,14 @@ NOTICE = (
     "機器の認証や通信に使う秘密の情報が含まれていることがあります。\n"
     "共有フォルダーやチャットへ置かない・不要になったら削除する・持ち出すときは暗号化するなど、\n"
     "取り扱いに注意してください。\n"
+)
+
+# 閲覧者が保存したとき（パスワードを伏せた内容）に足す
+NOTICE_REDACTED = (
+    "\n【パスワードは伏せてあります】\n"
+    f"閲覧者として保存したため、機器へログインするためのパスワードとそのハッシュは「{REDACTED}」に置き換えてあります。\n"
+    "SNMP のコミュニティ名・事前共有鍵・RADIUS / TACACS+ の鍵・ルーティングの認証のパスワードなどは伏せていません。\n"
+    "機種や書式によっては伏せきれていない値が残ることがあります。全文はオペレーター以上が保存できます。\n"
 )
 
 
@@ -66,6 +75,7 @@ class ExportResult:
     files: int  # ZIP に入れたコンフィグの数
     missing: int  # コンフィグなし（一覧にだけ載せた）機器の数
     exported: list[dict]  # ZIP に入れた機器 [{id, name, commit（8 桁）}]（監査ログ用）
+    redacted: bool = False  # パスワードを伏せた（閲覧者の保存）
 
 
 MAX_PATH = 200  # ZIP の中のパス全体の長さ（Windows の展開先の長さの制限に余裕を持たせる）
@@ -156,8 +166,11 @@ def _info(name: str, when: datetime) -> zipfile.ZipInfo:
     return zi
 
 
-def build_zip(targets: list[Target], cancel: threading.Event | None = None) -> ExportResult:
+def build_zip(targets: list[Target], cancel: threading.Event | None = None, redact: bool = False) -> ExportResult:
     """ZIP を一時ファイルに作る（ブロックする。スレッドで呼ぶ）。失敗・中止のときは一時ファイルを閉じて消す
+
+    redact: 閲覧者の保存。各機器の機種の規則でパスワードを伏せた本文を入れ、注意書きにそのことを書く
+    （伏せる処理に失敗したら RedactionError。一時ファイルは消す）
 
     一覧を ZIP の先頭に置くため、先に各機器の最新の世代（本文は読まない）を調べて一覧を書き、そのあとで本文を 1 台ずつ書く。
     本文は調べた世代（コミット ID）で読むので、間に収集が入っても一覧と中身が食い違わない
@@ -187,7 +200,7 @@ def build_zip(targets: list[Target], cancel: threading.Event | None = None) -> E
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
             now = datetime.now(ZoneInfo(settings.TIMEZONE))
             zf.writestr(_info(LIST_NAME, now), _list_csv(rows))
-            zf.writestr(_info(NOTICE_NAME, now), NOTICE.encode("utf-8"))
+            zf.writestr(_info(NOTICE_NAME, now), (NOTICE + (NOTICE_REDACTED if redact else "")).encode("utf-8"))
             files = raw = 0
             exported: list[dict] = []
             for path, t, meta, when in found:
@@ -195,6 +208,8 @@ def build_zip(targets: list[Target], cancel: threading.Event | None = None) -> E
                 text = read_content(t.id, meta["full_hash"])
                 if text is None:  # 調べてから読むまでの間に消えた（機器の削除など）。一覧は「OK」のままにせず、ここでは失敗にする
                     raise LookupError(t.name)
+                if redact:
+                    text = redact_text(text, t.platform)
                 body = text.encode("utf-8")
                 raw += len(body)
                 if raw > max_bytes():
@@ -204,7 +219,8 @@ def build_zip(targets: list[Target], cancel: threading.Event | None = None) -> E
                 exported.append({"id": t.id, "name": t.name, "commit": meta["full_hash"][:8]})
         size = tmp.tell()
         tmp.seek(0)
-        return ExportResult(file=tmp, size=size, raw_bytes=raw, files=files, missing=len(rows) - files, exported=exported)
+        return ExportResult(file=tmp, size=size, raw_bytes=raw, files=files, missing=len(rows) - files, exported=exported,
+                            redacted=redact)
     except BaseException:
         tmp.close()
         raise

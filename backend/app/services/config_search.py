@@ -10,6 +10,10 @@
 一致した行ごとに「いつから入っていて（初めて見つかった世代）、いつまであったか（最後に見つかった世代）、
 いまもあるか」をまとめる。世代が多いと時間がかかるため、期間と調べる世代数に上限を設ける。
 同じ内容の世代（blob が同じ）は 1 回だけ調べる
+
+閲覧者の検索（redact=True）は、パスワードを伏せたあとの本文を検索する（services/config_redact.py）。
+伏せた値そのものを検索語にしても一致しないので、値の当てずっぽうの確認には使えない。
+伏せる処理は 1 行ずつで行数を変えないので、行番号・前後の行は伏せる前と同じ位置になる
 """
 import time
 from dataclasses import dataclass, field
@@ -20,6 +24,7 @@ import regex
 
 from app.core.config import settings
 from app.core.safe_regex import PatternTooHeavy, safe_compile
+from app.services.config_redact import redact_text
 from app.services.config_service import CONFIG_FILENAME, repo_path
 
 MAX_LINES_PER_DEVICE = 50  # 機器ごとに返す一致行の上限（件数は全部数える）
@@ -131,8 +136,12 @@ def search_device(rx: regex.Pattern, text: str, context: int, end: float,
 
 
 def search(targets: list[Target], query: str, mode: str = "contains", case_sensitive: bool = False,
-           context: int = 0, max_lines: int = MAX_LINES_PER_DEVICE, max_total_lines: int | None = None) -> SearchResult:
-    """max_lines: 機器ごとに返す行の上限。max_total_lines: 全機器で返す行の合計の上限（CSV 出力用。件数は全部数える）"""
+           context: int = 0, max_lines: int = MAX_LINES_PER_DEVICE, max_total_lines: int | None = None,
+           redact: bool = False) -> SearchResult:
+    """max_lines: 機器ごとに返す行の上限。max_total_lines: 全機器で返す行の合計の上限（CSV 出力用。件数は全部数える）
+
+    redact: 閲覧者の検索。機器の機種の規則でパスワードを伏せた本文を検索する（失敗したら RedactionError）
+    """
     rx = build_pattern(query, mode, case_sensitive)
     res = SearchResult()
     overall = time.monotonic() + TOTAL_TIMEOUT_SEC
@@ -145,6 +154,8 @@ def search(targets: list[Target], query: str, mode: str = "contains", case_sensi
         if text is None:
             res.not_collected.append(t)
             continue
+        if redact:
+            text = redact_text(text, t.platform)
         try:
             # 1台あたりの上限はコンプライアンスの正規表現と同じ設定を使う
             limit = max_lines if max_total_lines is None else max(0, min(max_lines, max_total_lines - returned))
@@ -183,11 +194,13 @@ def _commit_info(c: git.Commit) -> dict:
 
 
 def search_device_history(rx: regex.Pattern, device_id: str, since: datetime | None, until: datetime | None,
-                          end: float, max_commits: int | None = None) -> tuple[list[dict], int, bool] | None:
+                          end: float, max_commits: int | None = None,
+                          redact_platform: str | None = None, redact: bool = False) -> tuple[list[dict], int, bool] | None:
     """1台分の過去の世代を新しい順に調べる。戻り値は (一致した行, 調べた世代数, 古い世代まで調べきれなかったか)。
 
     一致した行は内容（前後の空白を除く）ごとにまとめ、最後（新しい側）と最初（古い側）に見つかった世代、
-    最新の世代にもあるかを付ける。リポジトリが無ければ None
+    最新の世代にもあるかを付ける。リポジトリが無ければ None。
+    redact: 各世代の本文を、機種（redact_platform）の規則で伏せてから調べる（閲覧者の検索）
     """
     try:
         repo = git.Repo(repo_path(device_id))
@@ -209,6 +222,8 @@ def search_device_history(rx: regex.Pattern, device_id: str, since: datetime | N
     def matches(blob) -> list[tuple[int, str, list[list[int]]]]:
         if blob.hexsha not in cache:
             text = blob.data_stream.read().decode("utf-8", errors="replace")
+            if redact:
+                text = redact_text(text, redact_platform)
             cache[blob.hexsha] = [(i + 1, line, r) for i, line in enumerate(text.splitlines())
                                   if (r := _ranges(rx, line, end))]
         return cache[blob.hexsha]
@@ -247,8 +262,9 @@ def search_device_history(rx: regex.Pattern, device_id: str, since: datetime | N
 
 def search_history(targets: list[Target], query: str, mode: str = "contains", case_sensitive: bool = False,
                    since: datetime | None = None, until: datetime | None = None,
-                   max_lines: int = MAX_LINES_PER_DEVICE, max_total_lines: int | None = None) -> SearchResult:
-    """過去の世代も含めて検索する。DeviceHit.count は一致した行（内容ごと）の数"""
+                   max_lines: int = MAX_LINES_PER_DEVICE, max_total_lines: int | None = None,
+                   redact: bool = False) -> SearchResult:
+    """過去の世代も含めて検索する。DeviceHit.count は一致した行（内容ごと）の数。redact は search と同じ"""
     rx = build_pattern(query, mode, case_sensitive)
     res = SearchResult()
     overall = time.monotonic() + HISTORY_TIMEOUT_SEC
@@ -258,7 +274,7 @@ def search_history(targets: list[Target], query: str, mode: str = "contains", ca
             res.timed_out.append(t)
             continue
         try:
-            got = search_device_history(rx, t.id, since, until, overall)
+            got = search_device_history(rx, t.id, since, until, overall, redact_platform=t.platform, redact=redact)
         except TimeoutError:
             res.timed_out.append(t)
             continue

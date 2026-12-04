@@ -1,19 +1,27 @@
-"""アクティビティログの閲覧 API（閲覧者以上）"""
+"""アクティビティログの閲覧 API（閲覧者以上）
+
+コンプライアンス違反の記録（detail の matches）には「行番号: 行の内容」が入る。閲覧者に返すときは、
+保存してある記録は変えずに、パスワードを伏せて返す（services/config_redact.py）
+"""
+import json
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import require
+from app.api.deps import can_read_secrets, get_current_user, redact_or_fail, require
 from app.core.config import settings
 from app.core.csv_export import MAX_EXPORT_ROWS, csv_response, export_name
 from app.core.database import get_db
 from app.core.permissions import Perm
 from app.models.activity import ActivityLog
+from app.models.device import Device
+from app.models.user import User
 from app.services.activity import CATEGORIES, EVENTS, LEVELS
 from app.services.audit import Audit, get_audit
+from app.services.config_redact import REDACTED, REDACTED_HEADER, redact_detail
 
 router = APIRouter()
 
@@ -39,6 +47,36 @@ class ActivityPage(BaseModel):
     total: int
 
 
+# detail を読めない（長さの上限で途中で切れた JSON など）のに、行の内容が入っていそうなときに置き換える文字列
+UNREADABLE_DETAIL = f"{REDACTED}（行の内容を含むため、伏せて表示しています）"
+
+
+def _redact_detail_json(detail: str | None, platform: str | None) -> str | None:
+    """detail（JSON の文字列）の matches（違反箇所の行）を伏せる。読めなければ、行が入っていそうなら全体を置き換える"""
+    if not detail:
+        return detail
+    try:
+        data = json.loads(detail)
+    except ValueError:
+        return UNREADABLE_DETAIL if "行目: " in detail else detail
+    if isinstance(data, dict) and isinstance(data.get("matches"), list):
+        data["matches"] = [redact_detail(x, platform) if isinstance(x, str) else x for x in data["matches"]]
+        return json.dumps(data, ensure_ascii=False)
+    return detail
+
+
+async def _redact_rows(db: AsyncSession, rows: list) -> list[tuple]:
+    """閲覧者に返す (行, 伏せた detail) の一覧。機器の機種で規則を選ぶ（削除済みの機器は機種が分からないので共通の規則）"""
+    # 機器の数だけの小さな表なので全部読む（行が多いときに IN の上限に当たらないように）
+    platforms = dict((await db.execute(select(Device.id, Device.platform))).all()) if rows else {}
+
+    def run() -> list[str | None]:
+        return [_redact_detail_json(r.detail, platforms.get(r.device_id)) for r in rows]
+
+    details = await redact_or_fail(run)
+    return list(zip(rows, details, strict=True))
+
+
 def _like(q: str) -> str:
     return "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
@@ -51,6 +89,7 @@ async def list_events() -> dict:
 
 @router.get("/logs", response_model=ActivityPage, dependencies=[Depends(require(Perm.ACTIVITY_READ))])
 async def list_logs(
+    response: Response,
     category: str | None = Query(None, max_length=32),
     event: str | None = Query(None, max_length=64),
     level: str | None = Query(None, max_length=16, description="info / warning / error。「warning+」で警告以上"),
@@ -62,13 +101,20 @@ async def list_logs(
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
 ):
     cond = _conditions(category, event, level, device_id, ref, q, since, until)
     total = (await db.execute(select(func.count()).select_from(ActivityLog).where(*cond))).scalar_one()
     rows = (await db.execute(
         select(ActivityLog).where(*cond).order_by(ActivityLog.at.desc(), ActivityLog.id).limit(limit).offset(offset)
     )).scalars().all()
-    return ActivityPage(items=[ActivityItem.model_validate(r) for r in rows], total=total)
+    items = [ActivityItem.model_validate(r) for r in rows]
+    response.headers["Cache-Control"] = "no-store"  # 違反の記録に行の内容が入る（configs の応答とそろえる）
+    if not can_read_secrets(user):  # 閲覧者には違反箇所の行のパスワードを伏せる
+        for item, (_, detail) in zip(items, await _redact_rows(db, rows), strict=True):
+            item.detail = detail
+        response.headers[REDACTED_HEADER] = "true"
+    return ActivityPage(items=items, total=total)
 
 
 LEVEL_LABELS = {"info": "情報", "warning": "警告", "error": "エラー"}
@@ -86,12 +132,18 @@ async def export_logs(
     until: datetime | None = None,
     db: AsyncSession = Depends(get_db),
     audit: Audit = Depends(get_audit),
+    user: User = Depends(get_current_user),
 ):
-    """アクティビティログを CSV で出力する（絞り込みは一覧と同じ。新しい順に最大 MAX_EXPORT_ROWS 件）"""
+    """アクティビティログを CSV で出力する（絞り込みは一覧と同じ。新しい順に最大 MAX_EXPORT_ROWS 件）
+
+    閲覧者には違反箇所の行のパスワードを伏せる（ヘッダー X-Config-Redacted: true）
+    """
     cond = _conditions(category, event, level, device_id, ref, q, since, until)
     rows = (await db.execute(
         select(ActivityLog).where(*cond).order_by(ActivityLog.at.desc(), ActivityLog.id).limit(MAX_EXPORT_ROWS)
     )).scalars().all()
+    redact = not can_read_secrets(user)
+    pairs = await _redact_rows(db, rows) if redact else [(r, r.detail) for r in rows]
     audit("activity.export", detail={"rows": len(rows), "category": category, "level": level, "device_id": device_id,
                                      "ref": ref, "q": q, "since": since.isoformat() if since else None,
                                      "until": until.isoformat() if until else None})
@@ -99,9 +151,13 @@ async def export_logs(
     header = [f"日時（{settings.TIMEZONE}）", "重要度", "種類", "イベント", "イベントコード", "機器", "内容", "詳細",
               "きっかけ", "実行ID"]
     data = [[r.at, LEVEL_LABELS.get(r.level, r.level), CATEGORIES.get(r.category, r.category),
-             EVENTS.get(r.event, (r.event,))[0], r.event, r.device_name, r.message, r.detail, r.actor, r.ref]
-            for r in rows]
-    return csv_response(header, data, export_name("activity_logs"))
+             EVENTS.get(r.event, (r.event,))[0], r.event, r.device_name, r.message, detail, r.actor, r.ref]
+            for r, detail in pairs]
+    resp = csv_response(header, data, export_name("activity_logs"))
+    resp.headers["Cache-Control"] = "no-store"
+    if redact:
+        resp.headers[REDACTED_HEADER] = "true"
+    return resp
 
 
 def _conditions(category, event, level, device_id, ref, q, since, until) -> list:

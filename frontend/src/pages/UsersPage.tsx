@@ -31,6 +31,7 @@ const PERM_LABELS: Record<string, string> = {
   "device:read": "デバイス閲覧",
   "device:write": "デバイス登録・編集",
   "config:read": "コンフィグ・差分の閲覧・比較・保存",
+  "config:read_secret": "コンフィグのパスワードを伏せずに見る（閲覧者には伏せて表示）",
   "config:comment": "変更へのコメント（作業内容のメモ）",
   "config:review": "変更の確認（確認済み・想定外を付ける）",
   "config:ignore": "収集時に無視する行の設定",

@@ -252,6 +252,7 @@ netconfig-manager/
 │           ├── device_lock.py   # 機器ごとのロック（同じ機器への SSH 処理を 1 つずつ）の延長・途中で外れたことの検出
 │           ├── hostkeys.py      # TOFU で新しく登録した SSH ホスト鍵をアクティビティ・監査ログに残す
 │           ├── config_export.py # 最新コンフィグの一括ダウンロード（ZIP。一時ファイルに作る・同時実行と大きさの上限・ファイル名の無害化）
+│           ├── config_redact.py # 閲覧者へ返すコンフィグの伏せ字（ログインのパスワード・ハッシュ。機種ごとの規則・本文・差分・違反箇所）
 │           ├── overview.py      # ダッシュボードと /api/metrics が共通で使う集計（最新の収集結果・違反・保存し忘れ）
 │           ├── metrics.py       # /api/metrics の集計と書式（Prometheus の text 形式。結果を 15 秒覚える）
 │           ├── config_search.py # コンフィグの横断検索（最新コンフィグを1行ずつ照合、時間制限つき。CSV 用に全行も返す）

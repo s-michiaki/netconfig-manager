@@ -168,6 +168,26 @@ def effective_permissions(user: User) -> frozenset[Perm]:
     return token_permissions(user.role, user.api_token.scope if user.api_token is not None else None)
 
 
+def can_read_secrets(user: User) -> bool:
+    """コンフィグのログインのパスワード・ハッシュを伏せずに返してよいか（CONFIG_READ_SECRET。API トークンは範囲でも絞る）"""
+    return Perm.CONFIG_READ_SECRET in effective_permissions(user)
+
+
+REDACTION_FAILED = "パスワードを伏せる処理に失敗したため、内容を返せません。管理者に連絡してください"
+
+
+async def redact_or_fail(fn: Callable[..., Any], *args: Any) -> Any:
+    """伏せ字の処理（services/config_redact.py）をスレッドで行う。失敗したら本文を返さずに 500 にする"""
+    from fastapi.concurrency import run_in_threadpool
+
+    from app.services.config_redact import RedactionError
+
+    try:
+        return await run_in_threadpool(fn, *args)
+    except RedactionError as e:
+        raise HTTPException(status_code=500, detail=REDACTION_FAILED) from e
+
+
 def require(perm: Perm) -> Callable[..., Coroutine[Any, Any, User]]:
     """指定した権限を持つユーザーだけを通す依存関係
 

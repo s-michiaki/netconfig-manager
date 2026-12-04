@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, errorMessage } from "../api/client";
 import { downloadFilePost } from "./CsvButton";
+import RedactedNote from "./RedactedNote";
 
 interface Group { id: string; name: string; device_count: number; }
 interface Device { id: string; name: string; group_name: string | null; }
@@ -53,6 +54,7 @@ export default function ConfigExportModal({ devices, onClose }: { devices: Devic
         <p className="form-error" data-testid="export-warning" style={{ color: "var(--color-warn, #e0a030)" }}>
           コンフィグには、パスワードのハッシュ・SNMP コミュニティ名などが含まれます。取り出したファイルの扱いに注意してください。
         </p>
+        <RedactedNote />
         <div className="form-group" role="radiogroup" aria-label="対象">
           {([["all", `すべての機器（${devices.length} 台）`], ["groups", "機器グループを選ぶ"], ["devices", "機器を選ぶ"]] as const).map(([v, label]) => (
             <label key={v} className="form-check" style={{ marginBottom: 4 }}>

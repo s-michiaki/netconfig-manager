@@ -342,6 +342,8 @@ body {
 }
 .hist-devname { font-size: 13px; font-weight: 600; white-space: nowrap; }
 .hist-note { color: var(--color-muted); font-size: 12px; margin: 0 0 10px; }
+/* 閲覧者への「パスワードは伏せて表示しています」の注記（components/RedactedNote.tsx） */
+.redacted-note { color: var(--color-muted); font-size: 12px; margin: 0 0 8px; }
 .hist-title { font-size: 11px; color: var(--color-text); margin-bottom: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ===== プログレスバー ===== */

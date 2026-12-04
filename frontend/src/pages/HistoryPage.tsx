@@ -7,6 +7,7 @@ import BaselineModal, { BaselineBadge, driftOf, isUnknown, type Baseline } from 
 import ReviewModal, { ReviewBadge, type Review } from "../components/ReviewModal";
 import HelpLink from "../components/HelpLink";
 import ConfigExportModal from "../components/ConfigExportModal";
+import RedactedNote from "../components/RedactedNote";
 
 interface Device { id: string; name: string; group_name: string | null; }
 /** 世代へのコメント（作業内容のメモ） */
@@ -492,6 +493,7 @@ export default function HistoryPage() {
 
         {/* 右: 差分・コンテンツビュー */}
         <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
+          {selectedDevice && <RedactedNote />}
           {history.length >= 1 && (
             <div className="seg-tabs" role="tablist" style={{ marginBottom: 10, alignSelf: "flex-start" }}>
               <button role="tab" aria-selected={mode === "self"} className={`seg-tab${mode === "self" ? " active" : ""}`}

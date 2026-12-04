@@ -9,14 +9,17 @@ from enum import Enum
 
 class Role(str, Enum):
     ADMIN = "admin"  # すべての操作（ユーザー・機器・スケジュールの管理を含む）
-    OPERATOR = "operator"  # 閲覧 + コンフィグ収集 + SSHターミナル + 構成図の編集 + 変更へのコメント
-    VIEWER = "viewer"  # 閲覧のみ
+    OPERATOR = "operator"  # 閲覧（パスワードを伏せない） + コンフィグ収集 + SSHターミナル + 構成図の編集 + 変更へのコメント
+    VIEWER = "viewer"  # 閲覧のみ（コンフィグのログインのパスワード・ハッシュは伏せて見せる）
 
 
 class Perm(str, Enum):
     DEVICE_READ = "device:read"
     DEVICE_WRITE = "device:write"  # 機器の登録・編集・削除（認証情報を扱うため admin のみ）
     CONFIG_READ = "config:read"  # 履歴・差分・コンフィグ内容の閲覧
+    # コンフィグ中のログインのパスワード・そのハッシュを伏せずに見る。持たない人（閲覧者）には、本文・差分・検索結果・
+    # 違反箇所などを返すときに伏せる（services/config_redact.py）。この権限だけで呼べる API は無い（CONFIG_READ と組で使う）
+    CONFIG_READ_SECRET = "config:read_secret"
     CONFIG_COMMENT = "config:comment"  # 世代へのコメント（作業内容のメモ）の追加・編集・削除。閲覧は CONFIG_READ
     CONFIG_REVIEW = "config:review"  # 変更（世代）の確認（確認済み・想定外）を付ける・戻す。閲覧は CONFIG_READ
     CONFIG_IGNORE = "config:ignore"  # 収集時に無視する行（正規表現）の設定。管理者のみ（機器の出力に当てる正規表現のため）
@@ -54,6 +57,7 @@ _VIEWER = {
     Perm.NOTIFY_SELF, Perm.ACTIVITY_READ, Perm.MONITOR_READ, Perm.VULN_READ, Perm.MAINTENANCE_READ,
 }
 _OPERATOR = _VIEWER | {
+    Perm.CONFIG_READ_SECRET,  # コンフィグのパスワードを伏せずに見る（閲覧者には付けない）
     Perm.COLLECT, Perm.TERMINAL, Perm.TOPOLOGY_WRITE, Perm.COMPLIANCE_WRITE, Perm.PING_WRITE, Perm.CONFIG_COMMENT,
     Perm.CONFIG_REVIEW, Perm.COMMAND_RUN, Perm.VULN_WRITE, Perm.MAINTENANCE_WRITE,
 }
@@ -68,9 +72,10 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Perm]] = {
 ROLE_LABELS = {Role.ADMIN: "管理者", Role.OPERATOR: "オペレーター", Role.VIEWER: "閲覧者"}
 
 # API トークンの範囲「read」で使える権限（副作用の無い閲覧だけ）。実際に使えるのは、これと発行した人のロールの権限の重なり。
-# COLLECT・COMMAND_RUN・NOTIFY_SELF など、機器への接続や設定の変更を伴うものは入れない
+# COLLECT・COMMAND_RUN・NOTIFY_SELF など、機器への接続や設定の変更を伴うものは入れない。
+# CONFIG_READ_SECRET は入れる（オペレーター・管理者の閲覧だけのトークンは今までどおり全文、閲覧者のトークンは伏せ字）
 READ_ONLY_PERMS: frozenset[Perm] = frozenset({
-    Perm.DEVICE_READ, Perm.CONFIG_READ, Perm.SCHEDULE_READ, Perm.TOPOLOGY_READ, Perm.COMPLIANCE_READ,
+    Perm.DEVICE_READ, Perm.CONFIG_READ, Perm.CONFIG_READ_SECRET, Perm.SCHEDULE_READ, Perm.TOPOLOGY_READ, Perm.COMPLIANCE_READ,
     Perm.AUDIT_READ, Perm.PING_USE, Perm.ACTIVITY_READ, Perm.SYSTEM_READ, Perm.MONITOR_READ,
     Perm.VULN_READ, Perm.MAINTENANCE_READ,
 })

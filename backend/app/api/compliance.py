@@ -4,14 +4,14 @@ import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import require
+from app.api.deps import can_read_secrets, get_current_user, redact_or_fail, require
 from app.api.devices import Platform
 from app.core.database import get_db
 from app.core.permissions import Perm
@@ -36,6 +36,7 @@ from app.services.compliance import (
     validate_ignore_pattern,
     validate_spec,
 )
+from app.services.config_redact import REDACTED_HEADER, redact_detail
 
 router = APIRouter()
 
@@ -466,11 +467,15 @@ async def run_all(db: AsyncSession = Depends(get_db), audit: Audit = Depends(get
 
 @router.get("/results", response_model=list[ResultItem], dependencies=[Depends(require(Perm.COMPLIANCE_READ))])
 async def list_results(
+    response: Response,
     device_id: str | None = None,
     rule_id: str | None = None,
     status_filter: Literal["pass", "fail", "error", "exempt"] | None = Query(None, alias="status"),
     db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
 ):
+    """検査の結果。違反箇所（details）には「行番号: 行の内容」が入るので、閲覧者にはパスワードを伏せて返す
+    （ヘッダー X-Config-Redacted: true。保存してある結果は変えない）"""
     q = (
         select(ComplianceResult, Device, ComplianceRule)
         .join(Device, Device.id == ComplianceResult.device_id)
@@ -493,7 +498,16 @@ async def list_results(
     ]
     # 重い違反 → 機器名 → ルール名 の順
     items.sort(key=lambda x: (x.status == "pass", -SEVERITY_ORDER.get(x.severity, 0), x.device_name, x.rule_name))
+    response.headers["Cache-Control"] = "no-store"  # 違反箇所に行の内容が入る（configs の応答とそろえる）
+    if not can_read_secrets(user):
+        await redact_or_fail(_redact_results, items)
+        response.headers[REDACTED_HEADER] = "true"
     return items
+
+
+def _redact_results(items: list[ResultItem]) -> None:
+    for it in items:
+        it.details = [redact_detail(x, it.platform) for x in it.details]
 
 
 @router.get("/summary", response_model=Summary, dependencies=[Depends(require(Perm.COMPLIANCE_READ))])

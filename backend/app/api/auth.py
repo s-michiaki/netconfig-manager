@@ -29,7 +29,7 @@ from app.api.token_policy import token_route_perms
 from app.core import totp
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.permissions import ROLE_LABELS, Role
+from app.core.permissions import ROLE_LABELS, Perm, Role
 from app.core.security import (
     DUMMY_HASH,
     MAX_PASSWORD_BYTES,
@@ -107,7 +107,9 @@ def user_info(user: User, token_perms: frozenset | None = None) -> UserInfo:
         role=user.role,
         role_label=label,
         permissions=sorted(p.value for p in effective_permissions(user)
-                           if user.api_token is None or token_perms is None or p in token_perms),
+                           if user.api_token is None or token_perms is None or p in token_perms
+                           # 伏せない閲覧はそれだけで呼ぶ API が無いので、コンフィグの閲覧ができるなら一緒に返す
+                           or (p == Perm.CONFIG_READ_SECRET and Perm.CONFIG_READ in token_perms)),
         mfa_enabled=bool(user.mfa_enabled),
         api_token_scope=user.api_token.scope if user.api_token is not None else None,
         idle_timeout_min=settings.IDLE_TIMEOUT_MIN if user.api_token is None else 0,
