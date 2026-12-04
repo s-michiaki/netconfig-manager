@@ -11,6 +11,7 @@
 - [外部の監視システムから監視する（Prometheus 形式）](#外部の監視システムから監視するprometheus-形式)
 - [調査用のログをまとめる（起動しない・動きがおかしいとき）](#調査用のログをまとめる起動しない動きがおかしいとき)
 - [暗号鍵の入れ替え](#暗号鍵の入れ替え)
+- [前の版へ戻す](#前の版へ戻す)
 
 ## バックアップと復元
 
@@ -74,7 +75,7 @@ sudo sh -c 'umask 077; openssl rand -base64 32 > /root/netconfig-backup.pass'
 sudo bash /opt/netconfig-manager/scripts/restore.sh /var/backups/netconfig-manager/netconfig-backup-<日時>.tar.gz
 ```
 
-- 流れ: ① バックアップを確かめる（ここまでは何も変えません）→ ② 今の `.env` と証明書の控えを `/root/netconfig-manager-backup/`（`env-before-restore-<日時>`・`certs-before-restore-<日時>/`）に取る（取れなければ止まります）→ ③ アプリのコンテナを止める → ④ DB を作り直して流し込む → ⑤ コンフィグ履歴などのボリュームを入れ替える → ⑥ 証明書を戻す → ⑦ 必要なら `.env` を戻す → ⑧ 起動（起動時にマイグレーションが適用されます）
+- 流れ: ① バックアップを確かめる（ここまでは何も変えません）→ ② 今の `.env` と証明書の控えを `/root/netconfig-manager-backup/`（`env-before-restore-<日時>`・`certs-before-restore-<日時>/`）に取る（取れなければ止まります）→ ③ アプリのコンテナを止める → ④ DB を作り直して流し込む → ⑤ コンフィグ履歴などのボリュームを入れ替え、所有者をアプリの利用者（uid 10001。[「コンテナの権限」](security.md#コンテナの権限)）にそろえる（以前の版のバックアップ＝ root の持ち物も、そろえて戻します） → ⑥ 証明書を戻す → ⑦ 必要なら `.env` を戻す → ⑧ 起動（起動時にマイグレーションが適用されます）
 - **確かめること**（どれかに当てはまると、何も変えずに止まります。今の `backup.sh` が作るもの・以前の版が作ったものは、暗号化あり・なしとも今までどおり戻せます）
   - `.gpg` は、パスフレーズで暗号化されていて改ざんが無いこと（gpg の状態の出力 `--status-fd` で確かめます）。**暗号化されていない OpenPGP のデータ**（`gpg --store` で包んだだけのもの）や、暗号化されていない部分を前後に足したものは、復号できても受け付けません
   - 暗号化していないバックアップ（`.tar.gz`）は「暗号化されていないバックアップです」と表示して戻します。ただし、この環境が暗号化を使っている（`BACKUP_ENCRYPT_PASSPHRASE_FILE` がある）ときは注意を出し、`RESTORE_YES=1` では `RESTORE_ALLOW_UNENCRYPTED=1` も付けないと戻しません（外部のコピー先に置かれた偽のファイルを、確かめずに戻さないため）
@@ -123,7 +124,7 @@ API が応答していても、worker やスケジューラーが止まってい
 | スケジュール | 有効な件数・最後に実行した時刻 | （表示のみ） |
 | 収集の状況 | `SYSTEM_STALE_DAYS`（既定 7 日）以上収集できていない有効な機器 | 注意として機器名を表示 |
 | メール送信 | メール送信を有効にしたときだけ。設定の不足と、最後の送信の結果。失敗で異常 | メールの通知が届かない |
-| 通信の設定の注意 | メールサーバーの「暗号化なしのパスワード」「証明書を検証しないパスワード・OAuth 2.0」（メール送信を有効にしたときだけ）と、外部 Git の `http://`、初期管理者がまだ `.env` の `ADMIN_PASSWORD` のままであること。あれば注意（送信・push は止めず、通知もしません）。「宛先のドメインの制限なし」「Redis の認証なし（`REDIS_PASSWORD`）」「変更済みの初期管理者の `ADMIN_PASSWORD` が残っている」は害が小さいので、正常のまま文だけ出します | パスワード・トークンの盗み見、社外への送信 |
+| 通信の設定の注意 | メールサーバーの「暗号化なしのパスワード」「証明書を検証しないパスワード・OAuth 2.0」（メール送信を有効にしたときだけ）と、外部 Git の `http://`、初期管理者がまだ `.env` の `ADMIN_PASSWORD` のままであること、backend のコンテナが root で動いていること（本番は uid 10001。[「コンテナの権限」](security.md#コンテナの権限)。開発用の構成でも出ます）。あれば注意（送信・push は止めず、通知もしません）。「宛先のドメインの制限なし」「Redis の認証なし（`REDIS_PASSWORD`）」「変更済みの初期管理者の `ADMIN_PASSWORD` が残っている」は害が小さいので、正常のまま文だけ出します | パスワード・トークンの盗み見、社外への送信 |
 | ディスクの空き | コンフィグ履歴・ターミナルの記録の保存先（15% 未満で注意、5% 未満で異常） | 収集結果を保存できなくなる |
 | HTTPS の証明書 | 期限（30 日以内で注意、7 日以内で異常）。`PUBLIC_URL` が `https://` なのに HTTPS で応答が無ければ注意（証明書を読み込めず HTTP で動いている可能性。[「HTTPS の必須化」](setup.md#https-の必須化https_required)。この注意は通知しません） | 画面を開けなくなる・暗号化されずに流れる |
 | バックアップ | `scripts/backup.sh` の最後の結果（最後の成功の日時・保存先・サイズ・外部コピーの結果）。失敗で異常、外部への保管の失敗・`BACKUP_STALE_HOURS`（既定 36 時間）以上成功していない・暗号化のパスフレーズのファイルを root 以外が読める（`backup.sh` が確かめて伝える）ときは注意 | サーバーが壊れたときに戻せない・バックアップを復号される |
@@ -154,7 +155,7 @@ API が応答していても、worker やスケジューラーが止まってい
 
 ### 更新後の自動確認
 
-`scripts/setup.sh` は、起動確認のあとに `python -m app.tools.selfcheck` を backend のコンテナで実行します。タスクを登録して worker が実行するか、スケジューラーからの定期実行が届くかまで確かめ、失敗した場合は worker・beat のログを表示して異常終了します（更新直後に「収集が動かない」状態に気づけます）。手動で確かめるときは `sudo podman exec <backend のコンテナ> python -m app.tools.selfcheck`。
+`scripts/setup.sh` は、起動確認のあとに `python -m app.tools.selfcheck` を backend のコンテナで実行します（そのあと、backend・worker・beat が root 以外＝ uid 10001 で動いているかも `podman exec <コンテナ> id -u` で確かめ、違えば警告します。止めはしません）。タスクを登録して worker が実行するか、スケジューラーからの定期実行が届くかまで確かめ、失敗した場合は worker・beat のログを表示して異常終了します（更新直後に「収集が動かない」状態に気づけます）。手動で確かめるときは `sudo podman exec <backend のコンテナ> python -m app.tools.selfcheck`。
 
 ## 外部の監視システムから監視する（Prometheus 形式）
 
@@ -323,3 +324,34 @@ bash /opt/netconfig-manager/scripts/collect_logs.sh
 - 古い値で読める必要のあるデータは無いので、`DEVICE_ENCRYPTION_KEY_OLD` のような移行の期間はありません
 - 使えなくならないもの: API トークン・2 段階認証（認証アプリの登録と予備コード）・パスワード（どれも `SECRET_KEY` を使わずに保存しています）
 - 両方を入れ替えるときは、`.env` を一度に書き換えて `setup.sh` を 1 回実行してかまいません（`DEVICE_ENCRYPTION_KEY` の 3. と、`SECRET_KEY` の 2. を同時に）
+
+## 前の版へ戻す
+
+更新のあとに問題が出て、前の版へ戻すときの手順です。**`setup.sh` は毎回 `git pull` するので、前のコミットを取り出した状態（detached HEAD）では「ソースを更新できませんでした」で止まります**。戻すときは、ビルドと作り直しを手で行います（`.env` はそのまま使います。書き換えないでください）。
+
+1. 更新の前に取ったバックアップがあることを確かめます: `sudo bash /opt/netconfig-manager/scripts/backup.sh --list`
+2. 戻す先のコミットを決めます: `git -C /opt/netconfig-manager log --oneline -10`
+3. **v1.73.0 より前（backend・worker・beat が root で動く版）へ戻すときだけ**、先にボリュームの所有者を root に戻します。root で動く Git は、ほかの利用者（uid 10001）の持ち物のリポジトリを「dubious ownership」として扱わず、収集したコンフィグの保存・外部 Git への書き出しだけでなく、履歴・差分の表示（`log`・`diff`・`rev-list`）も失敗するためです（ファイルとしては読めても、Git はこの所有者の確認で止まります）。ボリュームの名前（下の `netconfig-manager_$v`）は、設置場所が `/opt/netconfig-manager` でないとき・`COMPOSE_PROJECT_NAME` などを使っているときは違います。`sudo podman volume ls` で `…_config_repo`・`…_ssh_data`・`…_terminal_logs` の名前を確かめて読み替えてください
+
+   ```bash
+   cd /opt/netconfig-manager
+   sudo podman-compose -f docker-compose.prod.yml stop backend worker beat
+   for v in config_repo ssh_data terminal_logs; do
+     mp=$(sudo podman volume inspect -f '{{.Mountpoint}}' netconfig-manager_$v) && sudo chown -R -h 0:0 "$mp"
+   done
+   ```
+
+4. 前のコミットを取り出して、ビルドし、作り直します（リポジトリの所有者が一般ユーザーなら、`git` はその人で実行します。プロキシが要る環境では、ビルドの前に `export https_proxy=…` して `sudo --preserve-env=http_proxy,https_proxy podman-compose …` とします）
+
+   ```bash
+   cd /opt/netconfig-manager
+   git checkout <コミット>
+   sudo podman-compose -f docker-compose.prod.yml build
+   sudo podman-compose -f docker-compose.prod.yml up -d --force-recreate
+   ```
+
+5. 画面の「システム状態」と、`sudo podman exec <backend のコンテナ> id -u`（root で動く版なら `0`）で確かめます
+6. 直ったら最新に戻ります: `git checkout master` してから `bash scripts/setup.sh`（所有者をまた uid 10001 に合わせます）
+
+- v1.73.0 には DB の変更が無いので、v1.72.0 へ戻すときに DB はそのまま使えます。DB の変更（マイグレーション）を含む版をまたいで戻すときは、CHANGELOG のその版の「更新時の注意」を確かめてください（戻せないときは、更新の前のバックアップを、戻した版の `restore.sh` で戻します）
+- v1.73.0 以降で取ったバックアップ（ボリュームの中身は uid 10001 の持ち物）を、それより前の版の `restore.sh` で戻したときも、手順 3 の `chown` で root に戻してください

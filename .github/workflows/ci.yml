@@ -1,6 +1,7 @@
 # プッシュ・プルリクエストごとにテストとビルドを実行する
 #   backend : ロックファイルの確認、ruff（リンター）と pytest（SQLite・fakeredis・テスト用 SSH サーバーを使うので DB / Redis は不要）
 #   frontend: 型チェック（tsc）と本番ビルド（vite build）
+#   backend-image: backend のイメージが root 以外（uid 10001）・ケーパビリティなしで動くか（#38）
 #   e2e     : 画面テスト（Playwright。backend を SQLite で起動し、初期データを入れて Chromium で操作する）
 name: CI
 
@@ -109,7 +110,9 @@ jobs:
             -keyout /tmp/ncm/certs/server.key -out /tmp/ncm/certs/server.crt
       - name: HTTPS（証明書あり）で起動して確認
         run: |
+          # 本番の compose と同じく no-new-privileges を付けて起動する（#38）
           docker run -d --name ncm-https --add-host backend:127.0.0.1 -e HTTPS_PORT=8443 -p 8080:80 -p 8443:443 \
+            --security-opt no-new-privileges:true \
             -v "$PWD/frontend/nginx:/etc/nginx/netconfig:ro" -v /tmp/ncm/certs:/etc/nginx/certs:ro \
             -v /tmp/ncm/html:/usr/share/nginx/html:ro \
             "$IMAGE" sh -c "sh /etc/nginx/netconfig/40-netconfig-tls.sh && nginx -t && exec nginx -g 'daemon off;'"
@@ -178,6 +181,38 @@ jobs:
         if: failure()
         run: |
           for c in ncm-https ncm-http ncm-required ncm-default; do echo "== $c"; docker logs "$c" 2>&1 || true; done
+
+  backend-image:
+    # backend のイメージ（backend・worker・beat が使う）をビルドし、本番の compose と同じ制限（--cap-drop ALL・no-new-privileges）で
+    #   root 以外（uid・gid 10001）で動くこと、書き込む置き場所・HOME に書けてソースには書けないこと、新しい名前付きボリュームに
+    #   git のリポジトリを作れること、ケーパビリティなしでも非特権の ICMP（net.ipv4.ping_group_range）で Ping を送れることを確かめる（#38）
+    #   DB・Redis は使わない。本番は Podman だが、ここでは GitHub Actions の docker で確かめる
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: ビルド
+        run: docker build -q -t ncm-backend:ci backend
+      - name: 動かす利用者と書き込める場所
+        run: |
+          set -eu
+          run() { docker run --rm --cap-drop ALL --security-opt no-new-privileges:true "$@"; }
+          [ "$(run ncm-backend:ci id -u)" = 10001 ] || { echo "uid が 10001 ではありません"; exit 1; }
+          [ "$(run ncm-backend:ci id -g)" = 10001 ] || { echo "gid が 10001 ではありません"; exit 1; }
+          run ncm-backend:ci sh -c 'set -e; for d in /app/configs /data/ssh /data/terminal-logs "$HOME" /tmp; do touch "$d/.w"; rm "$d/.w"; done
+            if touch /app/app/.w 2>/dev/null; then echo "ソース（/app/app）に書き込めてしまいます"; exit 1; fi; echo "HOME=$HOME"'
+          # 新しく作られる名前付きボリュームは、置き場所の所有者（10001）を引き継ぐ。git のリポジトリを作ってコミットできる
+          docker volume create ncm-ci-configs >/dev/null
+          run -v ncm-ci-configs:/app/configs ncm-backend:ci sh -c 'set -e; git init -q /app/configs/dev1; cd /app/configs/dev1
+            git -c user.name=ci -c user.email=ci@example.invalid commit -q --allow-empty -m t; git log --oneline'
+          docker volume rm ncm-ci-configs >/dev/null
+      - name: ケーパビリティなしで Ping を送れる（非特権の ICMP）
+        run: |
+          set -eu
+          key=$(docker run --rm ncm-backend:ci python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges:true --sysctl net.ipv4.ping_group_range="0 2147483647" \
+            -e SECRET_KEY=ci-only-secret-key-0123456789abcdefghij -e DEVICE_ENCRYPTION_KEY="$key" ncm-backend:ci \
+            python -c "import asyncio; from app.services import ping; rtt = asyncio.run(ping.ping_one('127.0.0.1', 2)); print('rtt', rtt, 'privileged', ping._privileged); assert rtt is not None and ping._privileged is False"
 
   e2e:
     runs-on: ubuntu-24.04

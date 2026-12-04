@@ -74,3 +74,88 @@ ncm_compose_fail_hint() {
   echo "   原因を直したら、もう一度実行してください: $rerun"
   echo "   （手で作り直す場合: cd $dir && sudo podman-compose -f $file up -d --force-recreate。DB・コンフィグ履歴のボリュームは消えません）"
 }
+
+# ---------------------------------------------------------------------------------------------------------------------
+# アプリ（backend・worker・beat）を動かす利用者と、その利用者が書き込むボリューム（#38）
+#   backend/Dockerfile の USER と同じ番号。以前の版は root で動いていたので、既存のボリュームの中身は root の持ち物になっている。
+#   setup.sh（更新）・restore.sh（戻したあと）が、ボリュームの所有者をこの番号に合わせる。
+#   rootful の Podman（sudo podman）で userns を使わない前提: コンテナの中の uid 10001 は、ホストの uid 10001 と同じ。
+#   そのためホスト側（ボリュームの場所）で chown する（一時のコンテナを動かさない。SELinux のラベルは chown では変わらない）
+# ---------------------------------------------------------------------------------------------------------------------
+NCM_APP_UID=10001
+NCM_APP_GID=10001
+NCM_APP_VOLUMES=(config_repo ssh_data terminal_logs)   # docker-compose.prod.yml の backend・worker の名前付きボリューム
+NCM_APP_SERVICES=(backend worker beat)
+
+# ボリュームの場所（podman volume inspect の Mountpoint）が、chown・中身の入れ替えをしてよい形かを確かめる（引数: ボリューム名 場所）
+#   受け付けるのは「絶対パス・/ ではない・.. などを含まない・…/volumes/<ボリューム名>/_data の形・実在するディレクトリ（リンクではない）」
+#   だけ（podman・docker の名前付きボリュームの場所の形）。違えば理由を標準エラーに出して 1（chown -R / などを決して走らせない）
+ncm_volume_dir_ok() {
+  local vol="$1" mp="$2" why=""
+  case "$mp" in
+    "") why="空です" ;;
+    /) why="/（ルート）です" ;;
+    /*) ;;
+    *) why="絶対パスではありません" ;;
+  esac
+  if [ -z "$why" ]; then
+    case "$mp" in
+      *//*|*/./*|*/../*|*/.|*/..) why="// や . .. を含みます" ;;
+      */volumes/"$vol"/_data) ;;
+      *) why="…/volumes/$vol/_data の形ではありません" ;;
+    esac
+  fi
+  if [ -z "$why" ] && { ! _ncm_compose_sudo test -d "$mp" || _ncm_compose_sudo test -L "$mp"; }; then
+    why="ディレクトリではありません（またはリンクです）"
+  fi
+  [ -n "$why" ] || return 0
+  echo "ボリューム $vol の場所（${mp:-空}）が想定の形ではないため、所有者・中身に触れません: $why" >&2
+  return 1
+}
+
+# 所有者を合わせる必要のあるボリュームを「ボリューム名<TAB>ホストのパス」で 1 行ずつ出す（引数: プロジェクト名）
+#   まだ無いボリュームは飛ばす（初回の起動で作られる）。中身を 1 つずつ見て、uid・gid のどちらかが違うものが 1 つでもあれば出す
+#   （見つけた時点で止めるので、移行が済んでいれば全部を見るだけで、書き換えはしない）。調べられないときは 1（理由は標準エラー）
+#   ボリューム名は「プロジェクト名_名前」（podman-compose の付け方）。setup.sh は、既存のコンテナの label のプロジェクト名を渡す
+#   （コンテナが無ければ設置場所の名前）。それでも名前がずれて「無い」と見なした場合は、setup.sh が起動のあとの書き込みの確認で止まる
+#   「無い」（podman volume exists の終了コード 1）は、sudo の失敗・podman が無いときにも返るので、先に podman を使えることを確かめる
+ncm_app_owner_pending() {
+  local project="$1" v vol rc mp bad
+  if ! _ncm_compose_sudo podman volume ls -q >/dev/null 2>&1; then
+    echo "podman を使えません（sudo podman volume ls に失敗）。ボリュームの所有者を確かめられません" >&2; return 1
+  fi
+  for v in "${NCM_APP_VOLUMES[@]}"; do
+    vol="${project}_$v"
+    rc=0
+    _ncm_compose_sudo podman volume exists "$vol" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -ne 1 ] || continue   # 1 = 無い
+    if [ "$rc" -ne 0 ]; then echo "ボリューム $vol があるかを確かめられません（podman volume exists の終了コード $rc）" >&2; return 1; fi
+    mp=$(_ncm_compose_sudo podman volume inspect -f '{{.Mountpoint}}' "$vol" 2>/dev/null) \
+      || { echo "ボリューム $vol の場所を調べられません（podman volume inspect）" >&2; return 1; }
+    ncm_volume_dir_ok "$vol" "$mp" || return 1
+    bad=$(_ncm_compose_sudo find "$mp" \( ! -uid "$NCM_APP_UID" -o ! -gid "$NCM_APP_GID" \) -print -quit) \
+      || { echo "ボリューム $vol（$mp）の所有者を調べられません（find）" >&2; return 1; }
+    [ -z "$bad" ] || printf '%s\t%s\n' "$vol" "$mp"
+  done
+}
+
+# 1 つのボリュームの中身の所有者を合わせ、残りが無いことを確かめる（引数: ボリューム名 ホストのパス）。失敗で 1
+#   -h: シンボリックリンクはリンク自体を変える（リンク先＝ボリュームの外には触れない。-R は既定でリンクのディレクトリをたどらない）
+ncm_app_owner_fix() {
+  local vol="$1" mp="$2" left
+  ncm_volume_dir_ok "$vol" "$mp" || return 1
+  _ncm_compose_sudo chown -R -h "$NCM_APP_UID:$NCM_APP_GID" "$mp" || return 1
+  left=$(_ncm_compose_sudo find "$mp" \( ! -uid "$NCM_APP_UID" -o ! -gid "$NCM_APP_GID" \) -print -quit) || return 1
+  [ -z "$left" ]
+}
+
+# アプリのコンテナ（backend・worker・beat）の ID（引数: プロジェクト名。1 行に 1 つ）。止まっているもの（再起動を繰り返していて、
+# ちょうど止まっているものを含む）も拾う（-a。所有者を合わせている最中に root で起動し直さないよう、まとめて止めるため）。
+# どれか 1 つでも podman ps に失敗したら 1
+ncm_app_containers() {
+  local s rc=0
+  for s in "${NCM_APP_SERVICES[@]}"; do
+    _ncm_compose_sudo podman ps -aq --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.service=$s" || rc=1
+  done
+  return "$rc"
+}

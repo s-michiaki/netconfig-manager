@@ -124,6 +124,10 @@ services:
   db:
     image: docker.io/library/postgres:16-alpine
     restart: unless-stopped
+    # 公式のイメージの動かし方のまま（root で始まり、su-exec で postgres の利用者に落とす）。権限を増やせなくするだけ付ける
+    # （su-exec は setuid のプログラムではないので、no-new-privileges でも落とせる）。cap_drop は付けない（初期化で chown などを使う）
+    security_opt:
+      - no-new-privileges:true
     environment:
       POSTGRES_DB: netconfig
       POSTGRES_USER: netconfig
@@ -139,6 +143,9 @@ services:
   redis:
     image: docker.io/library/redis:7-alpine
     restart: unless-stopped
+    # db と同じ（公式のイメージの動かし方のまま。権限を増やせなくするだけ）
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - redis_data:/data
     # REDIS_PASSWORD（.env）があれば --requirepass で認証を有効にする。無ければ今までどおり認証なし。
@@ -158,11 +165,17 @@ services:
       context: ./backend
       args: { OS_UPGRADE: "${OS_UPGRADE:-}" }  # setup.sh が日付を渡す（OS のパッケージの更新を日に 1 回やり直す）
     restart: unless-stopped
-    # Ping監視: サーバーから ICMP を送るための権限（特権ソケット / 非特権ソケットのどちらでも送れるようにする）
-    cap_add:
-      - NET_RAW
+    # root 以外（イメージの USER 10001:10001）で動かし、ケーパビリティをすべて外す・権限を増やせなくする（#38。worker・beat も同じ）。
+    # Ping監視は非特権の ICMP ソケット（net.ipv4.ping_group_range に gid 10001 が入っていること）で送る。NET_RAW は使わない
+    # （root 以外の利用者には、cap_add しても実効のケーパビリティにならないため。app/services/ping.py）
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # 一覧の形（KEY=値）で書く: podman-compose 1.0.6 は辞書の形を値なし（--sysctl KEY）で渡し、podman が起動を断るため
+    # （1.1 以降はどちらの形も同じ）。非特権の ICMP に必須（#38）
     sysctls:
-      net.ipv4.ping_group_range: "0 2147483647"
+      - "net.ipv4.ping_group_range=0 2147483647"
     environment: *backend-env
     volumes:
       - config_repo:/app/configs
@@ -181,11 +194,13 @@ services:
       context: ./backend
       args: { OS_UPGRADE: "${OS_UPGRADE:-}" }  # setup.sh が日付を渡す（OS のパッケージの更新を日に 1 回やり直す）
     restart: unless-stopped
-    # Ping監視の常時監視（worker が PING する）にも、backend と同じ ICMP の権限が要る
-    cap_add:
-      - NET_RAW
+    # backend と同じ（root 以外・ケーパビリティなし）。Ping監視の常時監視（worker が PING する）も、非特権の ICMP ソケットで送る
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     sysctls:
-      net.ipv4.ping_group_range: "0 2147483647"
+      - "net.ipv4.ping_group_range=0 2147483647"  # 一覧の形（backend と同じ理由）
     environment:
       <<: *backend-env
     volumes:
@@ -203,6 +218,12 @@ services:
       context: ./backend
       args: { OS_UPGRADE: "${OS_UPGRADE:-}" }  # setup.sh が日付を渡す（OS のパッケージの更新を日に 1 回やり直す）
     restart: unless-stopped
+    # backend と同じ（root 以外・ケーパビリティなし）。beat も同じ設定（Settings）を読むので、SECRET_KEY・DEVICE_ENCRYPTION_KEY は
+    # 起動に必須のまま渡す（外すと設定の検査で起動しない。docs/security.md「コンテナの権限」）
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment: *backend-env
     volumes:
       - ./certs-outbound:/etc/netconfig/outbound:ro,z
@@ -215,6 +236,11 @@ services:
       target: prod
       args: { OS_UPGRADE: "${OS_UPGRADE:-}" }
     restart: unless-stopped
+    # nginx の公式のイメージの動かし方のまま（root の親のプロセスが 80・443 を待ち受け、nginx の利用者の子のプロセスに処理させる）。
+    # 権限を増やせなくするだけ付ける。cap_drop は付けない（必要なもの＝ NET_BIND_SERVICE・SETUID・SETGID・CHOWN などを
+    # 実機で確かめていないため）
+    security_opt:
+      - no-new-privileges:true
     environment:
       # HTTP から HTTPS へ転送するときのポート（外から見たポート番号）
       HTTPS_PORT: ${HTTPS_PORT:-443}

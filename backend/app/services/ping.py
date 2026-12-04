@@ -1,9 +1,10 @@
 """Ping監視: サーバーから ICMP Echo を送って応答時間を測る（icmplib）
 
-ICMP の送信には次のどちらかが必要（docker-compose で両方を設定している）
-- 特権ソケット: root ＋ CAP_NET_RAW
+ICMP の送信には次のどちらかが必要
+- 特権ソケット: root ＋ CAP_NET_RAW（開発用の docker-compose.yml。root で動かし NET_RAW を付けている）
 - 非特権ソケット: カーネル設定 net.ipv4.ping_group_range にプロセスのグループが含まれること
-最初の送信でどちらが使えるかを確かめ、以後はそれを使う。
+  （本番の docker-compose.prod.yml。backend・worker は root 以外の gid 10001 で動き、ケーパビリティを持たない。#38）
+最初の送信でどちらが使えるかを確かめ、以後はそれを使う（特権ソケットが使えなければ非特権ソケットに切り替える）。
 """
 import asyncio
 import ipaddress
@@ -66,8 +67,8 @@ async def ping_one(address: str, timeout: float) -> float | None:
             logger.info("Ping監視: %s ソケットで ICMP を送信します", "特権" if priv else "非特権")
             return rtt
         raise PingUnavailable(
-            "サーバーから PING を送れません。backend コンテナに NET_RAW 権限、"
-            "または net.ipv4.ping_group_range の設定が必要です"
+            "サーバーから PING を送れません。backend・worker のコンテナに net.ipv4.ping_group_range の設定"
+            "（動かしている gid を含む範囲。docker-compose.prod.yml）が必要です"
         )
     return await _ping_once(address, timeout, _privileged)
 

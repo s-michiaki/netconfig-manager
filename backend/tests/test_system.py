@@ -494,3 +494,25 @@ def test_https_down_is_shown_but_not_notified(ctx, monkeypatch):
     assert ("cert", "alert") in tick(wd, now)
     assert not [x for x in sent if "cert" in str(x) and "HTTPS で応答がありません" in str(x)]
     c.put("/api/notifications/me", json={"mode": "off", "slack_webhook": ""}, headers=admin)  # ほかのテストに残さない
+
+
+# ---------------------------------------------------------------- #38 コンテナが root で動いている
+
+
+def test_root_in_container_is_flagged_but_not_notified(ctx, monkeypatch, tmp_path):
+    """backend がコンテナの中で root（uid 0）なら「通信の設定の注意」に注意を出す（通知はしない）。root 以外・コンテナの外なら出さない"""
+    c, admin = ctx["c"], ctx["admin"]
+    marker = tmp_path / ".containerenv"
+    marker.write_text("")
+    monkeypatch.setattr(system, "CONTAINER_MARKERS", (str(marker),))
+    monkeypatch.setattr(system.os, "geteuid", lambda: 0)
+    notes = by_key(c, admin)[1]["notes"]
+    assert notes["status"] == "warn" and "root（uid 0）で動いています" in notes["summary"]
+    assert "setup.sh" in notes["summary"] and "notes" not in system.ALERT_KEYS
+    # root 以外（本番の uid 10001）なら出さない
+    monkeypatch.setattr(system.os, "geteuid", lambda: 10001)
+    assert "root（uid 0）" not in by_key(c, admin)[1]["notes"]["summary"]
+    # コンテナの外（開発機で直接起動・テスト）では、root でも出さない
+    monkeypatch.setattr(system.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(system, "CONTAINER_MARKERS", (str(tmp_path / "none"),))
+    assert "root（uid 0）" not in by_key(c, admin)[1]["notes"]["summary"]

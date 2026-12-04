@@ -42,6 +42,7 @@
 import asyncio
 import json
 import logging
+import os
 import re
 import shutil
 import ssl
@@ -513,6 +514,10 @@ async def check_notes(db: AsyncSession) -> Component:
     if git_export.enabled() and git_export.plain_http(settings.GIT_EXPORT_URL):
         danger.append("外部 Git: GIT_EXPORT_URL が http:// です（トークンとコンフィグが暗号化されずに流れます）。"
                       "https:// か SSH の URL にしてください")
+    if running_as_root_in_container():
+        danger.append("backend のコンテナが root（uid 0）で動いています（本番の構成は uid 10001 で動かします）。"
+                      "イメージが古いままか、compose の設定を変えている可能性があります。"
+                      "bash scripts/setup.sh を実行してください（docs/security.md「コンテナの権限」）")
     admin_pw = await admin_password_state(db)
     if admin_pw == ADMIN_PW_SAME:
         # 初期管理者が、まだ .env（とコンテナの環境変数）に平文で残っているパスワードのまま（#39 の 7）
@@ -532,6 +537,19 @@ async def check_notes(db: AsyncSession) -> Component:
     if info:
         return Component(key, label, "ok", "。".join(info), {"notes": [], "info": info})
     return Component(key, label, "ok", "注意する設定はありません")
+
+
+# コンテナの中にいる印（podman は /run/.containerenv、docker は /.dockerenv を作る）。テストで差し替える
+CONTAINER_MARKERS = ("/run/.containerenv", "/.dockerenv")
+
+
+def running_as_root_in_container() -> bool:
+    """このプロセス（backend）がコンテナの中で root として動いているか（#38。本番の構成は uid 10001 で動かす）
+
+    開発用の docker-compose.yml は root のまま動かすので、そこでも出る（画面に出すだけで、通知はしない）。
+    コンテナの外（開発機で直接起動・テスト）では出さない
+    """
+    return os.geteuid() == 0 and any(Path(m).exists() for m in CONTAINER_MARKERS)
 
 
 ADMIN_PW_SAME = "same"  # 初期管理者が、まだ ADMIN_PASSWORD のまま

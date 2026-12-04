@@ -445,6 +445,145 @@ compose_fail_hint() { # $1 = 段階 $2 = いまの状態
     echo "❌ 「$1」で止まりました。ログ: cd $INSTALL_DIR && sudo podman-compose -f $COMPOSE_FILE logs --tail 50 backend / 再実行: bash $INSTALL_DIR/scripts/setup.sh"
   fi
 }
+# アプリのボリュームの所有者を、アプリを動かす利用者（uid 10001。#38）に合わせる（scripts/lib/compose.sh。lib が古ければ何もしない）
+#   以前の版は backend・worker・beat が root で動いていたので、既存のボリュームの中身は root の持ち物。合っていれば何もしない
+#   （何度実行しても同じ結果）。合わせるときは、その間に古いコンテナが root の持ち物のファイルを作らないよう、先にアプリの
+#   コンテナを止める（DB・Redis・画面は止めない）。失敗したら、アプリのコンテナを止めたまま 1 を返す（中途半端な所有者のまま
+#   動かさない）。OWNER_STOPPED=1: この関数がアプリのコンテナを止めた
+# アプリのコンテナを探す（#38）。podman-compose は、label の com.docker.compose.project.working_dir（compose ファイルのある場所）と
+# com.docker.compose.project（プロジェクト名。既定は場所の名前を小文字にして [^-_a-z0-9] を除いたもの）を、リンクをたどった
+# 実際の場所（realpath）から決める。設置場所がリンクのこともあるので、書いたままの場所と実際の場所の両方で探す
+#   1. サービスの label と working_dir の label（設置場所・その実際の場所）
+#   2. 1 で見つからなければ（label が無い版など）、サービスの label とプロジェクト名の label（設置場所の名前・その podman-compose の
+#      付け方・実際の場所の名前の付け方）
+#   名前がずれた環境（COMPOSE_PROJECT_NAME・compose の name:）では 2 では見つからないので、1 を先に使う
+ncm_norm_project() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -cd -- '-_a-z0-9'; }
+APP_DIR_REAL=$(cd "$INSTALL_DIR" 2>/dev/null && pwd -P || true)
+APP_WORKDIRS=("$INSTALL_DIR")
+[ -z "$APP_DIR_REAL" ] || [ "$APP_DIR_REAL" = "$INSTALL_DIR" ] || APP_WORKDIRS+=("$APP_DIR_REAL")
+APP_PROJECTS=("$PROJECT_NAME")
+for _p in "$(ncm_norm_project "$PROJECT_NAME")" "$(ncm_norm_project "$(basename "${APP_DIR_REAL:-$INSTALL_DIR}")")"; do
+  [ -z "$_p" ] || [[ " ${APP_PROJECTS[*]} " == *" $_p "* ]] || APP_PROJECTS+=("$_p")
+done
+unset _p
+# 見つかったコンテナの ID をすべて出す（引数: [-a] サービス名。-a: 止まっているものも）
+app_ct_ids() {
+  local q=-q w p ids=""
+  [ "${1:-}" != -a ] || { q=-aq; shift; }
+  for w in "${APP_WORKDIRS[@]}"; do
+    ids+=$(sudo podman ps $q --filter "label=com.docker.compose.service=$1" \
+             --filter "label=com.docker.compose.project.working_dir=$w" 2>/dev/null || true)$'\n'
+  done
+  if [ -z "${ids//[[:space:]]/}" ]; then
+    for p in "${APP_PROJECTS[@]}"; do
+      ids+=$(sudo podman ps $q --filter "label=com.docker.compose.service=$1" \
+               --filter "label=com.docker.compose.project=$p" 2>/dev/null || true)$'\n'
+    done
+  fi
+  printf '%s' "$ids" | sed '/^[[:space:]]*$/d' | awk '!seen[$0]++'
+}
+# 1 つ（引数: [-a] サービス名。見つからなければ空）
+find_app_ct() { app_ct_ids "$@" | head -1; }
+# podman-compose が実際に使っているプロジェクト名（ボリュームの名前の前半）。この設置場所の backend のコンテナ（止まっているものも）の
+# label から読む。動いているものを優先し、名前が 1 つに決まらない（違う名前が複数・値が異常・複数行）ときは、設置場所の名前に戻す
+# （コンテナが無い新規の導入も、設置場所の名前＝ backup.sh・restore.sh と同じ決め方）
+app_project_name() {
+  local ct v running names_run=() names_all=() bad=0 n
+  while IFS= read -r ct; do
+    [ -n "$ct" ] || continue
+    v=$(sudo podman inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$ct" 2>/dev/null | tr -d '\r' || true)
+    if [ "$(printf '%s\n' "$v" | wc -l)" -ne 1 ] || ! [[ "$v" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then bad=1; continue; fi
+    running=$(sudo podman inspect -f '{{.State.Running}}' "$ct" 2>/dev/null | head -1 || true)
+    [[ " ${names_all[*]} " == *" $v "* ]] || names_all+=("$v")
+    [ "$running" != true ] || [[ " ${names_run[*]} " == *" $v "* ]] || names_run+=("$v")
+  done < <(app_ct_ids -a backend)
+  if [ "$bad" -eq 1 ]; then printf '%s' "$PROJECT_NAME"; return 0; fi
+  [ ${#names_run[@]} -eq 0 ] || names_all=("${names_run[@]}")
+  n=${#names_all[@]}
+  if [ "$n" -eq 1 ]; then printf '%s' "${names_all[0]}"; return 0; fi
+  if [ "$n" -gt 1 ]; then
+    echo "[WARN] この設置場所の backend のコンテナに、違うプロジェクト名が複数あります（${names_all[*]}）。設置場所の名前（$PROJECT_NAME）を使います" >&2
+  fi
+  printf '%s' "$PROJECT_NAME"
+}
+OWNER_STOPPED=0
+OWNER_PROJECT=""
+migrate_owner() {
+  declare -F ncm_app_owner_pending >/dev/null || return 0
+  local pending ids vol mp state="何も変えていません（動いているコンテナはそのまま）"
+  # ボリュームの名前は、既存のコンテナの label のプロジェクト名から決める（設置場所の名前とずれた環境でも、実際のボリュームを見る）
+  OWNER_PROJECT=$(app_project_name)
+  if [ "$OWNER_PROJECT" != "$PROJECT_NAME" ]; then
+    echo "[WARN] podman-compose のプロジェクト名（$OWNER_PROJECT）が、設置場所の名前（$PROJECT_NAME）と違います。ボリュームは ${OWNER_PROJECT}_config_repo などを使います"
+    echo "       （backup.sh・restore.sh・collect_logs.sh は設置場所の名前でコンテナを探します。手で実行するときは PROJECT_NAME=$OWNER_PROJECT を付けてください）"
+  fi
+  if ! pending=$(ncm_app_owner_pending "$OWNER_PROJECT"); then
+    owner_fail_hint "$state"; return 1
+  fi
+  [ -n "$pending" ] || return 0
+  echo "[INFO] ボリュームの所有者を、アプリを動かす利用者（uid ${NCM_APP_UID}・gid ${NCM_APP_GID}）に合わせます（root で動いていた版からの更新で 1 回だけ）"
+  if ! ids=$(ncm_app_containers "$OWNER_PROJECT"); then
+    echo "❌ アプリのコンテナを調べられませんでした（podman ps）"; owner_fail_hint "$state"; return 1
+  fi
+  ids=$(printf '%s\n' "$ids" | sed '/^$/d' | tr '\n' ' ')
+  if [ -n "${ids// /}" ]; then
+    echo "[INFO]   合わせている間、アプリのコンテナ（backend・worker・beat。止まっているものも）を止めます（DB・Redis・画面は動いたまま）"
+    # shellcheck disable=SC2086  # ID は空白区切りで渡す
+    if ! sudo podman stop $ids >/dev/null; then
+      echo "❌ アプリのコンテナを止められませんでした"
+      owner_fail_hint "アプリのコンテナの一部が止まっている可能性があります（所有者はまだ変えていません）"; return 1
+    fi
+    OWNER_STOPPED=1
+  fi
+  state="アプリのコンテナ（backend・worker・beat）は止めたままです（DB・Redis・画面は動いています。データは消していません）"
+  while IFS=$'\t' read -r vol mp; do
+    [ -n "$vol" ] || continue
+    echo "[INFO]   $vol"
+    if ! ncm_app_owner_fix "$vol" "$mp"; then
+      echo "❌ ボリューム $vol（$mp）の所有者を合わせられませんでした"
+      owner_fail_hint "$state。$vol の所有者は途中まで変わっている可能性があります（もう一度実行すれば続きから合わせます）"
+      return 1
+    fi
+  done <<< "$pending"
+  echo "[INFO] ボリュームの所有者を合わせました"
+}
+owner_fail_hint() { # $1 = いまの状態
+  echo ""
+  echo "❌ 「ボリュームの所有者の移行（root → uid ${NCM_APP_UID:-10001}）」で止まりました"
+  echo "   いまの状態: $1"
+  echo "   確かめ方: sudo podman volume ls / sudo podman volume inspect -f '{{.Mountpoint}}' ${OWNER_PROJECT:-$PROJECT_NAME}_config_repo（ほかに ssh_data・terminal_logs）"
+  echo "             ディスクの空き・読み取り専用でないか（df -h / mount）"
+  echo "   原因を直したら、もう一度実行してください（済んだボリュームは飛ばします）: bash $INSTALL_DIR/scripts/setup.sh"
+  echo "   前の版へ戻すときは: docs/operations.md「前の版へ戻す」（所有者を root へ戻す手順があります）"
+}
+# 外部への接続で追加で信頼する CA（certs-outbound/。コンテナへ読み取り専用で渡す）を、root 以外で動くアプリが読めるようにする（#38）
+#   CA の証明書は秘密ではないので、ほかの人が読めない .pem・.crt には読む権限を足す。秘密鍵らしいもの（PRIVATE KEY を含む）は変えずに知らせる
+outbound_ca_readable() {
+  local d="$INSTALL_DIR/certs-outbound" f mode
+  sudo test -d "$d" || return 0
+  mode=$(sudo stat -c %a "$d" 2>/dev/null || true)
+  if [[ "$mode" =~ ^[0-7]+$ ]] && [ $(( 8#$mode & 8#005 )) -ne 5 ]; then
+    if sudo chmod o+rx "$d"; then echo "[INFO] certs-outbound/ をアプリ（root 以外）がたどれるようにしました（権限 $mode → o+rx）"
+    else echo "[WARN] certs-outbound/ にたどる権限を付けられませんでした。手で直してください: sudo chmod o+rx $d"; fi
+  fi
+  while IFS= read -r -d '' f; do
+    mode=$(sudo stat -c %a "$f" 2>/dev/null || true)
+    [[ "$mode" =~ ^[0-7]+$ ]] || continue
+    [ $(( 8#$mode & 8#004 )) -eq 0 ] || continue
+    if sudo grep -q "PRIVATE KEY" "$f"; then
+      echo "[WARN] certs-outbound/$(basename "$f") はアプリ（root 以外）が読めませんが、秘密鍵を含むようなので権限を変えません。"
+      echo "       CA の証明書だけを置いてください（docs/configuration.md の OUTBOUND_CA_FILE）"
+      continue
+    fi
+    if sudo chmod o+r "$f"; then
+      echo "[INFO] certs-outbound/$(basename "$f") をアプリ（root 以外）が読めるようにしました（CA の証明書は秘密ではないため。権限 $mode → o+r）"
+    else
+      echo "[WARN] certs-outbound/$(basename "$f") に読む権限を付けられませんでした（アプリが読めず、外部への HTTPS の接続が失敗します）。"
+      echo "       手で直してください: sudo chmod o+r $f"
+    fi
+  done < <(sudo find "$d" -maxdepth 1 -type f \( -name '*.pem' -o -name '*.crt' \) -print0)
+  return 0
+}
 if [ "$FIRST_INSTALL" -eq 1 ] && sudo podman volume exists "${PROJECT_NAME}_postgres_data" 2>/dev/null; then
   echo ""
   echo "⚠ .env がありませんが、既存のデータベース（ボリューム ${PROJECT_NAME}_postgres_data）が残っています。"
@@ -580,9 +719,20 @@ done
 # ビルド（追加の CA の build-ca/ への配置・OS_UPGRADE・プロキシの引き継ぎ・出力の伏せ字）は scripts/lib/compose.sh（import_cert.sh・restore.sh と共通）
 # 出力は伏せ字のフィルタに通す（終了コードは podman-compose のもの。pipefail）
 compose_build || { rc=$?; px fail_hint "コンテナのビルド"; compose_fail_hint "コンテナのビルド" "ビルドの前と同じ（動いているコンテナはそのまま）"; exit "$rc"; }
+# アプリ（backend・worker・beat）は root 以外（uid 10001）で動く（#38）。作り直す前に、既存のボリュームの所有者を合わせる。
+# 失敗したら作り直さずに止める（root の持ち物のまま新しいコンテナを動かさない）
+outbound_ca_readable
+migrate_owner || exit 1
 # 起動には渡さない（podman は既定で、起動したプロセスのプロキシの環境変数をコンテナにも渡すため。認証情報が
 # podman inspect に残り、内向きの通信までプロキシへ向かう）。アプリは .env の OUTBOUND_PROXY だけを使う
 compose_up || { rc=$?; compose_fail_hint "コンテナの作り直し（up -d --force-recreate）" "イメージは新しくなったが、コンテナの一部が古いまま、または止まっている可能性があります"; exit "$rc"; }
+# 初回の起動で新しく作られたボリュームも確かめる（新しいボリュームは、イメージの置き場所の所有者＝ uid 10001 を引き継ぐはずだが、
+# そうならない環境でも動くように。合わせたときは、止めたアプリのコンテナをもう一度作り直す）
+OWNER_STOPPED=0
+migrate_owner || exit 1
+if [ "$OWNER_STOPPED" -eq 1 ]; then
+  compose_up || { rc=$?; compose_fail_hint "コンテナの作り直し（所有者を合わせたあと）" "アプリのコンテナが止まっている可能性があります"; exit "$rc"; }
+fi
 # 取り直し・作り直しで使われなくなった古いイメージ（名前の無いもの）を消す（ディスクの圧迫を防ぐ）
 sudo podman image prune -f >/dev/null 2>&1 || true
 
@@ -688,14 +838,67 @@ if [ "$READY" -ne 1 ]; then
 fi
 
 # =========================
+# アプリが置き場所に書き込めるか（#38。uid 10001 で動くので、所有者が合っていないと収集・記録の保存がすべて失敗する）
+# =========================
+# 所有者は、既存のコンテナの label のプロジェクト名から決めたボリュームに合わせている（migrate_owner）。それでも合わせられなかった
+# （ボリュームの名前の決め方がさらに違う・ホストから手で置いたファイルなど）ときに備え、コンテナの中から確かめる（書けなければ止める）。
+# 起動の確認（画面の応答）が通ったのに backend・worker のコンテナが見つからないときも止める（プロジェクト名のずれなどで、
+# このスクリプトがコンテナを探せていない＝確かめられていない）
+APP_DIRS="/app/configs /data/ssh /data/terminal-logs"
+for svc in backend worker; do
+  # podman ps の一時的な失敗に備えて、見つからなければ 2 秒おいて 3 回まで探し直す
+  ct=""
+  for _try in 1 2 3; do
+    ct=$(find_app_ct "$svc")
+    [ -z "$ct" ] || break
+    [ "$_try" -eq 3 ] || sleep 2
+  done
+  if [ -z "$ct" ] && [ -n "$(find_app_ct -a "$svc")" ]; then
+    # コンテナはあるが動いていない（起動直後に落ちて再起動を待っている・止まっている）。書けるかの確認は飛ばし、
+    # このあとの自己診断（worker・beat のログを付けて止める）に任せる
+    echo "[WARN] $svc のコンテナが動いていません（再起動中・停止）。置き場所に書き込めるかの確認は飛ばします（このあとの自己診断で確かめます）"
+    continue
+  fi
+  if [ -z "$ct" ]; then
+    echo ""
+    echo "❌ 画面は応答していますが、$svc のコンテナが見つかりません（止まっているものも含めて。置き場所に書き込めるか・root 以外で動いているかを確かめられません）"
+    echo "   原因の候補: コンテナの label（com.docker.compose.project・com.docker.compose.project.working_dir）が、この設置場所（$INSTALL_DIR、"
+    echo "              プロジェクト名 $PROJECT_NAME）と違う（COMPOSE_PROJECT_NAME や compose の name: を使っている、別の場所から起動した など）"
+    echo "   確かめ方: sudo podman ps -a --format '{{.Names}} {{.Labels}}' | grep $svc"
+    echo "   直し方: COMPOSE_PROJECT_NAME・compose の name: を使わずに、cd $INSTALL_DIR で起動し直してから、もう一度実行してください: bash $INSTALL_DIR/scripts/setup.sh"
+    exit 1
+  fi
+  wrc=0
+  # shellcheck disable=SC2016  # $d はコンテナの中のシェルで展開する
+  sudo podman exec "$ct" sh -c 'for d in "$@"; do test -w "$d" || exit 1; done' _ $APP_DIRS >/dev/null 2>&1 || wrc=$?
+  [ "$wrc" -ne 0 ] || continue
+  if [ "$wrc" -ne 1 ]; then
+    echo "[WARN] $svc のコンテナで、置き場所に書き込めるかを確かめられませんでした（podman exec の終了コード $wrc）"; continue
+  fi
+  echo ""
+  echo "❌ $svc のコンテナ（uid ${NCM_APP_UID:-10001}）から、コンフィグ履歴・known_hosts・ターミナルの記録の置き場所（$APP_DIRS）のどれかに書き込めません"
+  echo "   アプリ（画面）は動いていますが、このままでは、収集したコンフィグの保存・ターミナルの記録・ホスト鍵の登録がすべて失敗します"
+  echo "   原因の候補: ボリュームの名前が、このスクリプトが見た名前（${OWNER_PROJECT:-$PROJECT_NAME}_config_repo など）と違うため、所有者を合わせられていない"
+  echo "              （設置場所の名前に大文字・記号がある、COMPOSE_PROJECT_NAME や compose の name: を使っている など）"
+  echo "   確かめ方: sudo podman inspect $ct --format '{{range .Mounts}}{{.Name}} {{.Destination}}{{println}}{{end}}'   （使っているボリュームの名前）"
+  echo "             sudo podman volume ls"
+  echo "   直し方: アプリのコンテナを止め、上で分かったボリュームごとに所有者を合わせてから、もう一度実行してください"
+  echo "     cd $INSTALL_DIR && sudo podman-compose -f $COMPOSE_FILE stop backend worker beat"
+  echo "     mp=\$(sudo podman volume inspect -f '{{.Mountpoint}}' <ボリュームの名前>) && sudo chown -R -h ${NCM_APP_UID:-10001}:${NCM_APP_GID:-10001} \"\$mp\""
+  echo "     bash $INSTALL_DIR/scripts/setup.sh"
+  echo "   前の版へ戻すときは: docs/operations.md「前の版へ戻す」"
+  exit 1
+done
+
+# =========================
 # 動作確認（収集などのバックグラウンド処理が実際に動くか）
 # =========================
 # API が応答していても、worker が Redis に接続できない・スケジューラーが起動していない状態では収集が動かない
 # （依存パッケージの更新で実際に起きた）。タスクを登録して worker が実行するか、スケジューラーからの
 # 定期実行が届くかまで確かめる。
 echo "[INFO] Checking background workers (worker / scheduler)..."
-# compose のサービス名のラベルでコンテナを探す（scripts/backup.sh と同じ方法）
-BACKEND_CT=$(sudo podman ps -q --filter "label=com.docker.compose.service=backend" | head -1 || true)
+# compose のサービスと設置場所のラベルでコンテナを探す（find_app_ct。ほかの設置場所のコンテナは使わない）
+BACKEND_CT=$(find_app_ct backend)   # 見つからないのは、上で「動いていません」と WARN にしたときだけ
 SELFCHECK_DONE=0
 if [ -z "$BACKEND_CT" ]; then
   echo "[WARN] backend のコンテナが見つからないため、動作確認（自己診断）を省略しました"
@@ -716,6 +919,25 @@ elif ! sudo podman exec "$BACKEND_CT" python -m app.tools.selfcheck 2>&1 | sed '
   exit 1
 else
   SELFCHECK_DONE=1
+fi
+
+# backend・worker・beat が root 以外で動いているか（#38。止めはしない。root なら直し方を知らせる）
+APP_UID="${NCM_APP_UID:-10001}"
+UID_OK=() UID_NG=()
+for svc in backend worker beat; do
+  ct=$(find_app_ct "$svc")
+  ct_uid=""
+  [ -z "$ct" ] || ct_uid=$(sudo podman exec "$ct" id -u 2>/dev/null | tr -d '\r' || true)
+  if [ -z "$ct_uid" ]; then UID_NG+=("$svc（確かめられません）")
+  elif [ "$ct_uid" = "0" ]; then UID_NG+=("$svc（root で動いています）")
+  else UID_OK+=("$svc（uid $ct_uid）"); fi
+done
+if [ ${#UID_NG[@]} -eq 0 ]; then
+  echo "[INFO] アプリのコンテナは root 以外で動いています: ${UID_OK[*]}"
+else
+  echo "[WARN] アプリのコンテナが root 以外（uid $APP_UID）で動いていることを確かめられませんでした: ${UID_NG[*]}"
+  echo "       確かめ方: sudo podman ps -a / sudo podman exec <コンテナ> id（画面の「システム状態」の「通信の設定の注意」にも出ます）"
+  echo "       イメージが古いままなら、もう一度実行してください: bash $INSTALL_DIR/scripts/setup.sh"
 fi
 
 # 証明書を置いているのに HTTPS で応答しないとき（証明書を読み込めないと、frontend は画面に入れなくならないよう HTTP で起動する）は知らせる

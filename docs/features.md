@@ -249,7 +249,7 @@ PAN-OS などログイン後のプロンプト表示やコマンド応答に時�
 - 統計は画面で集計しており、画面を離れる・「統計リセット」でリセットされます（記録と通知は「常時監視」で行います）
 - PING は**サーバーから**送信します。踏み台の先にある機器など、サーバーから直接届かない宛先は「応答なし」になります
 - 画面からは登録済みの対象しか指定できません（任意のアドレスへの PING にサーバーを使わせないため、アドレスはサーバー側で引き当てます）
-- ICMP の送信には backend・worker コンテナに `NET_RAW` 権限と `net.ipv4.ping_group_range` の設定が必要です（docker-compose に設定済み）
+- ICMP の送信には、backend・worker コンテナの `net.ipv4.ping_group_range` の設定（動かしている gid を含む範囲）が必要です（docker-compose に設定済み）。本番の構成は root 以外（gid 10001）・ケーパビリティなしで動くので、非特権の ICMP ソケットで送ります（`NET_RAW` は使いません。開発用の構成は root と `NET_RAW` のまま。[「コンテナの権限」](security.md#コンテナの権限)）
 - `.env` の `PING_TIMEOUT`（1回の応答待ち、既定 1 秒）・`PING_MAX_TARGETS`（同時に監視できる対象数、既定 300）で調整できます
 - 利用は閲覧者以上、IP の追加・編集・削除はオペレーター以上。追加・変更・削除は監査ログに残ります
 - 監視を動かしている間は、無操作でもログアウトしません（[「ユーザーと権限」の「無操作でのログアウト」](security.md#ユーザーと権限rbac)。画面の下にも表示します）。止めると、そこから数え始めます
@@ -783,6 +783,7 @@ running-config を変えても startup-config に保存（`write memory` / `copy
   sudo podman cp git_export_key netconfig-manager_worker_1:/data/ssh/git_export_key   # コンテナ名は podman ps で確認
   sudo podman exec netconfig-manager_worker_1 chmod 600 /data/ssh/git_export_key
   ```
+  v1.73.0 から worker は uid 10001 で動き、ssh はほかの人の持ち物・ほかの人が読める鍵を使いません。ボリュームにファイルを置いたら（`sudo podman cp` でも、ホストからボリュームの場所に直接でも）、所有者を uid 10001 に合わせてください。`podman cp` で置いたファイルの所有者は podman の版によって違う可能性があり、確かめていません。合わせ方: ホスト側で `sudo chown 10001:10001 "$(sudo podman volume inspect -f '{{.Mountpoint}}' <ボリュームの名前>)/<ファイル>"`、または `setup.sh` の再実行（所有者の違うものが残っていれば、アプリのコンテナを短く止めて合わせ直します）。上の `podman exec … chmod 600` は、所有者を合わせたあとに実行してください
   相手のホスト鍵は初回の接続で `/data/ssh/git_known_hosts` に記録し、以後は変わったら接続しません
 - **平文（`http://`）の URL**: トークンとコンフィグが暗号化されずに流れるため、使わないでください（`https://` か SSH）。動きは止めませんが、「システム状態」の「通信の設定の注意」に注意を出します
 - **結果**: 「システム状態」の「外部 Git への push」に最後の結果を表示します。失敗は「システムの異常」として通知し、アクティビティにも残します（同じ失敗が続く間は繰り返しません）。成功するとアクティビティに「外部 Git への push」を残します

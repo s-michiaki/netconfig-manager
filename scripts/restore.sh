@@ -25,7 +25,7 @@
 #   2. 今の .env と証明書の控えを /root/netconfig-manager-backup/ に取る（取れなければここで止める）
 #   3. アプリのコンテナ（backend / worker / beat / frontend）を止める（db と redis は動かしたまま）
 #   4. DB を作り直してダンプを流し込む（Redis の rotate_key の最後の結果も消す。戻したデータには当てはまらないため）
-#   5. コンフィグ履歴・known_hosts・ターミナルの記録のボリュームを中身ごと入れ替える
+#   5. コンフィグ履歴・known_hosts・ターミナルの記録のボリュームを中身ごと入れ替え、所有者をアプリの利用者（uid 10001）にそろえる
 #   6. 証明書（certs/ の server.crt・server.key・ca.crt だけ）を戻す
 #   7. .env の DEVICE_ENCRYPTION_KEY・DEVICE_ENCRYPTION_KEY_OLD（暗号鍵の入れ替えの途中の古い鍵）がバックアップと違えば、
 #      .env を戻す（違う鍵では機器のパスワードを復号できないため。入れ替えの途中で取ったバックアップには、古い鍵で
@@ -57,6 +57,9 @@ COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.prod.yml}"
 ENV_BACKUP_DIR="${ENV_BACKUP_DIR:-/root/netconfig-manager-backup}"
 RESTORE_WORK_DIR="${RESTORE_WORK_DIR:-/var/tmp}"
 APP_SERVICES=(frontend beat worker backend)
+# アプリ（backend・worker・beat）を動かす利用者（backend/Dockerfile の USER。lib/compose.sh の値。lib が無ければ同じ値）
+APP_UID="${NCM_APP_UID:-10001}"
+APP_GID="${NCM_APP_GID:-10001}"
 # バックアップ（backup.sh が作るもの。以前の版も同じ）に入っているファイル
 KNOWN_FILES="manifest.txt db.dump configs.tar ssh.tar terminal-logs.tar env certs.tar"
 # 証明書の書庫から戻すもの（import_cert.sh が置くもの）と、そのファイルの権限
@@ -521,6 +524,20 @@ STAGE="DB のダンプの確認"
 $CONTAINER_CMD exec -i "$DB" pg_restore -l < "$X/db.dump" >/dev/null \
   || die "DB のダンプを読めません（壊れているか、PostgreSQL の版が合いません）。復元を中止します（データは変えていません）"
 
+# ボリュームの場所（5. で中身を消して入れ替え、chown -R する）の形を、何かを変える前に確かめる（scripts/lib/compose.sh の
+# ncm_volume_dir_ok。…/volumes/<ボリューム名>/_data の形の実在するディレクトリだけ）。無いボリュームは 5. で飛ばす
+STAGE="ボリュームの場所の確認"
+declare -F ncm_volume_dir_ok >/dev/null \
+  || die "scripts/lib/compose.sh を読めません（ボリュームの場所を確かめられないため、復元を中止します。何も変えていません）"
+for pair in "config_repo configs.tar" "ssh_data ssh.tar" "terminal_logs terminal-logs.tar"; do
+  read -r v t <<<"$pair"
+  [ -f "$X/$t" ] || continue
+  mp=$($CONTAINER_CMD volume inspect -f '{{.Mountpoint}}' "${PROJECT_NAME}_$v" 2>/dev/null) || continue
+  [ -n "$mp" ] || continue
+  ncm_volume_dir_ok "${PROJECT_NAME}_$v" "$mp" \
+    || die "ボリューム ${PROJECT_NAME}_$v の場所が想定の形ではないため、復元を中止します（何も変えていません）"
+done
+
 # ---------------------------------------------------------------- 2. 今の .env と証明書の控え
 STAGE="今の .env と証明書の控え"
 TS=$(date +%Y%m%d-%H%M%S)
@@ -588,11 +605,18 @@ restore_volume() {  # $1=ボリューム名の後半 $2=tar
   [ -f "$X/$2" ] || return 0
   local vol="${PROJECT_NAME}_$1" mp
   mp=$($CONTAINER_CMD volume inspect -f '{{.Mountpoint}}' "$vol" 2>/dev/null) || { log "[WARN] ボリューム $vol がありません（スキップ）"; return 0; }
-  [ -n "$mp" ] && [ -d "$mp" ] || { log "[WARN] ボリューム $vol の場所が分かりません（スキップ）"; return 0; }
+  [ -n "$mp" ] || { log "[WARN] ボリューム $vol の場所が分かりません（スキップ）"; return 0; }
+  # 中身を消す（find -delete）・chown -R する前に、場所の形を確かめる（1. でも確かめてある。/ などを決して消さない）
+  ncm_volume_dir_ok "$vol" "$mp" || die "ボリューム $vol の場所が想定の形ではないため、入れ替えを中止します"
   log "[INFO] 復元: $vol"
   VOL_STATE="入れ替えの途中です（$vol が空か途中の可能性があります）"
   find "$mp" -mindepth 1 -delete
   tar -C "$mp" --numeric-owner -xf "$X/$2"
+  # 所有者は、アプリを動かす利用者（uid 10001。#38）にそろえる（root で動いていた版のバックアップは root の持ち物のため）。
+  # -h: リンクはリンク自体を変える（書庫の検査で、リンクは入っていないことを確かめてある）
+  VOL_STATE="中身は戻しましたが、所有者を合わせる途中です（$vol。もう一度復元するか、setup.sh を実行すると合わせます）"
+  chown -R -h "$APP_UID:$APP_GID" "$mp"
+  VOL_STATE="途中まで戻しました（$vol までは中身と所有者を戻しました。残りのボリュームは前の中身か、空か途中の可能性があります）"
 }
 restore_volume config_repo configs.tar
 restore_volume ssh_data ssh.tar

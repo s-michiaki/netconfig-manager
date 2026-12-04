@@ -6,6 +6,45 @@
 - 項目は「追加」「変更」「修正」「セキュリティ」「更新時の注意」（`.env` の新しい項目・マイグレーション・動きが変わる点）に分けて、コミットメッセージに書いてあることだけを書きます。更新時の注意の詳しい手順は、その節がある版は項目の下の「### …への更新で変わる点」、古い版のものは末尾の「旧版からの更新で変わる点」を参照してください。
 - 版を上げないコミット（依存の更新・テストの修正など）は、近い版の項目に添えます。記録は最初のコミット（2026-05-11）からの履歴と、`backend/app/main.py` の `version` の変遷から作っています。
 
+## v1.73.0（2026-12-04）
+
+- セキュリティ: backend・worker・beat を root 以外の専用の利用者（uid・gid 10001。名前は `netconfig`）で動かす（GitHub Issue #38）。本番の構成（`docker-compose.prod.yml`）では、3 つのコンテナのケーパビリティをすべて外し（`cap_drop: [ALL]`）、権限を増やせなくする（`no-new-privileges:true`）。db・redis・frontend は公式のイメージの動かし方のまま、`no-new-privileges` だけを付ける
+- 変更: Ping監視は、本番では非特権の ICMP ソケット（`net.ipv4.ping_group_range`）で送る。backend・worker の `NET_RAW` を外した（root 以外の利用者には、`cap_add` しても効かないため）。開発用の `docker-compose.yml` は今までどおり root と `NET_RAW`
+- 変更: `setup.sh` は、ビルドのあと・作り直しの前に、コンフィグ履歴・known_hosts・ターミナルの記録のボリュームの所有者を uid 10001 に合わせる（合わせる間はアプリのコンテナを止める。合っていれば確かめるだけ。失敗したら作り直さずに止まる）。`certs-outbound/` の CA の証明書には、ほかの人の読む権限を付ける（秘密鍵らしいものは変えずに警告）。最後に、3 つのコンテナが root 以外で動いているかを確かめる
+- 修正: Ping の設定（compose の `sysctls`。`net.ipv4.ping_group_range`）の書き方を一覧の形（`KEY=値`）に変えた（本番・開発用とも）。podman-compose 1.0.6（Ubuntu 24.04 の標準の版など）は辞書の形を値の無い `--sysctl KEY` で渡し、podman はそれを受け付けない。1.1 以降はどちらの形でも渡る。非特権の ICMP に必須になったので直した
+- 変更: `setup.sh`・`restore.sh` は、ボリュームの場所（`podman volume inspect`）が `…/volumes/<ボリューム名>/_data` の形の実在するディレクトリのときだけ、所有者を変える・中身を入れ替える（それ以外は何も変えずに止まる）。`setup.sh` は、ボリュームの名前を既存のコンテナの label のプロジェクト名から決める（設置場所の名前と違えば警告）。起動のあと、backend・worker のコンテナを探し（設置場所の label → プロジェクト名の label の順）、見つからなければ、または 3 つの置き場所に書き込めなければ、原因の候補と直し方を出して異常終了する
+- 変更: `restore.sh` は、戻したボリュームの所有者を uid 10001 に合わせる（以前の版のバックアップ＝ root の持ち物も戻せる）
+- 追加: 「システム状態」の「通信の設定の注意」に、backend のコンテナが root で動いているときの注意（通知はしない）。CI に backend のイメージのジョブ（uid・書き込める場所・ケーパビリティなしでの Ping を確かめる）
+- 見送り: beat に `SECRET_KEY`・`DEVICE_ENCRYPTION_KEY` を渡さないこと（同じ設定を読み、起動時に必須のため。[「コンテナの権限」](docs/security.md#コンテナの権限)）
+- 更新時の注意: DB の変更・`.env` の新しい項目は無し（`.env` は変えない）。**更新の前にバックアップを取ってください**（`sudo bash scripts/backup.sh`）。更新は今までどおり `setup.sh` で行え、**ボリュームの所有者を root から uid 10001 に移します**（初回だけ。その間アプリのコンテナが止まる）。**前の版へ戻すときは、先に所有者を root に戻す手順が要ります**（root で動く版の Git が、ほかの利用者の持ち物のリポジトリを扱わないため）。実機で確かめる点と戻し方は、下の節にまとめます
+
+### v1.73.0 への更新で変わる点（アプリを root 以外で動かす）
+
+この版から、backend・worker・beat は uid・gid 10001 で動きます（[「コンテナの権限」](docs/security.md#コンテナの権限)）。DB の変更・`.env` の新しい項目は無く、`.env` は変わりません。
+
+1. **更新の前にバックアップを取ります**: `sudo bash /opt/netconfig-manager/scripts/backup.sh`（`--list` で確かめる）。戻すことになったときのためです
+2. **更新**: 今までどおり `bash /opt/netconfig-manager/scripts/setup.sh`。ビルドのあとに次を行います
+   - `[INFO] ボリュームの所有者を、アプリを動かす利用者（uid 10001・gid 10001）に合わせます` と出たら、アプリのコンテナ（backend・worker・beat）を止め、`config_repo`・`ssh_data`・`terminal_logs` の中身の所有者を `chown -R` で合わせます（DB・Redis・画面は止めません。コンフィグ履歴の量によっては数十秒かかります）。2 回目からは確かめるだけです
+   - `certs-outbound/` の CA の証明書が root だけが読める権限なら、ほかの人の読む権限を付けます（CA の証明書は秘密ではありません）
+   - 作り直したあと、`[INFO] アプリのコンテナは root 以外で動いています: backend（uid 10001） worker（uid 10001） beat（uid 10001）` と出ます
+3. **失敗したとき**:
+   - `❌ 画面は応答していますが、backend のコンテナが見つかりません（止まっているものも含めて…）` と出たとき: コンテナの label（`com.docker.compose.project`・`com.docker.compose.project.working_dir`）がこの設置場所と違います（`COMPOSE_PROJECT_NAME`・compose の `name:` を使っている、別の場所から起動した など）。`sudo podman ps -a --format '{{.Names}} {{.Labels}}'` で label を確かめ、`COMPOSE_PROJECT_NAME`・`name:` を使わずに設置場所で起動し直してから、もう一度 `setup.sh` を実行してください（コンテナが止まっている＝再起動を待っているだけなら、この表示ではなく WARN で続き、このあとの自己診断が worker・beat のログ付きで止めます）
+   - `❌ backend のコンテナ（uid 10001）から、…置き場所…に書き込めません` と出たとき: ボリュームの所有者を合わせられていません（アプリ（画面）は動いていますが、収集の保存は失敗します）。表示された手順（`podman inspect` で使っているボリュームを調べ、アプリのコンテナを止めて `chown -R -h 10001:10001`）で直し、もう一度 `setup.sh` を実行してください
+   - 所有者を合わせられないと、作り直さずに `「ボリュームの所有者の移行（root → uid 10001）」で止まりました` と表示して止まります（アプリのコンテナは止めたまま。データは消していません）。原因（ディスクの空き・読み取り専用など）を直して、もう一度 `setup.sh` を実行すれば続きから合わせます。すぐに動かしたいときは、下の「戻し方」の手順 3・4 で前の版を動かせます
+4. **動きが変わる点**:
+   - `sudo podman exec <コンテナ> …` は uid 10001 で動きます（`rotate_key`・`encrypt_recordings`・`api_list`・`selfcheck` などは今までどおり使えます）。ボリュームにファイルを置いたら（`sudo podman cp` でも、ホストからボリュームの場所に直接でも）、所有者を uid 10001 に合わせてください。`podman cp` で置いたファイルの所有者は podman の版によって違う可能性があり、確かめていません。合わせ方: ホスト側で `sudo chown 10001:10001 "$(sudo podman volume inspect -f '{{.Mountpoint}}' <ボリュームの名前>)/<ファイル>"`、または `setup.sh` の再実行（所有者の違うものが残っていれば、アプリのコンテナを短く止めて合わせ直します）
+   - Ping監視は非特権の ICMP ソケットで送ります（今までは root ＋ `NET_RAW` の特権のソケット。届く・届かないの結果は同じはずですが、実機で確かめてください）
+   - 開発用の `docker-compose.yml` で起動した backend は root のままなので、「システム状態」の「通信の設定の注意」に注意が出ます
+5. **戻し方**: [「前の版へ戻す」](docs/operations.md#前の版へ戻す)。`setup.sh` は `git pull` するので前のコミットでは使えません。アプリのコンテナを止め、3 つのボリュームの所有者を `chown -R -h 0:0` で root に戻してから、前のコミットを取り出して `podman-compose build`・`up -d --force-recreate` を手で行います（**所有者を戻さないと、root で動く前の版の Git が「dubious ownership」でリポジトリを扱わず、収集の保存も、履歴・差分の表示（log・diff・rev-list）も失敗します**）。ボリュームの名前は設置場所によって違うことがあるので、`sudo podman volume ls` で確かめてください。v1.73.0 には DB の変更が無いので、DB はそのまま使えます
+6. **実機で確かめる点**（この版は、コンテナを動かせない環境でテストしています。更新のあと、順に確かめてください）
+   - `sudo podman exec <backend・worker・beat のコンテナ> id` が `uid=10001(netconfig) gid=10001(netconfig)`
+   - `sudo podman inspect <backend のコンテナ> --format '{{.EffectiveCaps}}'` が空（`[]`）。`--format '{{.HostConfig.SecurityOpt}}'` に `no-new-privileges`
+   - 画面の「システム状態」がすべて正常（「通信の設定の注意」に root の注意が出ない）。収集（手動の 1 台・スケジュール）が成功し、コンフィグの履歴が増える。ターミナルの接続と記録の再生ができる。外部 Git の書き出しを使っていれば push が成功する
+   - `sudo podman exec <backend・worker のコンテナ> cat /proc/sys/net/ipv4/ping_group_range` が `0` と `2147483647`（タブ区切り）。Ping監視で、応答のある機器に応答時間が出る（backend・worker のログに「非特権 ソケットで ICMP を送信します」）
+   - `sudo bash scripts/backup.sh` が成功し、`restore.sh` で戻せる（試すときは、検証用のサーバーで）
+   - db・redis・frontend が `no-new-privileges` を付けても起動している（`sudo podman ps`）。HTTPS の画面が開く
+   - サーバーを再起動しても、すべてのコンテナが起動する
+
 ## v1.72.0（2026-12-04、0e0507d）
 
 - 追加: 閲覧者には、コンフィグの中のログインのパスワードとそのハッシュを伏せて見せる（GitHub Issue #8）。世代管理の表示・保存・差分・別の機器との比較、まとめて保存（ZIP）、コンフィグ検索と CSV（過去の世代を含む）、保存し忘れの差分、コンプライアンスの違反箇所、アクティビティの違反の記録が対象。キーワードと利用者名は残し、値（種類番号を含む）を `<伏せ字>` に置き換える。機種ごとの規則と、機種が分からないときの共通の規則を持つ

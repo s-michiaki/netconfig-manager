@@ -64,7 +64,7 @@ Netmiko のドライバーがあり、コンフィグを取得するコマンド
 | [docs/configuration.md](docs/configuration.md) | `.env` の環境変数と、外部への接続の設定 | 環境変数設定・外部への接続（プロキシ・組織の CA） |
 | [docs/operations.md](docs/operations.md) | 日々の運用の手順 | バックアップと復元・システム状態・外部の監視システムから監視する（Prometheus 形式）・調査用のログをまとめる・暗号鍵の入れ替え |
 | [docs/features.md](docs/features.md) | 画面と機能の使い方・仕様 | 機器のグループ・機器の CSV 一括登録・認証情報プロファイル・構成図・コンプライアンスチェック・Ping監視・脆弱性とサポート期限・通知・ヘルプ・コマンド実行・外部 Git への push・アクティビティ・世代管理・収集時に無視する行 ほか |
-| [docs/security.md](docs/security.md) | 権限・監査・認証・セキュリティの対策 | 監査ログ・ユーザーと権限（RBAC）・API トークン・セキュリティ |
+| [docs/security.md](docs/security.md) | 権限・監査・認証・セキュリティの対策 | 監査ログ・ユーザーと権限（RBAC）・API トークン・セキュリティ・コンテナの権限 |
 | [docs/development.md](docs/development.md) | 開発者向けの情報 | 起動（開発）・テスト（依存パッケージの更新・Dependabot）・ディレクトリ構成 |
 | [CHANGELOG.md](CHANGELOG.md) | 版ごとの変更と、更新で変わる点 | 各版の追加・変更・修正・セキュリティ・更新時の注意 |
 

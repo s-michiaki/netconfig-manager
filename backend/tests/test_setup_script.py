@@ -22,6 +22,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 from test_os_scripts import ALMA, LIB, UBUNTU
 
 REPO = Path(__file__).resolve().parents[2]
@@ -63,13 +64,50 @@ case "$name" in
     fi ;;
   podman)
     case "$1" in
-      volume) [ "$2" = exists ] && [ -n "${FAKE_VOLUME_EXISTS:-}" ] && exit 0 || exit 1 ;;
-      ps) if [ "$2" = -q ]; then [ -n "${FAKE_NO_BACKEND:-}" ] || echo backendct; else echo "${FAKE_PS_NAME:-ncm_backend_1	Up}"; fi ;;
-      inspect) echo "${FAKE_PODMAN_MOUNTS:-}" ;;
+      volume)
+        # FAKE_VOLUME_ROOT の下のディレクトリ（ボリューム名）を、ボリュームとその場所として扱う
+        case "$2" in
+          ls) exit "${FAKE_VOLUME_LS_RC:-0}" ;;
+          exists) [ -n "${FAKE_VOLUME_EXISTS:-}" ] && exit 0
+                  [ -n "${FAKE_VOLUME_ROOT:-}" ] && [ -d "$FAKE_VOLUME_ROOT/$3" ] && exit 0; exit 1 ;;
+          inspect) [ -n "${FAKE_VOLUME_MP_SET:-}" ] && { echo "${FAKE_VOLUME_MP:-}"; exit 0; }   # 場所を差し替える（形の検査のテスト）
+                   [ -n "${FAKE_VOLUME_ROOT:-}" ] && [ -d "$FAKE_VOLUME_ROOT/${*: -1}" ] && { echo "$FAKE_VOLUME_ROOT/${*: -1}/_data"; exit 0; }
+                   exit 1 ;;
+        esac
+        exit 1 ;;
+      ps) if [ "$2" = -q ] || [ "$2" = -aq ]; then
+            svc=$(printf '%s\n' "$@" | sed -n 's/^label=com.docker.compose.service=//p' | head -1)
+            # アプリのコンテナの label: プロジェクト名は FAKE_CT_PROJECT（既定 netconfig-manager）、working_dir は FAKE_CT_WORKDIR
+            # （既定は導入先）。フィルタの値と比べ、違えば見つからない。FAKE_STOPPED_SERVICES のサービスは止まっている（-a でだけ出る）。
+            # FAKE_OLD_BACKEND: 同じ設置場所に、別のプロジェクト名（FAKE_OLD_PROJECT）の止まった backend（oldbackendct）が残っている
+            proj=$(printf '%s\n' "$@" | sed -n 's/^label=com.docker.compose.project=//p' | head -1)
+            wd=$(printf '%s\n' "$@" | sed -n 's/^label=com.docker.compose.project.working_dir=//p' | head -1)
+            [ -z "$proj" ] || [ "$proj" = "${FAKE_CT_PROJECT:-netconfig-manager}" ] || exit 0
+            [ -z "$wd" ] || [ "$wd" = "${FAKE_CT_WORKDIR:-}" ] || exit 0
+            if [ "${svc:-backend}" = backend ] && [ -n "${FAKE_NO_BACKEND:-}" ]; then exit 0; fi
+            if [[ " ${FAKE_STOPPED_SERVICES:-} " == *" ${svc:-backend} "* ]] && [ "$2" = -q ]; then exit 0; fi
+            echo "${svc:-backend}ct"
+            [ "$2" = -aq ] && [ "${svc:-backend}" = backend ] && [ -n "${FAKE_OLD_BACKEND:-}" ] && [ -n "$wd" ] && echo oldbackendct
+          else echo "${FAKE_PS_NAME:-ncm_backend_1	Up}"; fi
+          exit 0 ;;
+      inspect)
+        ct="${*: -1}"
+        if [[ "$*" == *com.docker.compose.project* ]]; then
+          if [ "$ct" = oldbackendct ]; then printf '%s\n' "${FAKE_OLD_PROJECT:-}"; else printf '%s\n' "${FAKE_CT_PROJECT:-netconfig-manager}"; fi
+        elif [[ "$*" == *State.Running* ]]; then
+          if [ "$ct" = oldbackendct ] || [[ " ${FAKE_STOPPED_SERVICES:-} " == *" ${ct%ct} "* ]]; then echo false; else echo true; fi
+        else echo "${FAKE_PODMAN_MOUNTS:-}"; fi ;;
       port) echo "${FAKE_PODMAN_PORT:-}" ;;
       image) [ "$2" = inspect ] && echo "2026-11-20T00:00:00Z" ;;
-      exec) [[ "$*" == *selfcheck* ]] && exit "${FAKE_SELFCHECK_RC:-0}" ;;
+      exec) [[ "$*" == *selfcheck* ]] && exit "${FAKE_SELFCHECK_RC:-0}"
+            [[ "$*" == *"test -w"* ]] && exit "${FAKE_WRITABLE_RC:-0}"
+            [ "${*: -2}" = "id -u" ] && echo "${FAKE_CT_UID:-10001}" ;;
     esac ;;
+  podman-compose)
+    # FAKE_UP_CREATES_VOLUMES: up で、アプリのボリュームを root の持ち物として作る（初回の起動で新しく作られる場合）
+    if [[ " $* " == *" up "* ]] && [ -n "${FAKE_UP_CREATES_VOLUMES:-}" ]; then
+      for v in config_repo ssh_data terminal_logs; do mkdir -p "$FAKE_VOLUME_ROOT/netconfig-manager_$v/_data"; done
+    fi ;;
   curl) [ -n "${FAKE_CURL_FAIL:-}" ] && exit 22; echo '{"status":"ok"}' ;;
   ufw) [ "$1" = status ] && cat "${FAKE_UFW_STATUS:-/dev/null}" ;;
   systemctl)
@@ -134,6 +172,32 @@ args=()
 while [ $# -gt 0 ]; do case "$1" in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac; done
 exec "$FAKE_REAL_INSTALL" "${args[@]}"
 """
+# 所有者の検査（-uid を含む find）と chown は偽物（root でなくても、テストの環境の所有者に左右されずに通すため）。
+#   ボリュームの所有者は、その中の .fake-owner（無ければ 0:0 ＝ root の持ち物）で表す。chown -R がそれを書き換える
+#   FAKE_CHOWN_NOOP: chown は成功するが所有者が変わらない（変えたあとの確認で止まること）。FAKE_FIND_RC: find の終了コード
+FIND = r"""#!/bin/bash
+if [[ " $* " == *" -uid "* ]]; then
+  printf 'find %s\n' "$*" >> "$FAKE_LOG"
+  owner=$(cat "$1/.fake-owner" 2>/dev/null || echo 0:0)
+  [ "$owner" = 10001:10001 ] || echo "$1/dev1/.git/objects/root-owned"
+  exit "${FAKE_FIND_RC:-0}"
+fi
+exec "$FAKE_REAL_FIND" "$@"
+"""
+CHOWN = r"""#!/bin/bash
+printf 'chown %s\n' "$*" >> "$FAKE_LOG"
+IFS='|' read -ra pats <<<"${FAKE_FAIL_ON:-}"
+for pat in "${pats[@]}"; do
+  if [ -n "$pat" ] && [[ "chown $*" == *"$pat"* ]]; then echo "fake chown: 失敗させました" >&2; exit 1; fi
+done
+case "${*: -1}" in "$FAKE_ROOT"/*) ;; *) printf 'VIOLATION chown %s\n' "$*" >> "$FAKE_LOG"; exit 99 ;; esac   # 一時ディレクトリの外には触れない
+[ -n "${FAKE_CHOWN_NOOP:-}" ] || printf '%s' "${*: -2:1}" > "${*: -1}/.fake-owner"
+"""
+# chmod: FAKE_CHMOD_FAIL を設定すると、certs-outbound/ の中への chmod だけを失敗させる（ほかは本物）
+CHMOD = r"""#!/bin/bash
+if [ -n "${FAKE_CHMOD_FAIL:-}" ] && [[ "$*" == *certs-outbound* ]]; then printf 'chmod %s\n' "$*" >> "$FAKE_LOG"; exit 1; fi
+exec "$FAKE_REAL_CHMOD" "$@"
+"""
 RM = r"""#!/bin/bash
 printf 'rm %s\n' "$*" >> "$FAKE_LOG"
 exec "$FAKE_REAL_RM" "$@"
@@ -158,7 +222,7 @@ OLD_ENV = ("POSTGRES_PASSWORD=pgpass\nSECRET_KEY=secretkey\nDEVICE_ENCRYPTION_KE
            "HTTP_PORT=80\nHTTPS_PORT=443\nPUBLIC_URL=http://192.0.2.10\n")
 # 破壊的な操作（通常の導入・更新では呼ばれない）
 DESTRUCTIVE = [r"\brm\b.* -[a-zA-Z]*[rR]", r"system prune", r"volume (rm|remove|prune)", r"\bdown\b.* (-v\b|--volumes)",
-               r"\bpodman (rm|rmi|kill|stop)\b", r"\bimage rm\b", r"\bnetwork (rm|prune)", r"\bpod rm\b",
+               r"\bpodman (rm|rmi|kill)\b", r"\bimage rm\b", r"\bnetwork (rm|prune)", r"\bpod rm\b",
                r"\bsystemctl (stop|disable|mask)\b.*podman-restart",
                r"\b(dnf|yum) (remove|autoremove|erase)\b", r"\bapt(-get)? (remove|purge|autoremove)\b",
                r"\brpm (-\w*e\w*|--erase)\b", r"\bdpkg (-r|-P|--remove|--purge)\b"]
@@ -206,6 +270,9 @@ class Box:
         stub(self.stubs / "sudo", SUDO)
         stub(self.stubs / "install", INSTALL)
         stub(self.stubs / "rm", RM)
+        stub(self.stubs / "find", FIND)
+        stub(self.stubs / "chown", CHOWN)
+        stub(self.stubs / "chmod", CHMOD)
         self.release_file = tmp / "os-release"
         self.release_file.write_text(ALMA if os_name == "alma" else UBUNTU)
         self.make_source()
@@ -241,10 +308,11 @@ class Box:
             HOME=str(self.tmp / "home"), TMPDIR=str(self.tmp / "tmp"), LC_ALL="C",
             FAKE_LOG=str(self.log), FAKE_ROOT=str(self.tmp), FAKE_INSTALLED=str(self.installed),
             FAKE_STUB_SRC=str(self.tmp / "stub-src"), FAKE_REPO_SRC=str(self.src),
-            FAKE_REAL_INSTALL=real_command("install"), FAKE_REAL_RM=real_command("rm"),
+            FAKE_REAL_INSTALL=real_command("install"), FAKE_REAL_RM=real_command("rm"), FAKE_REAL_FIND=real_command("find"),
+            FAKE_REAL_CHMOD=real_command("chmod"),
             NCM_OS_RELEASE_FILE=str(self.release_file), NCM_ENV_BACKUP_DIR=str(self.backup_dir),
             NCM_SYSTEMD_UNIT_DIR=str(self.units), NCM_SYSTEMD_DROPIN_DIR=str(self.dropin), NCM_LIBEXEC_DIR=str(self.libexec),
-            FAKE_RESTART_UNIT="1",
+            FAKE_RESTART_UNIT="1", FAKE_CT_WORKDIR=str(self.install),
         )
         base.update(extra)
         return {k: v for k, v in base.items() if v is not None}
@@ -316,6 +384,14 @@ def assert_safe(b):
         if c.startswith("rm "):
             assert (re.fullmatch(r"rm -f \S*/tmp/tmp\.\S+", c) or re.fullmatch(r"rm -f \S*/(backend|frontend)/build-ca/outbound-ca\.crt", c)
                     or re.fullmatch(r"rm -f -- \S*/rootbackup/env-\d{8}-\d{6}", c)), c
+    # コンテナを止めるのは、ボリュームの所有者を合わせる間のアプリのコンテナ（backend・worker・beat）だけ（#38）
+    for c in calls:
+        if re.search(r"\bpodman stop\b", c):
+            assert re.fullmatch(r"(sudo )?podman stop( (backendct|workerct|beatct))+", c), c
+    # chown は、ボリュームの場所（一時ディレクトリの中）を、アプリの利用者（10001）にするものだけ
+    for c in calls:
+        if c.startswith("chown ") or c.startswith("sudo chown "):
+            assert re.fullmatch(r"(sudo )?chown -R -h 10001:10001 \S*/volumes/[a-z0-9_-]+_(config_repo|ssh_data|terminal_logs)/_data", c), c
     # podman image prune -f（使われなくなった古いイメージ）以外の prune は呼ばない
     for c in calls:
         if "prune" in c:
@@ -1122,15 +1198,15 @@ def test_backup_on_calendar_is_read_with_sudo(box):
     assert_safe(box)
 
 
-def test_completion_says_selfcheck_was_skipped_without_backend(box):
-    """backend のコンテナが見つからず自己診断を飛ばしたときは「✅ 完了」と出さず、未実施と分かる形にする"""
+def test_missing_backend_container_after_start_is_an_error(box):
+    """画面は応答したのに backend のコンテナが見つからない（プロジェクト名のずれなど）ときは、確かめられないので異常終了する（#38）"""
     all_installed(box)
     box.env_file()
     r = box.run(FAKE_NO_BACKEND="1")
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert "✅ 完了" not in r.stdout
-    assert "⚠ 完了（自己診断は未実施" in r.stdout and "collect_logs.sh" in r.stdout
-    assert box.index("podman exec") == -1
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "❌ 画面は応答していますが、backend のコンテナが見つかりません" in r.stdout
+    assert "COMPOSE_PROJECT_NAME" in r.stdout and "✅ 完了" not in r.stdout
+    assert box.index("podman exec backendct") == -1 and box.count("podman exec") == 0
 
 
 def test_up_failure_shows_where_it_stopped_and_how_to_retry(box):
@@ -1346,3 +1422,413 @@ def test_https_required_hint(alma):
     (alma.install / "certs" / "server.crt").unlink()
     r = alma.run()
     assert r.returncode == 0 and "HTTPS_REQUIRED" not in r.stdout
+
+
+# ------------------------------------------------------------------ #38 アプリを root 以外で動かす（ボリュームの所有者の移行）
+APP_VOLUMES = ("config_repo", "ssh_data", "terminal_logs")
+
+
+def volumes(b, owner=None, project="netconfig-manager"):
+    """アプリのボリューム（FAKE_VOLUME_ROOT の下）を作る。owner が無ければ root の持ち物（以前の版のまま）"""
+    root = b.tmp / "volumes"
+    for v in APP_VOLUMES:
+        d = root / f"{project}_{v}" / "_data"
+        d.mkdir(parents=True, exist_ok=True)
+        if owner:
+            (d / ".fake-owner").write_text(owner)
+    return root
+
+
+def owners(root):
+    f = {v: root / f"netconfig-manager_{v}" / "_data" / ".fake-owner" for v in APP_VOLUMES}
+    return {v: p.read_text() if p.exists() else "0:0" for v, p in f.items()}
+
+
+def test_update_moves_volume_owner_before_recreating(box):
+    """root の持ち物のボリュームがある更新: ビルド → アプリのコンテナを止める → 所有者を 10001 に → 作り直す。2 回目は何もしない"""
+    all_installed(box)
+    env_file = box.env_file()
+    before = env_file.read_bytes()
+    root = volumes(box)
+    r = box.run(FAKE_VOLUME_ROOT=str(root))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert_safe(box)
+    assert env_file.read_bytes() == before  # .env は変えない
+    assert owners(root) == dict.fromkeys(APP_VOLUMES, "10001:10001")
+    build = box.index("podman-compose -f docker-compose.prod.yml build")
+    stop = box.index("podman stop backendct workerct beatct")
+    chowns = [i for i, c in enumerate(box.calls()) if c.startswith("chown -R -h 10001:10001 ")]
+    up = box.index("podman-compose -f docker-compose.prod.yml up -d --force-recreate")
+    assert len(chowns) == 3 and 0 <= build < stop < min(chowns) and max(chowns) < up
+    assert box.count("podman-compose -f docker-compose.prod.yml up") == 1  # 作り直しは 1 回だけ
+    assert "ボリュームの所有者を、アプリを動かす利用者（uid 10001・gid 10001）に合わせます" in r.stdout
+    assert "[INFO] アプリのコンテナは root 以外で動いています: backend（uid 10001） worker（uid 10001） beat（uid 10001）" in r.stdout
+    assert "✅ 完了" in r.stdout
+    # もう一度（移行済み）: 止めない・変えない
+    box.log.write_text("")
+    r = box.run(FAKE_VOLUME_ROOT=str(root))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert box.count("podman stop") == 0 and box.count("chown") == 0 and box.count("sudo chown") == 0
+    assert box.count("find ") == 6  # 確かめるだけ（作り直しの前と後で 3 つずつ）
+    assert "所有者を、アプリを動かす利用者" not in r.stdout
+    assert_safe(box)
+
+
+def test_update_with_only_some_volumes_left_root_owned(alma):
+    """途中まで済んでいる（前の実行が途中で止まった）: 残りだけを合わせる"""
+    all_installed(alma)
+    alma.env_file()
+    root = volumes(alma)
+    (root / "netconfig-manager_config_repo" / "_data" / ".fake-owner").write_text("10001:10001")
+    r = alma.run(FAKE_VOLUME_ROOT=str(root))
+    assert r.returncode == 0, r.stdout + r.stderr
+    chowned = [c.split()[-1].split("/")[-2] for c in alma.calls() if c.startswith("chown ")]
+    assert sorted(chowned) == ["netconfig-manager_ssh_data", "netconfig-manager_terminal_logs"]
+    assert owners(root) == dict.fromkeys(APP_VOLUMES, "10001:10001")
+    assert_safe(alma)
+
+
+@pytest.mark.parametrize("fail,stopped", [
+    ({"FAKE_FAIL_ON": "chown -R -h 10001:10001"}, True),   # chown に失敗
+    ({"FAKE_CHOWN_NOOP": "1"}, True),                      # chown は成功したのに、合っていないものが残る
+    ({"FAKE_FIND_RC": "2"}, False),                        # 所有者を調べられない（何も変えない）
+    ({"FAKE_FAIL_ON": "podman stop"}, False),              # アプリのコンテナを止められない（所有者は変えない）
+])
+def test_owner_migration_failure_stops_without_recreating(box, fail, stopped):
+    """所有者の移行に失敗したら、作り直さずに止まり、いまの状態と再実行の方法を出す（中途半端なまま新しいコンテナを動かさない）"""
+    all_installed(box)
+    box.env_file()
+    root = volumes(box)
+    r = box.run(FAKE_VOLUME_ROOT=str(root), **fail)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert box.count("podman-compose -f docker-compose.prod.yml up") == 0
+    assert box.index("podman-compose -f docker-compose.prod.yml build") >= 0  # ビルドは済んでいる
+    assert "「ボリュームの所有者の移行（root → uid 10001）」で止まりました" in r.stdout
+    assert f"bash {box.install}/scripts/setup.sh" in r.stdout and "前の版へ戻す" in r.stdout
+    if stopped:
+        assert "アプリのコンテナ（backend・worker・beat）は止めたままです" in r.stdout
+    elif "FAKE_FIND_RC" in fail:
+        assert "何も変えていません" in r.stdout and box.count("podman stop") == 0
+    if not stopped:
+        assert box.count("chown") == 0
+    assert "✅ 完了" not in r.stdout
+    assert_safe(box)
+
+
+def test_first_install_checks_new_volumes_after_up(alma):
+    """初回（ボリュームが無い）: 作り直しの前は何もしない。起動で作られたボリュームが root の持ち物なら、合わせてからもう一度作り直す"""
+    alma.preinstall(*BASE_PKGS)
+    root = alma.tmp / "volumes"
+    root.mkdir()
+    r = alma.run(stdin="\n" * 8, FAKE_VOLUME_ROOT=str(root), FAKE_UP_CREATES_VOLUMES="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert_safe(alma)
+    ups = [i for i, c in enumerate(alma.calls()) if c.startswith("podman-compose -f docker-compose.prod.yml up")]
+    chowns = [i for i, c in enumerate(alma.calls()) if c.startswith("chown ")]
+    assert len(ups) == 2 and len(chowns) == 3 and ups[0] < min(chowns) and max(chowns) < ups[1]
+    assert owners(root) == dict.fromkeys(APP_VOLUMES, "10001:10001")
+
+
+def test_first_install_new_volumes_already_owned_are_left_alone(alma):
+    """起動で作られたボリュームが、イメージの置き場所の所有者（10001）を引き継いでいれば、止めも作り直しもしない"""
+    alma.preinstall(*BASE_PKGS)
+    root = alma.tmp / "volumes"
+    root.mkdir()
+    r = alma.run(stdin="\n" * 8, FAKE_VOLUME_ROOT=str(root))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert alma.count("podman-compose -f docker-compose.prod.yml up") == 1 and alma.count("chown") == 0
+    assert alma.count("podman stop") == 0
+
+
+def test_root_containers_are_reported(box):
+    """backend・worker・beat が root で動いていれば、止めずに知らせる（イメージが古い・compose を変えている）"""
+    all_installed(box)
+    box.env_file()
+    r = box.run(FAKE_CT_UID="0")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "[WARN] アプリのコンテナが root 以外（uid 10001）で動いていることを確かめられませんでした:" in r.stdout
+    assert "backend（root で動いています） worker（root で動いています） beat（root で動いています）" in r.stdout
+    assert_safe(box)
+
+
+def test_outbound_ca_is_made_readable_for_the_app(alma):
+    """certs-outbound/ の CA（root だけが読める）は、root 以外のアプリが読めるようにする。秘密鍵らしいものは変えずに知らせる"""
+    all_installed(alma)
+    alma.env_file()
+    d = alma.install / "certs-outbound"
+    d.mkdir()
+    d.chmod(0o700)
+    ca = d / "corp-ca.pem"
+    ca.write_text("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n")
+    ca.chmod(0o600)
+    key = d / "mistake.pem"
+    key.write_text("-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n")
+    key.chmod(0o600)
+    ok = d / "ok.crt"
+    ok.write_text("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n")
+    ok.chmod(0o644)
+    r = alma.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert d.stat().st_mode & 0o005 == 0o005
+    assert ca.stat().st_mode & 0o777 == 0o604 and key.stat().st_mode & 0o777 == 0o600 and ok.stat().st_mode & 0o777 == 0o644
+    assert "certs-outbound/corp-ca.pem をアプリ（root 以外）が読めるようにしました" in r.stdout
+    assert "certs-outbound/mistake.pem はアプリ（root 以外）が読めませんが、秘密鍵を含むようなので権限を変えません" in r.stdout
+    assert "ok.crt" not in r.stdout
+    assert_safe(alma)
+
+
+def test_compose_runs_app_as_non_root_without_capabilities():
+    """本番の構成: backend・worker・beat はケーパビリティを外し、権限を増やせない。NET_RAW は使わない（非特権の ICMP）。
+    Dockerfile は uid・gid 10001 の利用者で動かし、その番号は scripts/lib/compose.sh と同じ"""
+    prod = yaml.safe_load((REPO / "docker-compose.prod.yml").read_text(encoding="utf-8"))["services"]
+    for svc in ("backend", "worker", "beat"):
+        assert prod[svc]["cap_drop"] == ["ALL"], svc
+        assert "cap_add" not in prod[svc], svc
+        assert prod[svc]["security_opt"] == ["no-new-privileges:true"], svc
+        assert "user" not in prod[svc], svc  # イメージの USER（10001）のまま
+    for svc in ("backend", "worker"):
+        # gid 10001 を含む範囲。一覧（KEY=値）の形で書く（podman-compose 1.0.6 は辞書の形を値なしの --sysctl KEY で渡すため）
+        assert prod[svc]["sysctls"] == ["net.ipv4.ping_group_range=0 2147483647"], svc
+    for svc in ("db", "redis", "frontend"):  # 公式のイメージの動かし方のまま。権限を増やせなくするだけ
+        assert prod[svc]["security_opt"] == ["no-new-privileges:true"] and "cap_drop" not in prod[svc], svc
+    # 開発用は root のまま（./backend をマウントするため）
+    dev = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
+    for svc in ("backend", "worker", "beat"):
+        assert dev[svc]["user"] == "0:0", svc
+    for svc in ("backend", "worker"):
+        assert dev[svc]["sysctls"] == ["net.ipv4.ping_group_range=0 2147483647"], svc
+    docker = (REPO / "backend" / "Dockerfile").read_text(encoding="utf-8")
+    lib = (REPO / "scripts" / "lib" / "compose.sh").read_text(encoding="utf-8")
+    assert re.search(r"^USER 10001:10001$", docker, re.M) and docker.rstrip().splitlines()[-1].startswith("CMD")
+    assert docker.index("USER 10001:10001") > docker.index("apt-get upgrade")  # パッケージの更新は root のうちに
+    assert "useradd --uid 10001 --gid 10001" in docker and "chown 10001:10001 /app/configs /data/ssh /data/terminal-logs" in docker
+    assert "NCM_APP_UID=10001" in lib and "NCM_APP_GID=10001" in lib
+    vols = {v.split(":")[0] for svc in ("backend", "worker") for v in prod[svc]["volumes"] if not v.startswith(".")}
+    assert vols == set(APP_VOLUMES)  # 所有者を合わせるボリュームの一覧（lib の NCM_APP_VOLUMES）と同じ
+    assert re.search(r"^NCM_APP_VOLUMES=\(config_repo ssh_data terminal_logs\)", lib, re.M)
+
+
+@pytest.mark.parametrize("mp", ["/", "/etc", "", "volumes/netconfig-manager_config_repo/_data", "{root}/netconfig-manager_config_repo",
+                                "{root}/netconfig-manager_other/_data", "{root}/netconfig-manager_config_repo/_data/.."])
+def test_bad_volume_location_is_never_chowned(alma, mp):
+    """ボリュームの場所が想定の形（…/volumes/<名前>/_data の実在するディレクトリ）でなければ、止めず・chown せず・作り直さずに止まる"""
+    all_installed(alma)
+    alma.env_file()
+    root = volumes(alma)
+    r = alma.run(FAKE_VOLUME_ROOT=str(root), FAKE_VOLUME_MP_SET="1", FAKE_VOLUME_MP=mp.format(root=root))
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "想定の形ではないため、所有者・中身に触れません" in r.stdout + r.stderr
+    assert "何も変えていません" in r.stdout
+    assert alma.count("chown") == 0 and alma.count("sudo chown") == 0 and alma.count("podman stop") == 0
+    assert alma.count("podman-compose -f docker-compose.prod.yml up") == 0
+    assert_safe(alma)
+
+
+def test_stopped_app_containers_are_also_stopped_before_chown(alma):
+    """再起動を繰り返していて、ちょうど止まっているコンテナも拾って止める（podman ps -a）"""
+    all_installed(alma)
+    alma.env_file()
+    root = volumes(alma)
+    r = alma.run(FAKE_VOLUME_ROOT=str(root))
+    assert r.returncode == 0, r.stdout + r.stderr
+    for svc in ("backend", "worker", "beat"):
+        assert alma.index(f"podman ps -aq --filter label=com.docker.compose.project=netconfig-manager "
+                          f"--filter label=com.docker.compose.service={svc}") >= 0
+    assert alma.index("podman ps -aq") < alma.index("podman stop backendct workerct beatct") < alma.index("chown ")
+
+
+def test_container_lookup_failure_for_any_service_stops_before_chown(alma):
+    """backend・worker・beat のどれか（最後でなくても）の podman ps に失敗したら、止めず・chown せずに止まる"""
+    all_installed(alma)
+    alma.env_file()
+    root = volumes(alma)
+    r = alma.run(FAKE_VOLUME_ROOT=str(root), FAKE_FAIL_ON="ps -aq --filter label=com.docker.compose.project=netconfig-manager "
+                                                         "--filter label=com.docker.compose.service=worker")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "アプリのコンテナを調べられませんでした" in r.stdout
+    assert alma.count("chown") == 0 and alma.count("podman stop") == 0
+    assert alma.count("podman-compose -f docker-compose.prod.yml up") == 0
+
+
+def test_unwritable_app_directories_stop_with_how_to_fix(box):
+    """起動のあと、backend・worker から置き場所に書けなければ（ボリュームの名前のずれなど）、直し方を出して異常終了する"""
+    all_installed(box)
+    box.env_file()
+    r = box.run(FAKE_WRITABLE_RC="1")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "❌ backend のコンテナ（uid 10001）から、コンフィグ履歴・known_hosts・ターミナルの記録の置き場所" in r.stdout
+    assert "ボリュームの名前が、このスクリプトが見た名前（netconfig-manager_config_repo など）と違う" in r.stdout
+    assert "podman volume ls" in r.stdout and "sudo chown -R -h 10001:10001" in r.stdout
+    assert box.index("podman exec backendct python -m app.tools.selfcheck") == -1 and "✅ 完了" not in r.stdout
+    assert_safe(box)
+
+
+def test_writability_check_runs_on_backend_and_worker(box):
+    all_installed(box)
+    box.env_file()
+    r = box.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    execs = [c for c in box.calls() if c.startswith("podman exec") and "test -w" in c]
+    assert [c.split()[2] for c in execs] == ["backendct", "workerct"]
+    assert all("/app/configs /data/ssh /data/terminal-logs" in c for c in execs)
+    # 確かめられない（コンテナが動いていないなど。終了コード 1 以外）ときは警告して続ける
+    box.log.write_text("")
+    r = box.run(FAKE_WRITABLE_RC="125")
+    assert r.returncode == 0 and "置き場所に書き込めるかを確かめられませんでした（podman exec の終了コード 125）" in r.stdout
+
+
+def test_outbound_ca_chmod_failure_is_a_warning(alma):
+    all_installed(alma)
+    alma.env_file()
+    d = alma.install / "certs-outbound"
+    d.mkdir()
+    ca = d / "corp-ca.pem"
+    ca.write_text("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n")
+    ca.chmod(0o600)
+    r = alma.run(FAKE_CHMOD_FAIL="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "certs-outbound/corp-ca.pem に読む権限を付けられませんでした" in r.stdout and "✅ 完了" in r.stdout
+
+
+def test_project_name_from_container_label_is_used_for_volumes(alma):
+    """podman-compose のプロジェクト名が設置場所の名前と違う（COMPOSE_PROJECT_NAME など）既存の環境: コンテナの label の名前の
+    ボリュームの所有者を合わせ、知らせる。コンテナは working_dir の label で見つける"""
+    all_installed(alma)
+    alma.env_file()
+    root = volumes(alma, project="ncm-other")
+    r = alma.run(FAKE_VOLUME_ROOT=str(root), FAKE_CT_PROJECT="ncm-other")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "podman-compose のプロジェクト名（ncm-other）が、設置場所の名前（netconfig-manager）と違います" in r.stdout
+    chowns = [c.split()[-1].split("/")[-2] for c in alma.calls() if c.startswith("chown ")]
+    assert sorted(chowns) == [f"ncm-other_{v}" for v in APP_VOLUMES]
+    assert alma.index("podman stop backendct workerct beatct") < alma.index("chown ")
+    assert "[INFO] アプリのコンテナは root 以外で動いています" in r.stdout and "✅ 完了" in r.stdout
+    assert_safe(alma)
+
+
+def test_project_label_mismatch_without_workdir_label_is_an_error(alma):
+    """working_dir の label も無く、プロジェクト名がずれてコンテナを探せないときは、起動のあとの確認で異常終了する"""
+    all_installed(alma)
+    alma.env_file()
+    root = volumes(alma, project="ncm-other")
+    r = alma.run(FAKE_VOLUME_ROOT=str(root), FAKE_CT_PROJECT="ncm-other", FAKE_CT_WORKDIR="/elsewhere/netconfig")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "❌ 画面は応答していますが、backend のコンテナが見つかりません" in r.stdout
+    assert alma.count("chown") == 0 and "✅ 完了" not in r.stdout
+    assert_safe(alma)
+
+
+def test_podman_unusable_is_not_treated_as_no_volumes(alma):
+    """podman volume ls に失敗（sudo・podman の失敗）したら、「ボリュームが無い」とみなさずに止まる（作り直さない）"""
+    all_installed(alma)
+    alma.env_file()
+    root = volumes(alma)
+    r = alma.run(FAKE_VOLUME_ROOT=str(root), FAKE_VOLUME_LS_RC="125")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "podman を使えません" in r.stdout + r.stderr and "何も変えていません" in r.stdout
+    assert alma.count("podman-compose -f docker-compose.prod.yml up") == 0 and alma.count("chown") == 0
+
+
+def test_found_by_project_label_when_workdir_differs(alma):
+    """(a) working_dir の label が一致しない（別の書き方）が、プロジェクト名の label で見つかれば、そのまま進む"""
+    all_installed(alma)
+    alma.env_file()
+    root = volumes(alma)
+    r = alma.run(FAKE_VOLUME_ROOT=str(root), FAKE_CT_WORKDIR="/elsewhere/netconfig")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert owners(root) == dict.fromkeys(APP_VOLUMES, "10001:10001")
+    assert "[INFO] アプリのコンテナは root 以外で動いています" in r.stdout and "✅ 完了" in r.stdout
+    assert alma.index("podman ps -q --filter label=com.docker.compose.service=backend "
+                      "--filter label=com.docker.compose.project=netconfig-manager") >= 0
+    assert_safe(alma)
+
+
+@pytest.mark.parametrize("svc", ["worker", "backend"])
+def test_stopped_app_container_after_start_is_left_to_selfcheck(alma, svc):
+    """(b) 起動直後に落ちて再起動を待っている（止まっている）コンテナは、label のずれとは扱わず、WARN で続けて自己診断に任せる"""
+    all_installed(alma)
+    alma.env_file()
+    r = alma.run(FAKE_STOPPED_SERVICES=svc)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"[WARN] {svc} のコンテナが動いていません（再起動中・停止）" in r.stdout
+    assert "コンテナが見つかりません" not in r.stdout
+    if svc == "worker":
+        assert alma.index("podman exec backendct python -m app.tools.selfcheck") >= 0 and "✅ 完了" in r.stdout
+    else:  # backend が止まっていれば、自己診断は未実施と分かる形で終える（ほかの設置場所のコンテナは使わない）
+        assert "⚠ 完了（自己診断は未実施" in r.stdout and alma.count("podman exec backendct") == 0
+    assert_safe(alma)
+
+
+@pytest.mark.parametrize("label", ["ncm-x\nevil", "", "bad name;rm"])
+def test_bad_project_label_falls_back_to_install_dir_name(alma, label):
+    """(c) label の値が異常（複数行・空・使えない文字）なら、その値は使わず設置場所の名前に戻す"""
+    all_installed(alma)
+    alma.env_file()
+    root = volumes(alma)
+    r = alma.run(FAKE_VOLUME_ROOT=str(root), FAKE_CT_PROJECT=label)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "podman-compose のプロジェクト名" not in r.stdout
+    chowned = sorted(c.split()[-1].split("/")[-2] for c in alma.calls() if c.startswith("chown "))
+    assert chowned == [f"netconfig-manager_{v}" for v in APP_VOLUMES]
+    assert_safe(alma)
+
+
+def test_no_app_container_at_all_after_start_is_an_error(alma):
+    """(d) 止まっているものも含めて 1 つも見つからないときは、2 秒おいて 3 回まで探し直してから、label のずれの案内で異常終了する"""
+    all_installed(alma)
+    alma.env_file()
+    r = alma.run(FAKE_NO_BACKEND="1")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "❌ 画面は応答していますが、backend のコンテナが見つかりません（止まっているものも含めて" in r.stdout
+    running = [c for c in alma.calls() if c.startswith("podman ps -q --filter label=com.docker.compose.service=backend "
+                                                        "--filter label=com.docker.compose.project.working_dir=")]
+    assert len(running) >= 3 and alma.count("sleep 2") == 2
+    assert alma.index("podman ps -aq --filter label=com.docker.compose.service=backend") >= 0
+
+
+def test_symlinked_install_dir_is_found_by_real_path(alma):
+    """設置場所がリンク（/opt/netconfig-manager → /data/ncm）: podman-compose は実際の場所から working_dir・プロジェクト名を決めるので、
+    実際の場所でも探す（毎回 exit 1 にならない）。ボリュームの名前も、その label から決める"""
+    all_installed(alma)
+    real = alma.tmp / "data" / "ncm"
+    real.parent.mkdir()
+    shutil.move(str(alma.install), str(real))
+    alma.install.symlink_to(real)
+    alma.env_file()
+    root = volumes(alma, project="ncm")
+    r = alma.run(FAKE_VOLUME_ROOT=str(root), FAKE_CT_WORKDIR=str(real), FAKE_CT_PROJECT="ncm")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"--filter label=com.docker.compose.project.working_dir={real}" in "\n".join(alma.calls())
+    chowned = sorted(c.split()[-1].split("/")[-2] for c in alma.calls() if c.startswith("chown "))
+    assert chowned == [f"ncm_{v}" for v in APP_VOLUMES]
+    assert "✅ 完了" in r.stdout
+    # working_dir の label が無い（合わない）ときも、実際の場所の名前の付け方（ncm）のプロジェクト名で見つかる
+    alma.log.write_text("")
+    r = alma.run(FAKE_VOLUME_ROOT=str(root), FAKE_CT_WORKDIR="/elsewhere", FAKE_CT_PROJECT="ncm")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "✅ 完了" in r.stdout
+
+
+@pytest.mark.parametrize("old_project,expect", [("ncm-old", "netconfig-manager"), ("netconfig-manager", "netconfig-manager")])
+def test_running_container_name_wins_over_stale_stopped_one(alma, old_project, expect):
+    """同じ設置場所に別のプロジェクト名の止まった backend が残っていても、動いているものの名前を使う"""
+    all_installed(alma)
+    alma.env_file()
+    root = volumes(alma)
+    r = alma.run(FAKE_VOLUME_ROOT=str(root), FAKE_OLD_BACKEND="1", FAKE_OLD_PROJECT=old_project)
+    assert r.returncode == 0, r.stdout + r.stderr
+    chowned = sorted(c.split()[-1].split("/")[-2] for c in alma.calls() if c.startswith("chown "))
+    assert chowned == [f"{expect}_{v}" for v in APP_VOLUMES]
+    assert "違うプロジェクト名が複数あります" not in r.stdout + r.stderr
+
+
+def test_ambiguous_project_names_fall_back_with_warning(alma):
+    """動いているものが無く、止まったものの名前が複数あって 1 つに決まらないときは、設置場所の名前に戻して WARN を出す"""
+    all_installed(alma)
+    alma.env_file()
+    root = volumes(alma)
+    r = alma.run(FAKE_VOLUME_ROOT=str(root), FAKE_OLD_BACKEND="1", FAKE_OLD_PROJECT="ncm-old", FAKE_STOPPED_SERVICES="backend")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "[WARN] この設置場所の backend のコンテナに、違うプロジェクト名が複数あります（netconfig-manager ncm-old）" in r.stdout + r.stderr
+    chowned = sorted(c.split()[-1].split("/")[-2] for c in alma.calls() if c.startswith("chown "))
+    assert chowned == [f"netconfig-manager_{v}" for v in APP_VOLUMES]

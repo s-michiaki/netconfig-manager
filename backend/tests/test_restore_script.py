@@ -53,7 +53,7 @@ for p in "${pats[@]}"; do [ -n "$p" ] && [[ "$*" == *"$p"* ]] && { echo "fake po
 case "$1" in
   ps) for s in db redis backend worker beat frontend; do [[ "$*" == *"service=$s"* ]] && echo "${s}ct"; done ;;
   start|stop) echo "$2" ;;
-  volume) echo "$FAKE_VOLROOT/${*: -1}" ;;
+  volume) [ -n "${FAKE_VOLUME_MP_SET:-}" ] && { echo "${FAKE_VOLUME_MP:-}"; exit 0; }; echo "$FAKE_VOLROOT/${*: -1}/_data" ;;
   exec)
     shift; [ "$1" = -i ] && shift; shift
     case "$1" in
@@ -72,6 +72,25 @@ SUDO = r"""#!/bin/bash
 printf 'sudo %s\n' "$*" >> "$FAKE_LOG"
 while [[ "${1:-}" == -* ]]; do case "$1" in -u) shift 2 ;; *) shift ;; esac; done
 exec "$@"
+"""
+# 偽の chown: 呼び出しを記録する（root でなくても通すため。FAKE_CHOWN_FAIL で失敗させる）。所有者を合わせる（#38）の確認に使う
+CHOWN = r"""#!/bin/bash
+printf 'chown %s\n' "$*" >> "$FAKE_LOG"
+[ -z "${FAKE_CHOWN_FAIL:-}" ] || { echo "fake chown: 失敗させました" >&2; exit 1; }
+"""
+# find・tar の見張り: 一時ディレクトリの外のパスを消す（find … -delete）・展開する（tar -C）呼び出しは実行せずに落とす
+# （ボリュームの場所の検査を通り抜けたときに、本物の / や /etc に触れないため。記録に VIOLATION を残す）
+GUARD = r"""#!/bin/bash
+name=$(basename "$0")
+real="$FAKE_REAL_DIR/$name"
+prev=""
+for a in "$@"; do
+  if { [ "$name" = find ] && [ "$prev" = "" ] && [[ " $* " == *" -delete "* ]]; } || { [ "$name" = tar ] && [ "$prev" = -C ]; }; then
+    case "$(realpath -m -- "$a")/" in "$FAKE_TMP"/*) ;; *) printf 'VIOLATION %s %s\n' "$name" "$*" >> "$FAKE_LOG"; exit 99 ;; esac
+  fi
+  prev="$a"
+done
+exec "$real" "$@"
 """
 # 偽の podman-compose: 受け取ったプロキシの環境変数と引数を記録し、秘密の値を含む行を出す（伏せ字の確認）
 COMPOSE = r"""#!/bin/bash
@@ -112,11 +131,14 @@ class Env:
         stub(self.podman, RESTORE_FAKE)
         stub(rdir / "sudo", SUDO)
         stub(rdir / "podman-compose", COMPOSE)
+        stub(rdir / "chown", CHOWN)
+        stub(rdir / "find", GUARD)
+        stub(rdir / "tar", GUARD)
         self.rbin = rdir
         self.vol = tmp / "volumes"
         for v in ("config_repo", "ssh_data", "terminal_logs"):
-            (self.vol / f"ncm_{v}").mkdir(parents=True)
-            (self.vol / f"ncm_{v}" / "old.txt").write_text("old")
+            self.voldir(v).mkdir(parents=True)
+            (self.voldir(v) / "old.txt").write_text("old")
         self.backups = tmp / "backups"
         self.rootbackup = tmp / "rootbackup"
         self.log = tmp / "calls.log"
@@ -125,6 +147,10 @@ class Env:
         self.pw = tmp / "backup.pass"
         self.pw.write_text("test-passphrase-123\n")
         self.pw.chmod(0o600)
+
+    def voldir(self, name):
+        """ボリュームの場所（podman と同じ …/volumes/<名前>/_data の形）"""
+        return self.vol / f"ncm_{name}" / "_data"
 
     def base_env(self, **extra):
         e = {k: v for k, v in os.environ.items()
@@ -149,7 +175,8 @@ class Env:
         extra.setdefault("RESTORE_YES", "1")
         e = self.base_env(CONTAINER_CMD=str(self.podman), ENV_BACKUP_DIR=str(self.rootbackup),
                           RESTORE_WORK_DIR=str(self.tmp / "rwork"), FAKE_VOLROOT=str(self.vol), FAKE_MARK=MARK,
-                          PATH=f"{self.rbin}:{os.environ['PATH']}", GNUPGHOME=self.gnupg, **extra)
+                          PATH=f"{self.rbin}:{os.environ['PATH']}", GNUPGHOME=self.gnupg,
+                          FAKE_REAL_DIR=str(Path(shutil.which("find")).parent), FAKE_TMP=str(self.tmp.resolve()), **extra)
         (self.tmp / "rwork").mkdir(exist_ok=True)
         # gpg は壊れた入力に対して、エラーの文にバイナリの断片を出すことがある（UTF-8 として読めない）ので、読めない所は置き換える
         return subprocess.run(["bash", str(self.install / "scripts" / "restore.sh"), str(file)], env=e, input=stdin,
@@ -244,8 +271,8 @@ def test_plain_backup_roundtrip(ev):
     assert len(up) == 1 and stop < drop < up[0]
     assert calls[up[0]].startswith("podman-compose -f docker-compose.prod.yml up -d --force-recreate")
     # ボリュームはバックアップの中身に入れ替わる
-    assert (ev.vol / "ncm_config_repo" / "dev1" / "running.txt").read_text() == "hostname r1\n"
-    assert not (ev.vol / "ncm_config_repo" / "old.txt").exists()
+    assert (ev.voldir("config_repo") / "dev1" / "running.txt").read_text() == "hostname r1\n"
+    assert not (ev.voldir("config_repo") / "old.txt").exists()
     # 証明書は戻り、元の証明書・.env の控えがある（600 / 700）
     assert (ev.install / "certs" / "server.crt").read_bytes() == CRT_A
     assert (ev.install / "certs" / "server.key").stat().st_mode & 0o777 == 0o600
@@ -290,7 +317,7 @@ def test_backups_made_by_older_backup_sh_can_be_restored(ev, rev):
     r = ev.restore(f, **extra)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "pg_restore-stdin PGDMP fake dump" in ev.calls()
-    assert (ev.vol / "ncm_config_repo" / "dev1" / "running.txt").read_text() == "hostname r1\n"
+    assert (ev.voldir("config_repo") / "dev1" / "running.txt").read_text() == "hostname r1\n"
 
 
 # ------------------------------------------------------------------ #37: 暗号化されていない OpenPGP のデータ
@@ -393,7 +420,7 @@ def test_bad_volume_archive_stops_before_any_change(ev, entries):
     f = make_archive(ev.tmp / "netconfig-backup-20990101-000000.tar.gz", base_members(**{"configs.tar": inner_tar(entries)}))
     r = ev.restore(f)
     assert r.returncode == 1 and "configs.tar" in r.stdout and "何も変えていません" in r.stdout, r.stdout + r.stderr
-    assert not ev.changed_anything() and (ev.vol / "ncm_config_repo" / "old.txt").exists()
+    assert not ev.changed_anything() and (ev.voldir("config_repo") / "old.txt").exists()
 
 
 def test_volume_archive_with_safe_links_is_restored(ev):
@@ -403,7 +430,7 @@ def test_volume_archive_with_safe_links_is_restored(ev):
     f = make_archive(ev.tmp / "netconfig-backup-20990101-000000.tar.gz", base_members(**{"configs.tar": inner_tar(entries)}))
     r = ev.restore(f)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert os.readlink(ev.vol / "ncm_config_repo" / "dev1" / "latest") == "running.txt"
+    assert os.readlink(ev.voldir("config_repo") / "dev1" / "latest") == "running.txt"
 
 
 @pytest.mark.parametrize("extra", [
@@ -560,7 +587,7 @@ def test_truncated_volume_archive_stops_before_any_change(ev):
     f = make_archive(ev.tmp / "netconfig-backup-20990101-000000.tar.gz", base_members(**{"configs.tar": data[:15000]}))
     r = ev.restore(f)
     assert r.returncode == 1 and "configs.tar を最後まで読めません" in r.stdout and "何も変えていません" in r.stdout, r.stdout
-    assert not ev.changed_anything() and (ev.vol / "ncm_config_repo" / "old.txt").exists()
+    assert not ev.changed_anything() and (ev.voldir("config_repo") / "old.txt").exists()
 
 
 @pytest.mark.parametrize("target", ["/etc/shadow", "./not-in-archive.txt"])
@@ -712,7 +739,7 @@ def test_redis_container_lookup_failure_does_not_stop_restore(ev):
     calls = ev.calls()
     assert not [c for c in calls if "redis-cli" in c]
     assert any(c.startswith("podman-compose") and "up -d" in c for c in calls)  # ボリュームの入れ替え・起動まで進んだ
-    assert (ev.vol / "ncm_config_repo" / "dev1" / "running.txt").is_file()
+    assert (ev.voldir("config_repo") / "dev1" / "running.txt").is_file()
 
 
 def test_empty_old_key_is_same_as_missing(ev):
@@ -925,3 +952,51 @@ def test_passphrase_file_permission_warns_but_continues(ev):
     ev.pw.chmod(0o600)
     r = ev.restore(f, BACKUP_ENCRYPT_PASSPHRASE_FILE=str(ev.pw))
     assert r.returncode == 0 and "root だけが読める形ではありません" not in r.stdout
+
+
+# ------------------------------------------------------------------ #38 戻したボリュームの所有者
+def test_restored_volumes_are_owned_by_the_app_user(ev):
+    """戻したボリュームは、アプリを動かす利用者（uid 10001）の持ち物にする（root で動いていた版のバックアップ＝ root の持ち物でも）"""
+    f = make_archive(ev.tmp / "old-root.tar.gz", base_members(**{
+        "ssh.tar": inner_tar([reg("./known_hosts", b"h1 ssh-ed25519 AAAA\n", 0o600)]),
+        "terminal-logs.tar": inner_tar([reg("./2026/11/s1.cast.enc", b"x\n", 0o600)])}))
+    r = ev.restore(f)
+    assert r.returncode == 0, r.stdout + r.stderr
+    calls = ev.calls()
+    chowns = [c for c in calls if c.startswith("chown ")]
+    assert chowns == [f"chown -R -h 10001:10001 {ev.voldir(v)}" for v in ("config_repo", "ssh_data", "terminal_logs")]
+    up = next(i for i, c in enumerate(calls) if c.startswith("podman-compose"))
+    stop = next(i for i, c in enumerate(calls) if c.startswith("podman stop"))
+    assert stop < calls.index(chowns[0]) and calls.index(chowns[-1]) < up
+    assert (ev.voldir("ssh_data") / "known_hosts").read_bytes().startswith(b"h1 ")
+
+
+def test_chown_failure_stops_before_starting(ev):
+    f = ev.backup()
+    r = ev.restore(f, FAKE_CHOWN_FAIL="1")
+    assert r.returncode != 0
+    assert not [c for c in ev.calls() if c.startswith("podman-compose")]  # 起動しない
+    assert "所有者を合わせる途中です" in r.stdout
+
+
+@pytest.mark.parametrize("mp", ["/", "/etc", "relative/volumes/ncm_config_repo/_data", "{tmp}/volumes/ncm_config_repo",
+                                "{tmp}/volumes/ncm_config_repo/_data/..", "{tmp}/volumes/ncm_other/_data"])
+def test_bad_volume_location_stops_before_any_change(ev, mp):
+    """ボリュームの場所が想定の形（…/volumes/<名前>/_data の実在するディレクトリ）でなければ、何も変えずに止める（find -delete・chown を走らせない）"""
+    f = ev.backup()
+    r = ev.restore(f, FAKE_VOLUME_MP_SET="1", FAKE_VOLUME_MP=mp.format(tmp=ev.vol.parent))
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "想定の形ではないため、復元を中止します（何も変えていません）" in r.stdout + r.stderr
+    calls = ev.calls()
+    assert not ev.changed_anything() and not [c for c in calls if c.startswith(("chown", "VIOLATION"))], calls
+    assert (ev.voldir("config_repo") / "old.txt").exists()
+
+
+def test_empty_volume_location_is_skipped(ev):
+    """場所が空（podman が返さない）なら、そのボリュームは今までどおり飛ばす（消さない・chown しない）"""
+    f = ev.backup()
+    r = ev.restore(f, FAKE_VOLUME_MP_SET="1", FAKE_VOLUME_MP="")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "場所が分かりません（スキップ）" in r.stdout
+    assert not [c for c in ev.calls() if c.startswith(("chown", "VIOLATION"))]
+    assert (ev.voldir("config_repo") / "old.txt").exists()

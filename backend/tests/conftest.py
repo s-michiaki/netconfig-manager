@@ -65,3 +65,15 @@ def _login_limit_redis(monkeypatch):
     async def _no_admin_password_note(db):
         return None
     monkeypatch.setattr(system, "admin_password_state", _no_admin_password_note)
+
+
+@pytest.fixture(autouse=True)
+def _no_container_marker(monkeypatch):
+    """テスト中は「コンテナの中」の印（/run/.containerenv・/.dockerenv）を見ない（#38）
+
+    開発用の構成（docker-compose.yml。root で動く）のコンテナで pytest を実行すると、システム状態の「通信の設定の注意」に
+    root の注意が加わり、注意の有無・文を確かめるテストが環境によって変わるため。root の注意そのものを確かめるテストは、
+    system.CONTAINER_MARKERS をその中で明示的に差し替える
+    """
+    from app.services import system
+    monkeypatch.setattr(system, "CONTAINER_MARKERS", ())

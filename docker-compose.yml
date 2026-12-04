@@ -153,11 +153,17 @@ services:
       context: ./backend
     ports:
       - "8000:8000"
+    # 開発用は今までどおり root で動かす（イメージは USER 10001 だが、ここで上書きする。#38）。./backend をマウントして
+    # 書き換え（alembic のリビジョンの生成・pytest のキャッシュ）をするため、ホストのファイルの所有者と合わない。
+    # 既存の開発用のボリュームも root の持ち物のまま。本番（docker-compose.prod.yml）は root 以外で動かす
+    user: "0:0"
     # Ping監視: サーバーから ICMP を送るための権限（特権ソケット / 非特権ソケットのどちらでも送れるようにする）
     cap_add:
       - NET_RAW
+    # 一覧の形（KEY=値）で書く: podman-compose 1.0.6 は辞書の形を値なし（--sysctl KEY）で渡し、podman が起動を断るため
+    # （1.1 以降はどちらの形も同じ）。非特権の ICMP に必須（#38）
     sysctls:
-      net.ipv4.ping_group_range: "0 2147483647"
+      - "net.ipv4.ping_group_range=0 2147483647"
     environment: *backend-env
     volumes:
       - ./backend:/app
@@ -173,11 +179,12 @@ services:
   worker:
     build:
       context: ./backend
+    user: "0:0"  # backend と同じ理由で、開発用は root のまま
     # Ping監視の常時監視（worker が PING する）にも、backend と同じ ICMP の権限が要る
     cap_add:
       - NET_RAW
     sysctls:
-      net.ipv4.ping_group_range: "0 2147483647"
+      - "net.ipv4.ping_group_range=0 2147483647"  # 一覧の形（backend と同じ理由）
     environment:
       <<: *backend-env
     volumes:
@@ -194,6 +201,7 @@ services:
   beat:
     build:
       context: ./backend
+    user: "0:0"  # backend と同じ理由で、開発用は root のまま
     environment: *backend-env
     volumes:
       - ./backend:/app
