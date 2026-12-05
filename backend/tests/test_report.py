@@ -30,6 +30,7 @@ from app.models import (
     ConfigSnapshot,
     Device,
     DeviceGroup,
+    MailAddressVerification,
     NotificationSetting,
     PingTarget,
     ReportSend,
@@ -948,6 +949,9 @@ def test_email_report_goes_through_mail_with_subject(ctx, world, firsts, monkeyp
             db.add(NotificationSetting(owner_type="user", owner_id=u["id"], mode="custom", email_to="a@example.test,b@example.test",
                                        all_devices=False, device_group_ids=json.dumps([world.ids["g1"]]), report="weekly",
                                        report_week_since=report.to_utc(datetime(2026, 2, 23, 0, 0, 1, tzinfo=JST))))
+            # 閲覧者の宛先は確認済みのものだけに送る（#30）。ここでは確認済みとして入れる（確認の流れは test_mail_verify.py）
+            for a in ("a@example.test", "b@example.test"):
+                db.add(MailAddressVerification(user_id=u["id"], address=a, status="verified", verified_via="mail"))
             await db.commit()
     run(add())
     due()

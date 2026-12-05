@@ -1,0 +1,643 @@
+zabbix_export:
+  version: '7.0'
+  template_groups:
+    - uuid: a571c0d144b14fd4a87a9d9b2aa9fcd6
+      name: Templates/Applications
+  templates:
+    - uuid: 19cf76d10d2b4fe4a994dd8eb630e282
+      template: 'NetConfig Manager by HTTP'
+      name: 'NetConfig Manager by HTTP'
+      description: |
+        NetConfig Manager の GET /api/metrics（Prometheus の text 形式）を HTTP エージェントで取得し、依存アイテムで値を取り出します。
+        Zabbix 7.0 向けです。
+
+        使い方:
+        1. アプリの .env に METRICS_ENABLED=true と METRICS_TOKEN（24 文字以上）を書き、setup.sh で反映します。
+        2. このテンプレートをホストに割り当て、ホストのマクロ {$NCM.URL}・{$NCM.TOKEN}（秘密のマクロ）を設定します。
+        3. 「最新データ」で親のアイテム「メトリクスの取得」に値が入る（履歴は保存しないため、テストで確かめます）ことを確かめます。
+
+        詳しくは docs/monitoring/README.md を参照してください。
+      groups:
+        - name: Templates/Applications
+      items:
+        - uuid: 060ffd2a18e94306abbab33c2bd09957
+          name: 'NetConfig Manager: メトリクスの取得'
+          type: HTTP_AGENT
+          key: ncm.metrics.get
+          delay: 1m
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: 'GET /api/metrics（Prometheus の text 形式）を Authorization: Bearer で取得します。値は保存せず、依存アイテムが取り出します。'
+          timeout: '{$NCM.HTTP.TIMEOUT}'
+          url: '{$NCM.URL}/api/metrics'
+          status_codes: '200'
+          follow_redirects: 'NO'
+          headers:
+            - name: Authorization
+              value: 'Bearer {$NCM.TOKEN}'
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          tags:
+            - tag: component
+              value: raw
+        - uuid: 1c42c35e5ab14fd5a6323b9be00efb5e
+          name: 'NetConfig Manager: アプリの応答'
+          type: DEPENDENT
+          key: ncm.up
+          delay: '0'
+          value_type: UNSIGNED
+          description: アプリが応答していると 1 になります（netconfig_up）。DB・Redis の状態は「システム状態の項目」で見ます。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_up
+                - value
+                - ''
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: availability
+          triggers:
+            - uuid: e718e5f658a0405cb7d2a2966fd34c98
+              expression: 'nodata(/NetConfig Manager by HTTP/ncm.up,{$NCM.NODATA.TIME})=1'
+              name: 'NetConfig Manager: メトリクスを取得できません'
+              event_name: 'NetConfig Manager: メトリクスを取得できません（{$NCM.NODATA.TIME} 以上データなし）'
+              priority: HIGH
+              description: '{$NCM.NODATA.TIME} 以上、/api/metrics の値を受け取れていません。アプリの停止、URL・トークン（{$NCM.URL}・{$NCM.TOKEN}）の誤り、.env の METRICS_ENABLED=true・METRICS_TOKEN の設定漏れ（404・401・503）、証明書の検証の失敗、ネットワークの断などが考えられます。「最新データ」の親のアイテム「メトリクスの取得」のエラー表示を確かめてください。'
+              manual_close: 'YES'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: c56fc64e728c40ce89789411622dd9d0
+          name: 'NetConfig Manager: バージョン'
+          type: DEPENDENT
+          key: ncm.version
+          delay: '0'
+          value_type: CHAR
+          trends: '0'
+          description: アプリのバージョン（netconfig_info のラベル version）。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_info
+                - label
+                - version
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: info
+        - uuid: e344ff2dd704483d9f49ab81051ea993
+          name: 'NetConfig Manager: 機器の数（全体）'
+          type: DEPENDENT
+          key: ncm.devices.all
+          delay: '0'
+          value_type: UNSIGNED
+          description: 登録している機器の数（netconfig_devices の state=all）。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'netconfig_devices{state="all"}'
+                - value
+                - ''
+          master_item:
+            key: ncm.metrics.get
+          triggers:
+            - uuid: 20fe56f7e2eb490596854cb3d32dc0ee
+              expression: 'nodata(/NetConfig Manager by HTTP/ncm.devices.all,{$NCM.NODATA.TIME})=1'
+              name: 'NetConfig Manager: 集計の値が出ていません'
+              event_name: 'NetConfig Manager: 集計の値が出ていません（{$NCM.NODATA.TIME} 以上）'
+              priority: AVERAGE
+              description: 'アプリは応答していますが、機器の数などの集計の値が {$NCM.NODATA.TIME} 以上出ていません。DB に届かない、または集計が時間切れ（20 秒超）で、netconfig_up だけが返っている可能性があります。システム状態の項目も取れていないため、画面「システム状態」で DB・Redis を確かめてください。'
+              manual_close: 'YES'
+              dependencies:
+                - name: 'NetConfig Manager: メトリクスを取得できません'
+                  expression: 'nodata(/NetConfig Manager by HTTP/ncm.up,{$NCM.NODATA.TIME})=1'
+              tags:
+                - tag: scope
+                  value: availability
+          tags:
+            - tag: component
+              value: devices
+        - uuid: cd6af890c30a4a9aa0c08d475a80fdd8
+          name: 'NetConfig Manager: 機器の数（有効）'
+          type: DEPENDENT
+          key: ncm.devices.active
+          delay: '0'
+          value_type: UNSIGNED
+          description: 登録している機器の数（netconfig_devices の state=active）。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'netconfig_devices{state="active"}'
+                - value
+                - ''
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: devices
+        - uuid: e6b1643a21034c4186b8b50eb3f7627e
+          name: 'NetConfig Manager: 機器の数（無効）'
+          type: DEPENDENT
+          key: ncm.devices.inactive
+          delay: '0'
+          value_type: UNSIGNED
+          description: 登録している機器の数（netconfig_devices の state=inactive）。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'netconfig_devices{state="inactive"}'
+                - value
+                - ''
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: devices
+        - uuid: 970975ee88b647579858ad0c16aeda5a
+          name: 'NetConfig Manager: 収集の最終成功からの経過'
+          type: DEPENDENT
+          key: ncm.collect.last_success_age
+          delay: '0'
+          value_type: FLOAT
+          units: s
+          description: 全機器のうち最も新しい、コンフィグ収集の成功からの経過秒。記録がないときは値が出ません。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_collect_last_success_age_seconds
+                - value
+                - ''
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: collect
+          triggers:
+            - uuid: b817d3d7d7784111b6fcf6802838d6d1
+              expression: 'last(/NetConfig Manager by HTTP/ncm.collect.last_success_age)>{$NCM.COLLECT.AGE.MAX}'
+              name: 'NetConfig Manager: コンフィグの収集が長時間成功していません'
+              event_name: 'NetConfig Manager: コンフィグの収集が {ITEM.VALUE} 秒（{$NCM.COLLECT.AGE.MAX} 秒超）成功していません'
+              priority: WARNING
+              description: '全機器を通じて、最後の収集の成功から {$NCM.COLLECT.AGE.MAX} 秒を超えています。worker・スケジューラーの停止や、収集のスケジュールの無効を確かめてください。収集の間隔に合わせてマクロを調整します。'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: d1ba544902554818a1eaf06464aff721
+          name: 'NetConfig Manager: 収集に失敗している機器の数'
+          type: DEPENDENT
+          key: ncm.collect.failing
+          delay: '0'
+          value_type: UNSIGNED
+          description: 直近の収集に失敗している有効な機器の数。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_collect_failing_devices
+                - value
+                - ''
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: collect
+          triggers:
+            - uuid: 5b71e97535964e9d90b37781b41e58ef
+              expression: 'min(/NetConfig Manager by HTTP/ncm.collect.failing,{$NCM.COLLECT.FAIL.TIME})>{$NCM.COLLECT.FAIL.MAX}'
+              name: 'NetConfig Manager: 収集に失敗している機器があります'
+              event_name: 'NetConfig Manager: 収集に失敗している機器が {ITEM.LASTVALUE} 台あります（{$NCM.COLLECT.FAIL.MAX} 台超）'
+              priority: WARNING
+              description: '直近の収集に失敗している有効な機器の数が、{$NCM.COLLECT.FAIL.TIME} の間ずっと {$NCM.COLLECT.FAIL.MAX} を超えています。画面の収集の履歴で原因（認証・到達性など）を確かめてください。'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: 922288c49a52401db8c564ae8f2ea53a
+          name: 'NetConfig Manager: 一度も収集していない機器の数'
+          type: DEPENDENT
+          key: ncm.collect.never
+          delay: '0'
+          value_type: UNSIGNED
+          description: 一度も収集していない有効な機器の数。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_collect_never_devices
+                - value
+                - ''
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: collect
+        - uuid: be0844941f9c4089aedf511ca89dcc14
+          name: 'NetConfig Manager: 長期間収集できていない機器の数'
+          type: DEPENDENT
+          key: ncm.collect.stale
+          delay: '0'
+          value_type: UNSIGNED
+          description: SYSTEM_STALE_DAYS 日以上収集できていない有効な機器の数。SYSTEM_STALE_DAYS が 0（確認しない）のときは値が出ません。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_collect_stale_devices
+                - value
+                - ''
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: collect
+          triggers:
+            - uuid: a22367aa55e145329b16fd006b514d05
+              expression: 'last(/NetConfig Manager by HTTP/ncm.collect.stale)>0'
+              name: 'NetConfig Manager: 長期間収集できていない機器があります'
+              event_name: 'NetConfig Manager: 長期間収集できていない機器が {ITEM.LASTVALUE} 台あります'
+              priority: WARNING
+              description: SYSTEM_STALE_DAYS 日以上収集できていない有効な機器があります（画面「システム状態」の「収集の状況」と同じ基準）。
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: 13ae5f29b1d942858684273d3f0dd675
+          name: 'NetConfig Manager: コンプライアンス違反の件数'
+          type: DEPENDENT
+          key: ncm.compliance.violations
+          delay: '0'
+          value_type: UNSIGNED
+          description: コンプライアンス違反の件数（有効なルール）。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_compliance_violations
+                - value
+                - ''
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: compliance
+        - uuid: 9e4f9b798a9c40ccba5c26c76019e919
+          name: 'NetConfig Manager: コンプライアンス違反のある機器の数'
+          type: DEPENDENT
+          key: ncm.compliance.violating_devices
+          delay: '0'
+          value_type: UNSIGNED
+          description: コンプライアンス違反のある機器の数。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_compliance_violating_devices
+                - value
+                - ''
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: compliance
+          triggers:
+            - uuid: 88a2dc2abaa2441f8d5bbb2c77ff5702
+              expression: 'last(/NetConfig Manager by HTTP/ncm.compliance.violating_devices)>{$NCM.COMPLIANCE.VIOLATING.MAX}'
+              name: 'NetConfig Manager: コンプライアンス違反のある機器があります'
+              event_name: 'NetConfig Manager: コンプライアンス違反のある機器が {ITEM.LASTVALUE} 台あります（{$NCM.COMPLIANCE.VIOLATING.MAX} 台超）'
+              priority: INFO
+              description: 'コンプライアンス違反のある機器の数が {$NCM.COMPLIANCE.VIOLATING.MAX} を超えています。違反の内容は画面のコンプライアンスで確かめてください。'
+              tags:
+                - tag: scope
+                  value: security
+        - uuid: c75554a723684171bdfb8e515d5a4f83
+          name: 'NetConfig Manager: 基準からずれている機器の数'
+          type: DEPENDENT
+          key: ncm.baseline.drift
+          delay: '0'
+          value_type: UNSIGNED
+          description: 基準の世代からずれている機器の数。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_baseline_drift_devices
+                - value
+                - ''
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: changes
+        - uuid: f2cf0dca967f4703b7e567bf9ffcdb05
+          name: 'NetConfig Manager: 保存し忘れの機器の数'
+          type: DEPENDENT
+          key: ncm.startup.unsaved
+          delay: '0'
+          value_type: UNSIGNED
+          description: 保存し忘れ（startup と running の不一致）の機器の数。STARTUP_CHECK_ENABLED=false のときは値が出ません。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_startup_unsaved_devices
+                - value
+                - ''
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: changes
+        - uuid: 148904c483a6484abb735910574540de
+          name: 'NetConfig Manager: 未確認の変更の数'
+          type: DEPENDENT
+          key: ncm.changes.unreviewed
+          delay: '0'
+          value_type: UNSIGNED
+          description: 未確認の変更の数（CHANGE_REVIEW_DAYS 日以内）。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_changes_unreviewed
+                - value
+                - ''
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: changes
+        - uuid: 2b9dab0c9c49494f8bcd179e4a6536f3
+          name: 'NetConfig Manager: 想定外の変更の数'
+          type: DEPENDENT
+          key: ncm.changes.unexpected
+          delay: '0'
+          value_type: UNSIGNED
+          description: 「想定外」を付けた変更の数。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_changes_unexpected
+                - value
+                - ''
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: changes
+          triggers:
+            - uuid: 39396dc835264a9e886dddd3af1e5f14
+              expression: 'last(/NetConfig Manager by HTTP/ncm.changes.unexpected)>0'
+              name: 'NetConfig Manager: 想定外の変更があります'
+              event_name: 'NetConfig Manager: 「想定外」を付けた変更が {ITEM.LASTVALUE} 件あります'
+              priority: WARNING
+              description: 「想定外」を付けた変更が残っています。画面の変更の確認で内容を確かめ、対応したら解除してください。
+              manual_close: 'YES'
+              tags:
+                - tag: scope
+                  value: security
+        - uuid: c6ba0393860b473197b8d8495e2e65a4
+          name: 'NetConfig Manager: Ping の常時監視の対象の数'
+          type: DEPENDENT
+          key: ncm.ping.targets
+          delay: '0'
+          value_type: UNSIGNED
+          description: Ping の常時監視の対象の数（無効な機器を除く）。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_ping_monitor_targets
+                - value
+                - ''
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: ping
+        - uuid: 395ad188b02a48b5b6f40e19bcec6b14
+          name: 'NetConfig Manager: Ping の応答なしの数'
+          type: DEPENDENT
+          key: ncm.ping.down
+          delay: '0'
+          value_type: UNSIGNED
+          description: Ping の常時監視で「応答なし」になっている対象の数。Redis に届かないときは値が出ません。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_ping_monitor_down
+                - value
+                - ''
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: ping
+          triggers:
+            - uuid: ada09f871c744fca9fea4b35a5f1165d
+              expression: 'min(/NetConfig Manager by HTTP/ncm.ping.down,{$NCM.PING.DOWN.TIME})>0'
+              name: 'NetConfig Manager: Ping の応答がない機器があります'
+              event_name: 'NetConfig Manager: Ping の応答がない対象が {ITEM.LASTVALUE} 件あります'
+              priority: AVERAGE
+              description: 'Ping の常時監視で「応答なし」の対象が、{$NCM.PING.DOWN.TIME} の間ずっと残っています。機器・回線の障害か、メンテナンス時間帯の設定漏れが考えられます。'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: c36db9af580743c4a82ecf99fb852440
+          name: 'NetConfig Manager: 実施中のメンテナンス時間帯の数'
+          type: DEPENDENT
+          key: ncm.maintenance.active
+          delay: '0'
+          value_type: UNSIGNED
+          description: いま実施中のメンテナンス時間帯の数（対象が空のものを除く）。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_maintenance_windows_active
+                - value
+                - ''
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: maintenance
+        - uuid: f85fe3ad9ac44ec8bc5b3db4d94de76f
+          name: 'NetConfig Manager: バックアップの最終成功からの経過'
+          type: DEPENDENT
+          key: ncm.backup.last_success_age
+          delay: '0'
+          value_type: FLOAT
+          units: s
+          description: 最後に成功したバックアップからの経過秒。記録がないときは値が出ません。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_backup_last_success_age_seconds
+                - value
+                - ''
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: backup
+          triggers:
+            - uuid: 4a99018d95f044b89071de47d4f378a6
+              expression: 'last(/NetConfig Manager by HTTP/ncm.backup.last_success_age)>{$NCM.BACKUP.AGE.MAX}'
+              name: 'NetConfig Manager: バックアップが長時間成功していません'
+              event_name: 'NetConfig Manager: バックアップが {ITEM.VALUE} 秒（{$NCM.BACKUP.AGE.MAX} 秒超）成功していません'
+              priority: WARNING
+              description: '最後に成功したバックアップから {$NCM.BACKUP.AGE.MAX} 秒を超えています。バックアップの間隔に合わせてマクロを調整してください。'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: 96de07ed5a684c1f92e86931a22dd637
+          name: 'NetConfig Manager: ディスクの空きの割合'
+          type: DEPENDENT
+          key: ncm.disk.free_ratio
+          delay: '0'
+          value_type: FLOAT
+          description: 保存先のディスクの空きの割合（0〜1。複数あるときは最も少ないもの）。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_disk_free_ratio
+                - value
+                - ''
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: disk
+        - uuid: 349afe3210e24f90848f81d0d51fdcbc
+          name: 'NetConfig Manager: 証明書の期限までの日数'
+          type: DEPENDENT
+          key: ncm.cert.days_left
+          delay: '0'
+          value_type: FLOAT
+          units: 日
+          description: HTTPS の証明書の期限までの日数（切れていれば負の数）。確認できないときは値が出ません。
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - netconfig_cert_days_left
+                - value
+                - ''
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: ncm.metrics.get
+          tags:
+            - tag: component
+              value: cert
+      discovery_rules:
+        - uuid: 68a016843e504fce8ed479d031fad086
+          name: 'NetConfig Manager: システム状態の項目の検出'
+          type: DEPENDENT
+          key: ncm.component.discovery
+          delay: '0'
+          filter:
+            evaltype: AND
+            conditions:
+              - macro: '{#NCM.COMPONENT}'
+                value: '{$NCM.COMPONENT.MATCHES}'
+                formulaid: A
+              - macro: '{#NCM.COMPONENT}'
+                value: '{$NCM.COMPONENT.NOT_MATCHES}'
+                operator: NOT_MATCHES_REGEX
+                formulaid: B
+          description: 'netconfig_component_status のラベル component（db・redis・worker・beat・collect・disk・cert・backup など）ごとに、状態のアイテムとトリガーを作ります。項目はアプリ側で増減する（例: 有効にした機能の分だけ出る）ため、固定のアイテムにせず検出にしています。'
+          item_prototypes:
+            - uuid: 06266864f2b440c2be4fce53069fed7a
+              name: 'NetConfig Manager: システム状態 [{#NCM.COMPONENT}]'
+              type: DEPENDENT
+              key: 'ncm.component.status[{#NCM.COMPONENT}]'
+              delay: '0'
+              value_type: FLOAT
+              description: 'システム状態の項目 {#NCM.COMPONENT} の状態（0=正常 1=注意 2=異常 -1=確認できない・対象外）。'
+              preprocessing:
+                - type: PROMETHEUS_PATTERN
+                  parameters:
+                    - 'netconfig_component_status{component="{#NCM.COMPONENT}"}'
+                    - value
+                    - ''
+              master_item:
+                key: ncm.metrics.get
+              tags:
+                - tag: component
+                  value: system-status
+              trigger_prototypes:
+                - uuid: 0d72756cb7d84a62acf985583e02ca74
+                  expression: 'last(/NetConfig Manager by HTTP/ncm.component.status[{#NCM.COMPONENT}])=2'
+                  name: 'NetConfig Manager: システム状態の異常 [{#NCM.COMPONENT}]'
+                  event_name: 'NetConfig Manager: システム状態の項目 {#NCM.COMPONENT} が異常です'
+                  priority: HIGH
+                  description: '画面「システム状態」の項目 {#NCM.COMPONENT} が「異常」です。画面で内容を確かめてください。'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: 2c5e392cbb7340afb5f8a559a3ac4a82
+                  expression: 'last(/NetConfig Manager by HTTP/ncm.component.status[{#NCM.COMPONENT}])=1'
+                  name: 'NetConfig Manager: システム状態の注意 [{#NCM.COMPONENT}]'
+                  event_name: 'NetConfig Manager: システム状態の項目 {#NCM.COMPONENT} が注意です'
+                  priority: WARNING
+                  description: '画面「システム状態」の項目 {#NCM.COMPONENT} が「注意」です。画面で内容を確かめてください。'
+                  tags:
+                    - tag: scope
+                      value: availability
+          master_item:
+            key: ncm.metrics.get
+          preprocessing:
+            - type: PROMETHEUS_TO_JSON
+              parameters:
+                - netconfig_component_status
+          lld_macro_paths:
+            - lld_macro: '{#NCM.COMPONENT}'
+              path: $.labels['component']
+      tags:
+        - tag: class
+          value: application
+        - tag: target
+          value: netconfig-manager
+      macros:
+        - macro: '{$NCM.BACKUP.AGE.MAX}'
+          value: '129600'
+          description: 最後に成功したバックアップからの経過秒の上限（既定 36 時間）。バックアップの間隔に合わせて調整します。
+        - macro: '{$NCM.COLLECT.AGE.MAX}'
+          value: '172800'
+          description: 全機器のうち最も新しい収集の成功からの経過秒の上限（既定 2 日）。収集の間隔に合わせて調整します。
+        - macro: '{$NCM.COLLECT.FAIL.MAX}'
+          value: '0'
+          description: 収集に失敗している機器の数の上限。これを超えるとトリガーが発生します（0 なら 1 台でも失敗で発生）。
+        - macro: '{$NCM.COLLECT.FAIL.TIME}'
+          value: '15m'
+          description: 収集の失敗が何分続いたらトリガーにするか。
+        - macro: '{$NCM.COMPLIANCE.VIOLATING.MAX}'
+          value: '0'
+          description: コンプライアンス違反のある機器の数の上限。
+        - macro: '{$NCM.COMPONENT.MATCHES}'
+          value: '.*'
+          description: 検出するシステム状態の項目（component の値）を絞る正規表現。
+        - macro: '{$NCM.COMPONENT.NOT_MATCHES}'
+          value: 'CHANGE_IF_NEEDED'
+          description: '検出から除くシステム状態の項目（component の値）の正規表現。例: ^(images|vuln)$'
+        - macro: '{$NCM.HTTP.TIMEOUT}'
+          value: '30s'
+          description: HTTP エージェントのタイムアウト（アプリ側の集計は最大 20 秒で打ち切られ、その場合は netconfig_up だけが返ります。それより長くします。Zabbix 7.0 の HTTP エージェントの上限は 60 秒）。
+        - macro: '{$NCM.NODATA.TIME}'
+          value: '5m'
+          description: データが来ないときにトリガーにするまでの時間。取得の間隔（1m）より十分長くします。
+        - macro: '{$NCM.PING.DOWN.TIME}'
+          value: '5m'
+          description: Ping の応答なしが何分続いたらトリガーにするか。
+        - macro: '{$NCM.TOKEN}'
+          type: SECRET_TEXT
+          description: アプリの .env の METRICS_TOKEN と同じ値（24 文字以上）。ホストのマクロで設定します（テンプレートには書きません）。
+        - macro: '{$NCM.URL}'
+          value: 'https://ncm.example.internal'
+          description: アプリの URL（末尾のスラッシュなし）。/api/metrics はテンプレートが付けます。

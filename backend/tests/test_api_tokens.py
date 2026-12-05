@@ -216,6 +216,8 @@ ROUTES = {
     "POST /api/notifications/me/test": S,
     "GET /api/notifications/report-preview": S,  # 定期レポートの集計（機器名・件数。通知設定と同じくセッションだけ）
     "POST /api/notifications/me/report": S,  # 自分の宛先へ定期レポートを送る
+    "POST /api/notifications/me/verify-mail/resend": S,  # メールの宛先の確認のメールを送り直す（#30）
+    "POST /api/notifications/verify-mail": S,  # メールの宛先の確認（ログインしている本人だけ）
     "GET /api/notifications/groups": S,
     "POST /api/notifications/groups": S,
     "PUT /api/notifications/groups/{group_id}": S,

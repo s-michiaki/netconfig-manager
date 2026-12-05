@@ -138,6 +138,7 @@ netconfig-manager/
 │   ├── operations.md            # 運用（バックアップ・システム状態・監視・調査用のログ・暗号鍵の入れ替え）
 │   ├── features.md              # 機能（機器・収集・通知・ヘルプ・世代管理など）
 │   ├── security.md              # 権限とセキュリティ（監査ログ・RBAC・API トークン）
+│   ├── monitoring/              # 外部の監視システム（Zabbix 7.0・Prometheus）の設定の例と手順（テストで /api/metrics の名前と突き合わせる）
 │   └── development.md           # 開発（開発用の起動・テスト・ディレクトリ構成）
 ├── certs/                       # HTTPS の証明書（import_cert.sh で配置。Git 管理外）
 ├── certs-outbound/              # 外部への接続で追加で信頼する CA（OUTBOUND_CA_FILE。Git 管理外。README.md だけ管理）
@@ -174,6 +175,7 @@ netconfig-manager/
 │       │   ├── image_report.py  # コンテナのイメージの作成日時をアプリに記録（setup.sh が podman exec で実行）
 │       │   ├── encrypt_recordings.py  # 既存の平文のターミナル記録を暗号化（podman exec で実行）
 │       │   ├── rotate_key.py    # 暗号鍵の入れ替え: 古い鍵（DEVICE_ENCRYPTION_KEY_OLD）のデータを今の鍵で暗号化し直す（podman exec で実行）
+│       │   ├── reset_admin.py   # 管理者がログインできなくなったときの復旧: パスワードの設定し直し・2 段階認証の解除・ログインの制限の解除（podman exec で実行）
 │       │   ├── wait_for_db.py   # worker・beat の起動時に、DB のマイグレーションの完了を待つ（Celery の起動のシグナルから呼ぶ。上限 STARTUP_DB_WAIT_SEC）
 │       │   └── selfcheck.py     # 更新後の自己診断（worker・スケジューラーが動くか。setup.sh が実行）
 │       ├── core/

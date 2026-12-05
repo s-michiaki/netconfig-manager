@@ -20,11 +20,26 @@ async function setup(page: Page) {
   await operate(page);
 }
 
-/** 利用者の操作（クリック）。サーバーへの合図が送られるのを待つ */
-async function operate(page: Page) {
+/** 画面が「サーバーが数えた最後の操作の時刻」として覚えている値（src/idle.tsx の ncm.idle.sent。偽の時計の時刻） */
+const sentAt = (page: Page) => page.evaluate(() => Number(localStorage.getItem("ncm.idle.sent")) || 0);
+
+/**
+ * 操作（action）をして、サーバーへの合図（POST /api/auth/activity）が 200 で返り、**画面がそれを記録する**のまで待つ。
+ * 応答の到着（waitForResponse）だけを待つと、画面が応答を受けて ncm.idle.sent を書く前に、次の操作・時計の進めが走ることがある
+ * （書く前にクリックすると、間引きの判定が古い時刻で行われて合図が余計に送られ、時計を進めると期限切れとして扱われる）。
+ * 応答の待ちは、時計を進める・クリックするなどの action より前に仕掛ける
+ */
+async function activitySent(page: Page, action: () => Promise<unknown>) {
+  const before = await sentAt(page);
   const sent = page.waitForResponse((r) => r.url().endsWith("/api/auth/activity") && r.request().method() === "POST");
-  await page.locator(".page-title").first().click();
+  await action();
   expect((await sent).status()).toBe(200);
+  await expect.poll(() => sentAt(page)).toBeGreaterThan(before);
+}
+
+/** 利用者の操作（クリック）。サーバーへの合図が送られ、画面が記録するのを待つ */
+async function operate(page: Page) {
+  await activitySent(page, () => page.locator(".page-title").first().click());
 }
 
 test("操作が無いと 1 分前に予告が出て「続ける」で消え、時間が来るとログイン画面へ移って理由を表示する", async ({ page }) => {
@@ -36,9 +51,7 @@ test("操作が無いと 1 分前に予告が出て「続ける」で消え、�
   await expect(warning(page)).toContainText("まもなくログアウトします");
   await expect(page.getByTestId("idle-remaining")).toHaveText(/^\d+$/);
   // 「続ける」はサーバーへすぐに送る
-  const sent = page.waitForResponse((r) => r.url().endsWith("/api/auth/activity"));
-  await warning(page).getByRole("button", { name: "続ける" }).click();
-  expect((await sent).status()).toBe(200);
+  await activitySent(page, () => warning(page).getByRole("button", { name: "続ける" }).click());
   await expect(warning(page)).toHaveCount(0);
   // 続けたあとも操作が無ければ、30 分で切れる（スリープから戻ったときと同じく、時刻の差で判定する）
   await page.clock.fastForward(31 * MIN);
@@ -56,9 +69,7 @@ test("予告は「続ける」にフォーカスし、Esc でも続けられる�
   await page.clock.fastForward(29 * MIN);
   await expect(warning(page)).toBeVisible();
   await expect(warning(page).getByRole("button", { name: "続ける" })).toBeFocused();
-  const sent = page.waitForResponse((r) => r.url().endsWith("/api/auth/activity"));
-  await page.keyboard.press("Escape");
-  expect((await sent).status()).toBe(200);
+  await activitySent(page, () => page.keyboard.press("Escape"));
   await expect(warning(page)).toHaveCount(0);
   const logout = page.waitForRequest((r) => r.url().endsWith("/api/auth/logout"));
   await page.clock.fastForward(31 * MIN);
@@ -73,9 +84,7 @@ test("クリック・キー入力があれば予告は出ない", async ({ page 
   await page.clock.fastForward(20 * MIN); // ログインから 41 分。最後の操作から 20 分
   await expect(warning(page)).toHaveCount(0);
   // キー入力も操作に数える
-  const sent = page.waitForResponse((r) => r.url().endsWith("/api/auth/activity"));
-  await page.keyboard.press("Shift");
-  expect((await sent).status()).toBe(200);
+  await activitySent(page, () => page.keyboard.press("Shift"));
   await page.clock.fastForward(20 * MIN);
   await expect(warning(page)).toHaveCount(0);
   await expect(page).toHaveURL(/\/devices/);
@@ -85,9 +94,8 @@ test("間引いて送らなかった操作も、予告を出す前に送って�
   await setup(page);
   await page.clock.fastForward(10_000);
   await page.locator(".page-title").first().click(); // 前の合図から 60 秒たっていないので、まだ送らない
-  const sent = page.waitForResponse((r) => r.url().endsWith("/api/auth/activity"));
-  await page.clock.fastForward(29 * MIN); // 予告の時間に、送っていない操作を送る（予告は出さない）
-  expect((await sent).status()).toBe(200);
+  // 予告の時間に、送っていない操作を送る（予告は出さない）。応答の待ちは、時計を進める前に仕掛ける
+  await activitySent(page, () => page.clock.fastForward(29 * MIN));
   await page.clock.runFor(2_000);
   await expect(warning(page)).toHaveCount(0);
 });

@@ -11,6 +11,7 @@
 - [外部の監視システムから監視する（Prometheus 形式）](#外部の監視システムから監視するprometheus-形式)
 - [調査用のログをまとめる（起動しない・動きがおかしいとき）](#調査用のログをまとめる起動しない動きがおかしいとき)
 - [暗号鍵の入れ替え](#暗号鍵の入れ替え)
+- [管理者がログインできなくなったとき](#管理者がログインできなくなったとき)
 - [前の版へ戻す](#前の版へ戻す)
 
 ## バックアップと復元
@@ -93,6 +94,7 @@ sudo bash /opt/netconfig-manager/scripts/restore.sh /var/backups/netconfig-manag
     - コマンドの実行・データの送り先・暗号化・世代: `BACKUP_*`（`BACKUP_POST_COMMAND` は root でコマンドとして実行される。`BACKUP_KEEP_DAYS`・`BACKUP_COPY_KEEP_DAYS` を 0 にすると次の定期バックアップで世代が消える。`BACKUP_COPY_DIR`・`BACKUP_ENCRYPT_PASSPHRASE_FILE`・`BACKUP_ON_CALENDAR`・`BACKUP_COPY_REQUIRE_MOUNT` なども）・`ENV_BACKUP_KEEP`・`GIT_EXPORT_*`
     - 外への口・接続先: `OUTBOUND_*`・`PUBLIC_URL`・`ALLOWED_ORIGINS`・`HTTP_PORT`・`HTTPS_PORT`・`VULN_ENABLED`・`VULN_SOURCES`
     - 守りを弱める: `SSH_HOST_KEY_POLICY`・`TERMINAL_LOG_ENCRYPT`・`TERMINAL_LOG_TEXT`・`LOGIN_*`・`IDLE_TIMEOUT_MIN`（無操作でのログアウト）・`HTTPS_REQUIRED`（HTTPS の必須化。証明書も戻すため、今の値を保つ扱いにはしていません）・`USER_INACTIVE_DAYS`（`0` にすると使われていないアカウントの注意が消える）・`SYSTEM_*`（監視・通知）・`ADMIN_*`
+    - 守りを弱める（通知のメール）: `MAIL_VERIFY_RECIPIENTS`（`false` にすると、通知のメールの宛先を本人が確かめずに送る）
     - できることを広げる: `API_TOKEN*`（`API_TOKENS_ENABLED`・`API_TOKEN_MAX_DAYS`）・`COMMAND_RUN_ENABLED`
     - 記録を消す: `*_RETENTION_DAYS`・`PING_HISTORY_DAYS`
     - podman・podman-compose の動き: `PODMAN_*`・`COMPOSE_*`
@@ -206,6 +208,8 @@ scrape_configs:
 ```
 
 Zabbix では、「HTTP エージェント」のアイテム（URL `https://netconfig.example.com/api/metrics`・ヘッダー `Authorization: Bearer <値>`）で本文を取り、「依存アイテム」の前処理「Prometheus パターン」（Zabbix 4.2 以降）で値を取り出せます。
+
+**そのまま取り込める設定の例**（Zabbix 7.0 のテンプレート、Prometheus の `scrape_configs` とアラートのルール）と手順は、[docs/monitoring/](monitoring/README.md) にあります。Zabbix・Prometheus の実機での取り込みは確かめていない例なので、README の「確認していないこと」を先に読んでください。
 
 ### 出る項目（機器ごとの値は出しません）
 
@@ -324,6 +328,70 @@ bash /opt/netconfig-manager/scripts/collect_logs.sh
 - 古い値で読める必要のあるデータは無いので、`DEVICE_ENCRYPTION_KEY_OLD` のような移行の期間はありません
 - 使えなくならないもの: API トークン・2 段階認証（認証アプリの登録と予備コード）・パスワード（どれも `SECRET_KEY` を使わずに保存しています）
 - 両方を入れ替えるときは、`.env` を一度に書き換えて `setup.sh` を 1 回実行してかまいません（`DEVICE_ENCRYPTION_KEY` の 3. と、`SECRET_KEY` の 2. を同時に）
+
+## 管理者がログインできなくなったとき
+
+管理者がだれもログインできない（初期管理者のパスワードを忘れた・2 段階認証の端末を失った・管理者をすべて無効にした・ログインの制限で止まっている）ときに、**サーバーに入れる人**が `reset_admin` で管理者のアカウントを戻す手順です。ほかの管理者がログインできるなら、その人が「ユーザー管理」でリセットしてください（この道具は使いません）。
+
+1. **管理者の一覧を見る**（何も変えません。コンテナ名は `podman ps` で確認）
+   ```bash
+   sudo podman exec <backend のコンテナ> python -m app.tools.reset_admin
+   ```
+   利用者名・有効か・2 段階認証の有無・パスワードの変更待ちか・最終ログイン・ログインの制限の有無と、接続元ごとのログインの制限（残り時間）を表示します
+2. **パスワードを設定し直す**（`-it` を付ける。実行の前に、対象と行うことを表示して確認を求めます）
+   ```bash
+   sudo podman exec -it <backend のコンテナ> python -m app.tools.reset_admin --user admin
+   sudo podman exec -it <backend のコンテナ> python -m app.tools.reset_admin --user admin --reset-mfa   # 2 段階認証の端末を失った
+   sudo podman exec -it <backend のコンテナ> python -m app.tools.reset_admin --user admin --enable      # 無効にしてしまった
+   ```
+   - 新しいパスワードは道具が乱数で作り（24 文字）、**1 回だけ表示**します。すぐにログインしてください。**次のログインで変更を求められます**
+   - 自分で決めたパスワードにするときは `--stdin`（端末なら 2 回入力。アプリのパスワードの決まり＝10 文字以上・72 バイト以内を確かめます）。パスワードを引数に書く方法はありません（シェルの履歴・プロセスの一覧に残るため）
+   - 行うこと: パスワードの設定し直し・次のログインでの変更の要求、既存のログインの無効化（トークンの世代を上げる）、API トークンの全失効、その利用者のログインの制限（すべての接続元の分）の解除、監査ログ（「管理者のパスワードの設定し直し（サーバー上のコマンド）」）への記録。2 段階認証の解除（予備コードも消す）・有効化は、`--reset-mfa`・`--enable` を付けたときだけ
+   - 「システムの通知」を受け取る通知先があれば、「管理者のパスワードがサーバー上のコマンドでリセットされました」を送ります（心当たりの無い通知は、サーバーへの侵入を疑ってください）
+   - 開いているターミナル・Ping 監視の接続は、この道具からは切れません（アプリの別のプロセスが持っているため）。道具は、記録の上で終わっていないターミナルの数を表示します（backend が落ちた場合は、終わっていても数に入ります。Ping 監視は数えません）。乗っ取りの疑いがあるときは、下の「乗っ取りの疑いがあるとき」の手順を行ってください
+3. **ログインの制限だけを外す**（パスワードは変えない）
+   ```bash
+   sudo podman exec -it <backend のコンテナ> python -m app.tools.reset_admin --user admin --unlock
+   ```
+   - 外すのは「ユーザー名 × 接続元」の制限（その利用者の分。すべての接続元）だけです。**接続元ごとの制限**（ユーザー名を変えながらの試行で止まったもの）は外しません。同じ接続元の総当たりを止めているものなので、一覧に出る残り時間（`LOGIN_LOCK_MIN` 分）が過ぎるのを待つか、別の接続元からログインしてください
+   - Redis に届かないときは何もせずに止まります（Redis が止まっている間は、アプリは制限せずにログインを通します）
+
+- **管理者が 1 人もいないとき**（全員を降格・削除した）: `--user <既存の利用者> --promote` で既存の利用者を管理者にできます（有効な管理者が 1 人もいないときだけ。新しい利用者は作りません）。無効な管理者がいるだけなら、`--enable` で有効に戻してください
+- 管理者でない利用者は対象にできません（管理者が「ユーザー管理」でリセットします）
+- 標準入力が端末でなく `--yes` も無いときは、何もせずに止まります（スクリプトから使うときは、内容を確かめたうえで `--yes`）
+- 監査ログの「だれが」は「サーバー上のコマンド」、詳細に実行した OS の利用者名とホスト名が残ります（コンテナの中なので、利用者はコンテナの利用者＝uid 10001、ホストはコンテナの ID です。サーバーのだれが実行したかは、サーバーの `sudo` の記録で確かめてください）。パスワードは残しません。監査ログを書けなかったときは、変更もしません
+- 終了コード: 0 = 正常 / 1 = 中止した（確認で止めた・確認できない） / 2 = 対象が無い・検査で弾いた / 3 = DB・Redis に届かない
+- 権限の考え方は [セキュリティ](security.md) の「初期管理者のパスワード（控え方と、失ったとき）」
+
+### 乗っ取りの疑いがあるとき
+
+パスワードを忘れたのではなく、**ほかのだれかが管理者のアカウントを使っていた疑い**があるとき（身に覚えの無いパスワードの変更・2 段階認証の設定で入れなくなった、など）は、パスワードを戻しただけでは次のものが残ります。
+
+- 攻撃者が開いたままのターミナル・Ping 監視（WebSocket は接続の初めにしか認証しないので、backend を再起動するまで切れません）
+- 実行中・待ち行列のコマンドの一括実行、攻撃者が作ったスケジュール
+- 攻撃者が作った利用者・管理者に変えた利用者、変えられた通知先（通知を止められている・外へ送られている）
+- ほかの利用者の API トークン（`reset_admin` が失効させるのは、対象の利用者の分だけです）
+
+手順（コンテナ名は `podman ps` で確認）:
+
+1. **パスワードを戻すときに `--reset-mfa` も付ける**（攻撃者が自分の認証アプリを登録していた場合に備えます）
+   ```bash
+   sudo podman exec -it <backend のコンテナ> python -m app.tools.reset_admin --user admin --reset-mfa
+   ```
+2. **backend と worker を再起動する**（開いたままのターミナル・Ping 監視と、実行中のコマンドの一括実行が切れます）
+   ```bash
+   sudo podman restart <backend のコンテナ> <worker のコンテナ>
+   ```
+   待ち行列に残っていた実行は、再起動のあとに動くことがあります。次の 3. で確かめてください
+3. **監査ログで、その利用者の操作を確かめる**（画面の「監査ログ」で利用者・操作の種類で絞る）。とくに次の操作を見て、身に覚えの無いものは元に戻します
+   - 利用者: `user.create`・`user.update`（ロールの変更・有効化・パスワードのリセット）・`user.delete`・`user.mfa_reset`・`user_group.update`
+   - 自分のアカウント: `auth.password_change`・`auth.mfa_enable`・`auth.mfa_disable`
+   - API トークン: `api_token.create`（ほかの利用者の分も。不要なものは「ユーザー管理」の「トークンを失効」で失効させる）
+   - スケジュール: `schedule.create`・`schedule.update`
+   - コマンドの実行: `command.run`・`command.export`・`config.export`・`config.download`
+   - 通知・メール: `notify.update`・`mail.update`
+   - 機器・認証情報: `device.update`・`credential_profile.update`・`jump_host.update`
+4. **機器の認証情報を入れ替える**: 管理者はターミナル・コマンドの実行・コンフィグの取得で機器に入れます。攻撃者が機器の設定を変えた・ログインのアカウントを足した可能性もあるので、機器側のパスワード・鍵を入れ替え、アプリの機器・踏み台・認証情報プロファイルの登録を更新します。サーバーそのものに入られた疑いがあるときは、`.env` の鍵も入れ替えます（上の「暗号鍵の入れ替え」）
 
 ## 前の版へ戻す
 

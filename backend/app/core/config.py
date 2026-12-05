@@ -231,6 +231,9 @@ class Settings(BaseSettings):
     # --- 通知 ---
     # 利用者がブラウザで開く URL（例: https://netconfig.example.local）。通知に画面へのリンクを付けるのに使う。空ならリンクなし
     PUBLIC_URL: str = ""
+    # 通知のメールの宛先を、本人が確かめてから使う（#30）。オペレーター・閲覧者が登録・変更したアドレスには確認のメールを送り、
+    # 確認が済むまで通知・テスト送信・定期レポートを送らない（services/mail_verify.py）。false で以前と同じ（確認なしで送る）
+    MAIL_VERIFY_RECIPIENTS: bool = True
 
     @field_validator("ADMIN_PASSWORD", mode="before")
     @classmethod

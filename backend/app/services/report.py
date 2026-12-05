@@ -60,7 +60,7 @@ from app.models.device import CollectLog, ConfigBaseline, ConfigReview, ConfigSn
 from app.models.notification import NotificationSetting, ReportSend, UserGroup, UserGroupMember
 from app.models.ping import PingTarget
 from app.models.user import User
-from app.services import mail, notify, system
+from app.services import mail, mail_verify, notify, system
 from app.services.activity import record as record_activity
 from app.services.config_service import first_commit_hash, peek_first_commit
 
@@ -590,7 +590,10 @@ async def eligible_settings(db: AsyncSession) -> list[Eligible]:
     """定期レポートを送る設定（宛先があり、mode が custom で、report が off でないもの）"""
     rows = (await db.execute(select(NotificationSetting).where(
         NotificationSetting.mode == "custom", NotificationSetting.report != "off"))).scalars().all()
-    rows = [s for s in rows if notify.has_target(s) and s.report_kinds]
+    # 送れる通知先が 1 つも無い設定（メールの宛先がすべて確認待ち。#30）は対象にしない（失敗・取り戻しの記録を増やさない）
+    verified = await mail_verify.verified_pairs(db)
+    rows = [s for s in rows if notify.has_target(s) and s.report_kinds
+            and mail_verify.filter_targets(s, notify.setting_targets(s), verified)[0]]
     if not rows:
         return []
     users = {u.id: u for u in (await db.execute(select(User).where(User.is_active.is_(True)))).scalars()}
@@ -708,7 +711,8 @@ async def _send_one(db: AsyncSession, el: Eligible, kind: str, start: datetime, 
     s = el.setting
     try:
         report = await build_report(db, kind, start, end, s, el.include_admin, now)
-        dests = [notify.Destination(k, u, {s.id}, {el.label}) for k, u in notify.setting_targets(s)]
+        targets, _ = await mail_verify.split_targets(db, s, notify.setting_targets(s))  # 確認待ちのメールには送らない
+        dests = [notify.Destination(k, u, {s.id}, {el.label}) for k, u in targets]
         res = await notify._deliver(db, "report", [(d, build_payload(d.kind, report), None) for d in dests], None)
         return res["sent"] > 0
     except Exception as e:  # noqa: BLE001 - 1 つの設定の失敗でほかの設定のレポートを止めない
@@ -877,7 +881,10 @@ async def send_now(db: AsyncSession, setting: NotificationSetting, user: User, k
     """自分の設定の宛先へ、直前の期間（先週・先月）のレポートを送る。{宛先の種類: エラー or None}（テスト送信と同じ形）"""
     report = await preview_report(db, setting, user, kind, now_local)
     cfg = await mail.load_config(db) if setting.emails else None
-    targets = notify.setting_targets(setting)
+    # 確認待ちのメールの宛先には送らず、その旨を結果に入れる（#30）
+    targets, blocked = await mail_verify.split_targets(db, setting, notify.setting_targets(setting))
     results = await notify.send_all([(k, url, build_payload(k, report)) for k, url in targets], cfg)
     await mail.record_last([err for (k, _), err in zip(targets, results, strict=True) if k == "email"])
-    return {(f"email:{url}" if k == "email" else k): err for (k, url), err in zip(targets, results, strict=True)}
+    out = {(f"email:{url}" if k == "email" else k): err for (k, url), err in zip(targets, results, strict=True)}
+    out.update({f"email:{a}": mail_verify.BLOCKED_MESSAGE for a in blocked})
+    return out

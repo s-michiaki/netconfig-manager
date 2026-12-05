@@ -21,7 +21,7 @@ from app.models.device import (
     Tag,
 )
 from app.models.ignore_rule import ConfigIgnoreRule
-from app.models.mail import MailServer
+from app.models.mail import MailAddressVerification, MailServer, MailVerifySend
 from app.models.maintenance import MaintenanceWindow
 from app.models.monitoring import FwHitStatus, FwRuleHit, IfSample, MonInterface, SnmpSetting
 from app.models.notification import NotificationSetting, ReportSend, UserGroup, UserGroupMember
@@ -55,7 +55,9 @@ __all__ = [
     "FwRuleHit",
     "IfSample",
     "JumpHost",
+    "MailAddressVerification",
     "MailServer",
+    "MailVerifySend",
     "MaintenanceWindow",
     "MonInterface",
     "NotificationSetting",

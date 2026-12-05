@@ -59,6 +59,16 @@ test("メールサーバーを設定し、自分の通知にメールの宛先�
     await expect(page.locator(".ntf-ok")).toHaveText("保存しました");
     await page.reload();
     await expect(page.getByLabel(/^メールの宛先/)).toHaveValue("ops@example.test\nteam@example.test");
+    // 管理者が登録した宛先は確認なしで確認済み（#30。閲覧者・オペレーターの確認の流れは backend/tests/test_mail_verify.py）
+    const verify = page.getByTestId("email-verify");
+    await expect(verify.locator(".badge-success", { hasText: "確認済み" })).toHaveCount(2);
+    await expect(verify.getByRole("button", { name: "確認メールを再送" })).toHaveCount(0);
+
+    // 確認の画面: リンクから開いても、ボタンを押すまで確認しない。誤ったコードは理由を出す
+    await page.goto("/verify-mail?token=AAAABBBBCCCCDDDD");
+    await expect(page.locator(".page-title")).toHaveText("メールアドレスの確認");
+    await page.getByRole("button", { name: "確認する" }).click();
+    await expect(page.locator(".form-error")).toContainText("確認できません");
   } finally {
     await cleanup(page);
   }

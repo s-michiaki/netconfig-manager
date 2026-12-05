@@ -9,6 +9,7 @@ from typing import ClassVar
 
 import jwt
 import pytest
+from conftest import confirm_mail
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
@@ -288,7 +289,8 @@ def test_server_settings_api(api, smtp):
     r = c.post("/api/mail/server/test", json={"to": "ops@other.test"}, headers=admin).json()
     assert not r["ok"] and "送れません" in r["error"]
     assert c.get("/api/mail/server", headers=admin).json()["last_result"]["ok"] is False
-    logs = c.get("/api/audit/", params={"action": "mail.update"}, headers=admin).json()
+    logs = c.get("/api/audit/logs", params={"action": "mail.update"}, headers=admin).json()["items"]
+    assert logs  # 記録がある（無い一覧で素通りしない）
     assert "smtp-secret-pw" not in json.dumps(logs)
 
 
@@ -305,6 +307,10 @@ def test_email_notifications(api, smtp):
     r = c.put("/api/notifications/me", json={"mode": "custom", "email_to": "me@example.test\nteam@example.test",
                                              "on_system": True}, headers=viewer)
     assert r.status_code == 200 and r.json()["email_to"] == ["me@example.test", "team@example.test"]
+    # 閲覧者が登録した宛先は確認待ち。確認のメールのコードで確かめてから送られる（#30。詳しくは test_mail_verify.py）
+    assert r.json()["verify_mail"] == {"me@example.test": "sending", "team@example.test": "sending"}
+    for a in ("me@example.test", "team@example.test"):
+        confirm_mail(c, viewer, smtp.sent, a)
     # 管理者も同じ宛先（大文字小文字違い）→ 1 通だけ
     c.put("/api/notifications/me", json={"mode": "custom", "email_to": "Team@example.test", "on_system": True},
           headers=admin)

@@ -15,6 +15,7 @@ on_system（システムの異常）は機器に結び付かないため、対�
   同じ Webhook URL・同じメールの宛先は1回だけ送る（グループの Webhook はメンバーが何人いても1回）。
   メールは宛先ごとに 1 通（ほかの宛先を見せない）。送信の設定（SMTP・OAuth 2.0）は services/mail.py。
   メンバーがいない・全員が個別設定のグループの Webhook には送らない。
+  利用者の設定のメールの宛先は、本人が確かめたもの（services/mail_verify.py）だけに送る（MAIL_VERIFY_RECIPIENTS。#30）。
 
 メンテナンス時間帯（services/maintenance.py）の中にある機器に関する通知（変更・違反・収集の失敗・機器情報の変化・
 基準からのずれ・保存し忘れ）は mute_filter で止め、アクティビティ（notify.muted）に残す。
@@ -45,7 +46,7 @@ from app.models.device import Device, DeviceGroup
 from app.models.maintenance import MaintenanceWindow
 from app.models.notification import NotificationSetting, UserGroup, UserGroupMember
 from app.models.user import User
-from app.services import inventory, mail, maintenance
+from app.services import inventory, mail, mail_verify, maintenance
 from app.services.activity import record as record_activity
 
 logger = logging.getLogger(__name__)
@@ -229,9 +230,12 @@ async def resolve_destinations(db: AsyncSession, device_group_id: str | None,
         memberships.setdefault(m.user_id, []).append(m.group_id)
 
     dests: dict[tuple[str, str], Destination] = {}
+    verified = await mail_verify.verified_pairs(db)  # 確認待ちのメールの宛先には送らない（#30）
 
     def add(s: NotificationSetting, label: str) -> None:
         for kind, url in setting_targets(s):
+            if not mail_verify.target_allowed(s, kind, url, verified):
+                continue
             key = (kind, url.lower() if kind == "email" else url)
             d = dests.setdefault(key, Destination(kind, url))
             d.setting_ids.add(s.id)
@@ -975,9 +979,12 @@ async def resolve_user_destinations(db: AsyncSession, user_id: str) -> list[Dest
     if user is None or not user.is_active:
         return []
     dests: dict[tuple[str, str], Destination] = {}
+    verified = await mail_verify.verified_pairs(db)  # 確認待ちのメールの宛先には送らない（#30）
 
     def add(s: NotificationSetting, label: str) -> None:
         for kind, url in setting_targets(s):
+            if not mail_verify.target_allowed(s, kind, url, verified):
+                continue
             key = (kind, url.lower() if kind == "email" else url)
             d = dests.setdefault(key, Destination(kind, url))
             d.setting_ids.add(s.id)
@@ -1028,10 +1035,13 @@ async def wants_any(db: AsyncSession, event: str) -> bool:
         NotificationSetting.mode == "custom", col.is_(True)).limit(1))).first() is not None
 
 
-async def send_test(s: NotificationSetting, owner_label: str,
-                    cfg: "mail.MailConfig | None" = None) -> dict[str, str | None]:
-    """設定されている通知先へテスト通知を送る。{kind: エラー or None}（メールは宛先ごとに "email:<宛先>"）"""
-    targets = setting_targets(s)
+async def send_test(s: NotificationSetting, owner_label: str, cfg: "mail.MailConfig | None" = None,
+                    targets: list[tuple[str, str]] | None = None) -> dict[str, str | None]:
+    """設定されている通知先へテスト通知を送る。{kind: エラー or None}（メールは宛先ごとに "email:<宛先>"）
+
+    targets: 送る通知先（省略時は設定のすべて。確認待ちのメールの宛先を除くときに呼び出し側が渡す。#30）
+    """
+    targets = setting_targets(s) if targets is None else targets
     results = await send_all([(k, url, build_test_payload(k, owner_label)) for k, url in targets], cfg)
     await mail.record_last([err for (k, _), err in zip(targets, results, strict=True) if k == "email"])
     return {(f"email:{url}" if k == "email" else k): err for (k, url), err in zip(targets, results, strict=True)}

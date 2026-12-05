@@ -39,6 +39,7 @@ const HistoryPage = lazyPage(() => import("./pages/HistoryPage"));
 const JumpHostsPage = lazyPage(() => import("./pages/JumpHostsPage"));
 const CredentialProfilesPage = lazyPage(() => import("./pages/CredentialProfilesPage"));
 const NotificationsPage = lazyPage(() => import("./pages/NotificationsPage"));
+const VerifyMailPage = lazyPage(() => import("./pages/VerifyMailPage"));
 const PingPage = lazyPage(() => import("./pages/PingPage"));
 const SchedulePage = lazyPage(() => import("./pages/SchedulePage"));
 const TerminalPage = lazyPage(() => import("./pages/TerminalPage"));
@@ -399,6 +400,7 @@ function Layout() {
           <Route path="/ignore-rules" element={<RequirePerm perm={PERM.CONFIG_IGNORE}><IgnoreRulesPage /></RequirePerm>} />
           <Route path="/compliance" element={<RequirePerm perm={PERM.COMPLIANCE_READ}><CompliancePage /></RequirePerm>} />
           <Route path="/notifications" element={<RequirePerm perm={PERM.NOTIFY_SELF}><NotificationsPage /></RequirePerm>} />
+          <Route path="/verify-mail" element={<RequirePerm perm={PERM.NOTIFY_SELF}><VerifyMailPage /></RequirePerm>} />
           <Route path="/maintenance" element={<RequirePerm perm={PERM.MAINTENANCE_READ}><MaintenancePage /></RequirePerm>} />
           <Route path="/activity" element={<RequirePerm perm={PERM.ACTIVITY_READ}><ActivityPage /></RequirePerm>} />
           <Route path="/audit" element={<RequirePerm perm={PERM.AUDIT_READ}><AuditPage /></RequirePerm>} />

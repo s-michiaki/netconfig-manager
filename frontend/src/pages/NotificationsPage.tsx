@@ -41,7 +41,12 @@ interface Notification {
   report: ReportMode;
   last_sent_at: string | null;
   last_error: string | null;
+  /** メールの宛先ごとの確認の状態（自分の設定だけ。確認を使わない設定では空） */
+  email_verify?: EmailVerify[];
+  /** 保存したときに送る確認のメール（{宛先: "sending"}。送るのは応答のあと。結果は email_verify の last_sent_at・last_error） */
+  verify_mail?: Record<string, string> | null;
 }
+interface EmailVerify { address: string; verified: boolean; last_sent_at: string | null; expires_at: string | null; last_error?: string | null; }
 interface GroupSummary { id: string; name: string; notification: Notification; }
 interface MyNotification extends Notification { groups: GroupSummary[]; }
 interface DeviceGroup { id: string; name: string; color: string | null; }
@@ -175,6 +180,9 @@ function TargetForm({
           placeholder="network-team@example.com" />
         <p className="ntf-muted" style={{ marginTop: 4 }}>
           送信には管理者による「メールサーバー」の設定が必要です。宛先ごとに 1 通ずつ送ります（ほかの宛先は見えません）
+          {idPrefix === "me"
+            ? "。管理者以外が新しく登録したアドレスには確認のメールを送り、確認が済むまで通知を送りません"
+            : "。グループの宛先は管理者が設定するため、確認なしで送ります"}
         </p>
       </div>
       <div className="form-group">
@@ -241,6 +249,84 @@ function TestResult({ r }: { r: Record<string, string> | null }) {
           {k.startsWith("email:") ? `メール（${k.slice(6)}）` : KIND_LABEL[k]}: {v === "ok" ? <span style={{ color: "var(--color-success)" }}>送信しました</span> : <span style={{ color: "var(--color-danger)" }}>{v}</span>}
         </div>
       ))}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- メールの宛先の確認（#30）
+
+/** 自分のメールの宛先ごとの「確認待ち／確認済み」と、確認のメールの再送・確認コードの入力 */
+function EmailVerifyPanel({ items, sending, onChanged }: {
+  items: EmailVerify[]; sending: Record<string, string> | null; onChanged: () => Promise<void>;
+}) {
+  const [code, setCode] = useState("");
+  const [msg, setMsg] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState("");
+  if (items.length === 0) return null;
+  const pending = items.filter((i) => !i.verified);
+
+  const resend = async (address: string) => {
+    setBusy(address); setMsg(""); setError("");
+    try {
+      const r = await api.post<{ verified: boolean; message?: string }>("/notifications/me/verify-mail/resend", { address });
+      setMsg(r.data.verified ? (r.data.message ?? "確認なしで通知を送ります") : `${address} へ確認のメールを送りました`);
+      await onChanged();
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy("");
+    }
+  };
+  const verify = async () => {
+    setBusy("code"); setMsg(""); setError("");
+    try {
+      const r = await api.post<{ address: string }>("/notifications/verify-mail", { token: code });
+      setMsg(`${r.data.address} を確認しました`);
+      setCode("");
+      await onChanged();
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  return (
+    <div className="ntf-section" data-testid="email-verify">
+      <span className="form-label">メールの宛先の確認</span>
+      <table className="data-table">
+        <tbody>
+          {items.map((i) => (
+            <tr key={i.address}>
+              <td>{i.address}</td>
+              <td style={{ whiteSpace: "nowrap" }}>{i.verified ? <span className="badge badge-success">確認済み</span> : <span className="badge badge-warning">確認待ち</span>}</td>
+              <td className="ntf-muted">
+                {!i.verified && (i.last_error
+                  ? <span style={{ color: "var(--color-danger)" }}>確認のメールを送れませんでした（{i.last_error}）</span>
+                  : i.last_sent_at ? `確認のメールを送信: ${fmt(i.last_sent_at)}（期限 ${fmt(i.expires_at)}）`
+                    : sending?.[i.address] ? "確認のメールを送っています（少したってから「再読み込み」で結果を確かめられます）" : "確認のメールは未送信")}
+              </td>
+              <td style={{ whiteSpace: "nowrap" }}>{!i.verified && <button className="btn btn-sm" onClick={() => resend(i.address)} disabled={busy !== ""}>{busy === i.address ? "送信中..." : "確認メールを再送"}</button>}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {pending.length > 0 && (
+        <>
+          <button className="btn btn-sm" style={{ marginTop: 6 }} onClick={() => { setMsg(""); setError(""); onChanged().catch((e) => setError(errorMessage(e))); }}>再読み込み</button>
+          <p className="ntf-muted" style={{ marginTop: 6 }}>
+            確認待ちのアドレスには、確認のメール以外（通知・テスト通知・定期レポート）を送りません。届いたメールのリンクを開くか、メールの確認コードを入力してください（期限は 24 時間。続けて再送できるのは 10 分おき・1 日 3 回まで）
+          </p>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <input value={code} onChange={(e) => setCode(e.target.value)} placeholder="確認コード（XXXX-XXXX-…）" aria-label="確認コード"
+              style={{ maxWidth: 360 }} autoComplete="off" />
+            <button className="btn" onClick={verify} disabled={busy !== "" || !code.trim()}>確認コードを入力して確認</button>
+          </div>
+        </>
+      )}
+      {error && <p className="form-error">{error}</p>}
+      {msg && <p className="ntf-ok">{msg}</p>}
     </div>
   );
 }
@@ -323,6 +409,7 @@ function MyTab({ deviceGroups }: { deviceGroups: DeviceGroup[] }) {
   const [error, setError] = useState("");
   const [test, setTest] = useState<Record<string, string> | null>(null);
   const [busy, setBusy] = useState(false);
+  const [verifySent, setVerifySent] = useState<Record<string, string> | null>(null);
 
   // alive: 画面を開いたときの読み込みが、閉じた（または 2 重に走った）あとに届いても、入力中の値を上書きしない
   // （開発サーバーの React.StrictMode は、画面を開いたときの読み込みを 2 回走らせる）
@@ -342,9 +429,12 @@ function MyTab({ deviceGroups }: { deviceGroups: DeviceGroup[] }) {
   const save = async () => {
     setBusy(true); setError(""); setMsg("");
     try {
-      await api.put("/notifications/me", toPayload(mode, form));
+      const r = await api.put<Notification>("/notifications/me", toPayload(mode, form));
       await load();
-      setMsg("保存しました");
+      const sending = r.data.verify_mail ?? null;
+      setVerifySent(sending);
+      const n = sending ? Object.keys(sending).length : 0;
+      setMsg(n ? `保存しました。確認のメールを ${n} 件送ります（確認が済むまで、そのアドレスへは通知を送りません。結果は「再読み込み」で確かめられます）` : "保存しました");
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -405,6 +495,7 @@ function MyTab({ deviceGroups }: { deviceGroups: DeviceGroup[] }) {
       {mode === "custom" && (
         <div className="ntf-section">
           <TargetForm current={data} form={form} setForm={setForm} deviceGroups={deviceGroups} idPrefix="me" />
+          <EmailVerifyPanel items={data.email_verify ?? []} sending={verifySent} onChanged={() => { setVerifySent(null); return load(); }} />
           <LastResult n={data} />
         </div>
       )}

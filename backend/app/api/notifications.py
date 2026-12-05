@@ -5,13 +5,15 @@
 - 通知先の確認: /preview（管理者のみ。指定した機器グループの変更で、どこへ送られるか）
 - 定期レポート: /report-preview（自分の設定の範囲で、直前の期間のレポートを集計して返す）、/me/report（自分の宛先へ「いま送る」）
   どちらも通知設定と同じ権限（NOTIFY_SELF）で、API トークンでは使えない（token_policy の許可一覧に無い）
+- メールの宛先の確認（#30。services/mail_verify.py）: /me/verify-mail/resend（確認のメールを送り直す）、
+  /verify-mail（確認のコード・リンクのトークンで確認する。ログインしている本人の宛先だけ）。API トークンでは使えない
 """
 import json
 import uuid
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
@@ -24,7 +26,7 @@ from app.core.timeutil import utcnow
 from app.models.device import CredentialProfileAccess, DeviceGroup
 from app.models.notification import NotificationSetting, UserGroup, UserGroupMember
 from app.models.user import User
-from app.services import mail, report
+from app.services import mail, mail_verify, report
 from app.services.audit import Audit, get_audit
 from app.services.notify import (
     KINDS,
@@ -75,6 +77,14 @@ class NotificationIn(BaseModel):
 PreviewEvent = Literal["change", "violation", "failure", "inventory", "ping", "drift", "unsaved", "vuln"]
 
 
+class EmailVerifyState(BaseModel):
+    address: str
+    verified: bool
+    last_sent_at: datetime | None = None
+    expires_at: datetime | None = None
+    last_error: str | None = None  # 最後に確認のメールを送れなかった理由
+
+
 class NotificationOut(BaseModel):
     mode: str
     discord_webhook: str | None = None  # 伏せ字
@@ -99,6 +109,18 @@ class NotificationOut(BaseModel):
     report: str = "off"
     last_sent_at: datetime | None = None
     last_error: str | None = None
+    # メールの宛先ごとの確認の状態（自分の設定だけ。確認を使わない設定・グループの設定では空）
+    email_verify: list[EmailVerifyState] = []
+    # 保存したときに送った確認のメールの結果（{宛先: "sent" か理由}。PUT /me の応答だけ）
+    verify_mail: dict[str, str] | None = None
+
+
+class ResendIn(BaseModel):
+    address: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=254)]
+
+
+class VerifyIn(BaseModel):
+    token: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 
 
 class GroupSummary(BaseModel):
@@ -141,10 +163,11 @@ class PreviewItem(BaseModel):
 # ---------------------------------------------------------------- helpers
 
 
-def _out(s: NotificationSetting | None, default_mode: str) -> NotificationOut:
+def _out(s: NotificationSetting | None, default_mode: str, verify: list[dict] | None = None) -> NotificationOut:
     if s is None:
         return NotificationOut(mode=default_mode)
     return NotificationOut(
+        email_verify=[EmailVerifyState(**v) for v in verify or []],
         mode=s.mode,
         discord_webhook=mask_webhook(s.discord_webhook),
         slack_webhook=mask_webhook(s.slack_webhook),
@@ -263,17 +286,22 @@ async def _test(db: AsyncSession, s: NotificationSetting | None, label: str, slo
     if not has_target(s):
         raise HTTPException(status_code=400, detail="通知先が登録されていません")
     cfg = await mail.load_config(db) if s.emails else None
+    # 確認待ちのメールの宛先には送らない（#30）
+    targets, blocked = await mail_verify.split_targets(db, s, setting_targets(s))
     # 接続の前の検査（メールの設定の不備・宛先のドメインの制限、Webhook の URL の形）で、すべての通知先が弾かれるときは、
     # 送らずにその理由を返し、間隔の枠を使わない（設定を直しながら試せるように）。1 か所でも実際に送る回は枠を使う
-    pre = {(f"email:{url}" if k == "email" else k): _precheck(k, url, cfg) for k, url in setting_targets(s)}
+    pre = {(f"email:{url}" if k == "email" else k): _precheck(k, url, cfg) for k, url in targets}
+    pre.update({f"email:{a}": mail_verify.BLOCKED_MESSAGE for a in blocked})
     if all(pre.values()):
         return {"results": pre}
     wait = await report.take_slot(slot, "notify-test", TEST_INTERVAL_SEC)
     if wait:
         raise HTTPException(status_code=429, detail=f"テスト通知は続けて送れません。{wait} 秒ほど待ってからやり直してください",
                             headers={"Retry-After": str(wait)})
-    results = await send_test(s, label, cfg)
-    return {"results": {k: (err or "ok") for k, err in results.items()}}
+    results = await send_test(s, label, cfg, targets)
+    out = {k: (err or "ok") for k, err in results.items()}
+    out.update({f"email:{a}": mail_verify.BLOCKED_MESSAGE for a in blocked})
+    return {"results": out}
 
 
 def _precheck(kind: str, url: str, cfg: "mail.MailConfig | None") -> str | None:
@@ -302,21 +330,34 @@ async def get_my_notification(
         GroupSummary(id=g.id, name=g.name, notification=_out(await _get_setting(db, "group", g.id), "off"))
         for g in groups
     ]
-    return MyNotification(**_out(own, "inherit").model_dump(), groups=summaries)
+    verify = await mail_verify.status_list(db, user.id, own.emails) if own else []
+    return MyNotification(**_out(own, "inherit", verify).model_dump(), groups=summaries)
 
 
 @router.put("/me", response_model=NotificationOut)
 async def update_my_notification(
     payload: NotificationIn,
+    background: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require(Perm.NOTIFY_SELF)),
     audit: Audit = Depends(get_audit),
 ):
     s, changes = await _apply(db, "user", user.id, payload)
+    # メールの宛先の確認の行をそろえる（新しいアドレスは、管理者でなければ確認待ち。#30）
+    to_send = await mail_verify.sync_addresses(db, user, s.emails) if payload.email_to is not None else []
+    if to_send:
+        changes["email_verify_pending"] = len(to_send)
     audit("notify.update", target_type="user", target_id=user.id, target_name=user.username, detail=changes)
     await db.commit()
-    await db.refresh(s)
-    return _out(s, "inherit")
+    # 確認のメールは応答のあとに送る（SMTP が応答しないと 1 通 20 秒かかり、画面の時間切れになるため。
+    # 送れなくても保存は取り消さない。結果は行の last_sent_at・last_error に残り、画面の再読み込みで分かる）
+    if to_send:
+        background.add_task(mail_verify.send_after_save, user.id, to_send, audit.ip)
+    s = await _get_setting(db, "user", user.id)
+    out = _out(s, "inherit", await mail_verify.status_list(db, user.id, s.emails))
+    # キーは email_to・email_verify[].address と同じ、入力どおりの大文字小文字のアドレス
+    out.verify_mail = dict.fromkeys(to_send, "sending") or None
+    return out
 
 
 @router.post("/me/test")
@@ -362,6 +403,9 @@ async def send_my_report(
     s = await _get_setting(db, "user", user.id)
     if not has_target(s):
         raise HTTPException(status_code=400, detail="通知先が登録されていません")
+    targets, blocked = await mail_verify.split_targets(db, s, setting_targets(s))
+    if not targets:  # 通知先がすべて確認待ちのメール（#30）。送らず、間隔の枠も使わない
+        return {"results": {f"email:{a}": mail_verify.BLOCKED_MESSAGE for a in blocked}}
     wait = await report.take_send_slot(user.id)
     if wait:
         raise HTTPException(status_code=429, detail=f"続けて送れません。{wait} 秒ほど待ってからやり直してください",
@@ -372,6 +416,58 @@ async def send_my_report(
           detail={"period": period, **out})
     await db.commit()
     return {"results": out}
+
+
+# ---------------------------------------------------------------- メールの宛先の確認（#30）
+
+
+@router.post("/me/verify-mail/resend")
+async def resend_verify_mail(
+    payload: ResendIn,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require(Perm.NOTIFY_SELF)),
+    audit: Audit = Depends(get_audit),
+):
+    """自分の通知設定の、確認待ちのメールの宛先へ確認のメールを送り直す（回数・間隔の制限あり）"""
+    s = await _get_setting(db, "user", user.id)
+    if not mail_verify.enabled():
+        raise HTTPException(status_code=400, detail="メールの宛先の確認は使われていません")
+    if s is None or mail_verify.norm(payload.address) not in {mail_verify.norm(a) for a in s.emails}:
+        raise HTTPException(status_code=404, detail="通知設定に登録されていないアドレスです")
+    # 確認の行が無い宛先（MAIL_VERIFY_RECIPIENTS=false の間に登録した）も、ここで確認待ちの行を作って送れるようにする
+    await mail_verify.sync_addresses(db, user, s.emails)
+    await db.commit()
+    if mail_verify.is_admin(user):  # 管理者の宛先は確認なしで送る（保存し直すと確認済みになる）
+        return {"ok": True, "verified": True, "message": "管理者の宛先のため、確認なしで通知を送ります"}
+    result, err, wait = await mail_verify.send_verification(db, user, payload.address)
+    if result == "limited":
+        raise HTTPException(status_code=429, detail=err, headers={"Retry-After": str(wait)})
+    audit("notify.verify_send", target_type="user", target_id=user.id, target_name=user.username,
+          detail={"count": 1, "sent": 1 if result == "sent" else 0}, success=result == "sent")
+    await db.commit()
+    if result != "sent":
+        raise HTTPException(status_code=400, detail=err or "確認のメールを送れませんでした")
+    return {"ok": True, "verified": False}
+
+
+@router.post("/verify-mail")
+async def verify_mail(
+    payload: VerifyIn,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require(Perm.NOTIFY_SELF)),
+    audit: Audit = Depends(get_audit),
+):
+    """確認のメールのコード（リンクのトークン）で、自分の宛先を確認済みにする。ほかの利用者の宛先は確認できない"""
+    if wait := await mail_verify.take_attempt(user.id):
+        raise HTTPException(status_code=429, detail=f"続けて確認できません。{wait} 秒ほど待ってからやり直してください",
+                            headers={"Retry-After": str(wait)})
+    addr, err = await mail_verify.verify_token(db, user, payload.token)
+    audit("notify.verify", target_type="user", target_id=user.id, target_name=user.username,
+          detail={"to_domain": addr.rsplit("@", 1)[-1]} if addr else {"result": "failed"}, success=addr is not None)
+    await db.commit()
+    if addr is None:
+        raise HTTPException(status_code=400, detail=err)
+    return {"ok": True, "address": addr}
 
 
 # ---------------------------------------------------------------- ユーザーグループ（管理者）

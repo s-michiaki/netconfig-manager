@@ -11,6 +11,7 @@ import json
 import uuid
 
 import pytest
+from conftest import confirm_mail
 from fastapi.testclient import TestClient
 from test_mail import FakeSMTP, FakeSMTPSSL, cfg
 
@@ -160,6 +161,7 @@ def test_unexpected_mail_error_does_not_drop_webhooks(api, smtp, hooks, monkeypa
     r = c.put("/api/notifications/me", json={"mode": "custom", "discord_webhook": hook, "email_to": "me@example.test",
                                              "on_system": True}, headers=viewer)
     assert r.status_code == 200, r.text
+    confirm_mail(c, viewer, smtp.sent, "me@example.test")  # 確認待ちの宛先には送らない（#30）ので、先に確かめる
 
     def boom(*a, **k):
         raise RuntimeError("想定外")
@@ -305,6 +307,8 @@ def test_precheck_failures_do_not_use_the_interval(api, smtp, hooks):
     # 通知のテスト: メールの宛先だけで、メールサーバーを無効にした（送る前に弾かれる）なら枠を使わない
     assert c.put("/api/notifications/me", json={"mode": "custom", "email_to": "me@example.test"},
                  headers=viewer).status_code == 200
+    confirm_mail(c, viewer, smtp.sent, "me@example.test")  # 確認待ちの宛先には送らない（#30）ので、先に確かめる
+    smtp.sent.clear()
     _set_row(enabled=False)
     for _ in range(2):
         r = c.post("/api/notifications/me/test", headers=viewer)

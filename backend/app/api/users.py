@@ -21,6 +21,7 @@ from app.core.permissions import ROLE_LABELS, ROLE_PERMISSIONS, Perm, Role
 from app.core.security import hash_password
 from app.models.api_token import ApiToken
 from app.models.device import CredentialProfile
+from app.models.mail import MailAddressVerification
 from app.models.notification import NotificationSetting, UserGroupMember
 from app.models.user import User
 from app.services import api_tokens, user_activity
@@ -356,6 +357,8 @@ async def delete_user(
     await db.execute(update(CredentialProfile).where(CredentialProfile.owner_id == user.id).values(owner_id=None))
     # API トークンも消す（SQLite では外部キーの CASCADE が効かないため明示的に）
     await db.execute(delete(ApiToken).where(ApiToken.user_id == user.id))
+    # 通知のメールの宛先の確認の行も消す（SQLite では外部キーの CASCADE が効かないため明示的に）
+    await db.execute(delete(MailAddressVerification).where(MailAddressVerification.user_id == user.id))
     await db.delete(user)
     audit("user.delete", target_type="user", target_id=user.id, target_name=user.username)
     await db.commit()

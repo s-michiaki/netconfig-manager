@@ -1,0 +1,112 @@
+# NetConfig Manager のアラートのルールの例（Zabbix テンプレートのトリガーと同じ観点）。
+# prometheus.yml の rule_files に、このファイルを指定します。
+#   rule_files:
+#     - /etc/prometheus/rules/netconfig_manager_alerts.yml
+# 確認: promtool check rules /etc/prometheus/rules/netconfig_manager_alerts.yml
+# しきい値・for は目安です。収集・バックアップの間隔に合わせて調整してください。
+# job 名は prometheus.yml.example の job_name（netconfig-manager）に合わせています。
+groups:
+  - name: netconfig-manager
+    rules:
+      - alert: NetConfigManagerDown
+        expr: up{job="netconfig-manager"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "NetConfig Manager のメトリクスを取得できません（{{ $labels.instance }}）"
+          description: "5 分以上取得できていません。アプリの停止、URL・トークンの誤り（404・401・503）、証明書の検証の失敗、ネットワークの断などが考えられます。"
+
+      # 集計が丸ごと失敗・時間切れのときは、アプリは netconfig_up だけを返します（up は 1 のまま）。
+      # そのとき他のメトリクスが消えるので、必ず出る netconfig_devices の欠落で気づきます
+      - alert: NetConfigManagerMetricsMissing
+        expr: absent(netconfig_devices{state="all"})
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NetConfig Manager の集計の値が出ていません"
+          description: "応答はあっても、DB に届かない・集計が時間切れ（20 秒超）などで、機器の数などが出ていません。画面「システム状態」で DB・Redis を確かめてください。"
+
+      - alert: NetConfigManagerComponentError
+        expr: netconfig_component_status == 2
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "システム状態の項目 {{ $labels.component }} が異常です"
+          description: "画面「システム状態」の項目 {{ $labels.component }} が「異常」です（0=正常 1=注意 2=異常 -1=確認できない・対象外）。"
+
+      - alert: NetConfigManagerComponentWarn
+        # 続く注意（例: 設定の注意 notes）で鳴り続けるときは、その項目を除外します。
+        # 例: expr: netconfig_component_status{component!~"notes|images"} == 1
+        expr: netconfig_component_status == 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "システム状態の項目 {{ $labels.component }} が注意です"
+          description: "画面「システム状態」の項目 {{ $labels.component }} が「注意」です。"
+
+      - alert: NetConfigManagerCollectFailing
+        expr: netconfig_collect_failing_devices > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "収集に失敗している機器が {{ $value }} 台あります"
+          description: "直近の収集に失敗している有効な機器があります。画面の収集の履歴で原因を確かめてください。"
+
+      - alert: NetConfigManagerCollectStale
+        expr: netconfig_collect_stale_devices > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "長期間収集できていない機器が {{ $value }} 台あります"
+          description: "SYSTEM_STALE_DAYS 日以上収集できていない有効な機器があります。"
+
+      - alert: NetConfigManagerCollectNoSuccess
+        expr: netconfig_collect_last_success_age_seconds > 172800
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "コンフィグの収集が 2 日以上成功していません"
+          description: "全機器を通じて、最後の収集の成功から 2 日を超えています。worker・スケジューラーの停止などを確かめてください。"
+
+      - alert: NetConfigManagerPingDown
+        expr: netconfig_ping_monitor_down > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ping の応答がない対象が {{ $value }} 件あります"
+          description: "Ping の常時監視で「応答なし」の対象が残っています。機器・回線の障害か、メンテナンス時間帯の設定漏れが考えられます。"
+
+      - alert: NetConfigManagerBackupOld
+        expr: netconfig_backup_last_success_age_seconds > 129600
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "バックアップが 36 時間以上成功していません"
+          description: "最後に成功したバックアップから 129600 秒（36 時間）を超えています。"
+
+      - alert: NetConfigManagerComplianceViolation
+        expr: netconfig_compliance_violating_devices > 0
+        for: 1h
+        labels:
+          severity: info
+        annotations:
+          summary: "コンプライアンス違反のある機器が {{ $value }} 台あります"
+          description: "違反の内容は画面のコンプライアンスで確かめてください。"
+
+      - alert: NetConfigManagerUnexpectedChange
+        expr: netconfig_changes_unexpected > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "「想定外」を付けた変更が {{ $value }} 件あります"
+          description: "画面の変更の確認で内容を確かめ、対応したら解除してください。"

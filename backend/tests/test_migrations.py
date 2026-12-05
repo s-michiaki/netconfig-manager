@@ -44,7 +44,7 @@ def test_legacy_db_is_stamped_and_upgraded(monkeypatch, with_users):
     migrate.run_migrations()  # 2回目は何もしない（冪等）
 
     con = sqlite3.connect(path)
-    assert con.execute("select version_num from alembic_version").fetchone()[0] == "0045_device_attributes"
+    assert con.execute("select version_num from alembic_version").fetchone()[0] == "0046_mail_verify"
     cols = [r[1] for r in con.execute("pragma table_info(devices)")]
     assert "jump_host_id" in cols and "private_key" in cols and "credential_profile_id" in cols
     # 既存の機器はプロファイルなし・ユーザー名はそのまま（今までどおり機器側の認証情報で接続する）
@@ -55,7 +55,7 @@ def test_legacy_db_is_stamped_and_upgraded(monkeypatch, with_users):
     assert {"remediation", "reference", "category"} <= set(rule_cols)
     tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
     assert {"users", "jump_hosts", "config_comments", "credential_profiles", "command_runs", "command_results", "api_tokens",
-            "report_sends", "maintenance_windows"} <= tables
+            "report_sends", "maintenance_windows", "mail_address_verifications", "mail_verify_sends"} <= tables
     # メンテナンス時間帯: 空のテーブルが増えるだけ（既存の環境は何もしなくてよい）
     assert con.execute("select count(*) from maintenance_windows").fetchone()[0] == 0
     mw_cols = {r[1] for r in con.execute("pragma table_info(maintenance_windows)")}
@@ -191,3 +191,94 @@ def test_0042_backfills_last_login_from_audit_log(monkeypatch):
     command.downgrade(cfg, "0041_startup_diff_encrypted")
     assert "last_login_at" not in [r[1] for r in con.execute("pragma table_info(users)")]
     con.close()
+
+
+def _seed_0046(con):
+    """0045 の DB に、利用者 2 人と通知設定（利用者の宛先・グループの宛先・宛先なし・消えた利用者の設定）を入れる"""
+    for uid in ("u1", "u2"):
+        con.execute("insert into users (id, username, hashed_password, role, is_active, created_at, token_version,"
+                    " mfa_enabled, must_change_password) values (?, ?, 'h', 'viewer', true, '2026-01-01', 0, false, false)",
+                    (uid, uid))
+    rows = [("s1", "user", "u1", "Me@Example.test, team@example.test,me@example.test"), ("s2", "user", "u2", None),
+            ("s3", "group", "g1", "grp@example.test"), ("s4", "user", "gone", "x@example.test")]
+    for sid, ot, oid, to in rows:
+        con.execute("insert into notification_settings (id, owner_type, owner_id, mode, email_to, all_devices,"
+                    " include_ungrouped, updated_at) values (?, ?, ?, 'custom', ?, true, false, '2026-01-01')",
+                    (sid, ot, oid, to))
+
+
+def _check_0046(fetch):
+    got = sorted(fetch("select user_id, address, status, verified_via, token_hash from mail_address_verifications"))
+    # 既存の利用者の宛先は確認済み（小文字にそろえ、重複は 1 行）。グループ・消えた利用者の宛先は入れない
+    assert got == [("u1", "me@example.test", "verified", "migration", None),
+                   ("u1", "team@example.test", "verified", "migration", None)]
+
+
+def test_0046_marks_existing_addresses_verified(monkeypatch):
+    """0046: いま登録されている利用者の通知の宛先を「確認済み」で入れる（更新で通知を止めない）。downgrade で表を消す"""
+    from alembic import command
+
+    path = f"{TMP}/m0046.db"
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{path}")
+    cfg = migrate._alembic_config()
+    command.upgrade(cfg, "0045_device_attributes")
+    con = sqlite3.connect(path)
+    _seed_0046(con)
+    con.commit()
+    command.upgrade(cfg, "0046_mail_verify")
+    _check_0046(lambda q: con.execute(q).fetchall())
+    con.execute("insert into mail_verify_sends (id, user_id, address, sent_at) values ('v1', 'u1', 'a@example.test', '2026-01-01')")
+    with pytest.raises(sqlite3.IntegrityError):  # 利用者とアドレスの組は一意
+        con.execute("insert into mail_address_verifications (id, user_id, address, status, send_count, failed_attempts,"
+                    " created_at) values ('d', 'u1', 'me@example.test', 'pending', 0, 0, '2026-01-01')")
+    con.commit()
+    command.downgrade(cfg, "0045_device_attributes")
+    tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
+    assert "mail_address_verifications" not in tables and "mail_verify_sends" not in tables
+    assert con.execute("select email_to from notification_settings where id='s1'").fetchone()[0].startswith("Me@")
+    command.upgrade(cfg, "head")
+    con.close()
+
+
+def test_0046_on_postgresql(monkeypatch):
+    """0046 を PostgreSQL 16 でも（真偽値・日時の型が SQLite と違う）。起動できない環境では skip"""
+    import asyncio
+
+    from alembic import command
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from test_metrics import _pg_server
+
+    port, stop = _pg_server()
+    url = f"postgresql+asyncpg://pg@127.0.0.1:{port}/postgres"
+    try:
+        monkeypatch.setattr(settings, "DATABASE_URL", url)
+        cfg = migrate._alembic_config()
+        command.upgrade(cfg, "0045_device_attributes")
+
+        async def run(fn):
+            engine = create_async_engine(url)
+            try:
+                async with engine.begin() as conn:
+                    return await conn.run_sync(fn)
+            finally:
+                await engine.dispose()
+
+        class Con:
+            def __init__(self, c):
+                self.c = c
+
+            def execute(self, q, params=()):
+                names = [f"p{i}" for i in range(len(params))]
+                for n in names:
+                    q = q.replace("?", f":{n}", 1)
+                return self.c.execute(text(q), dict(zip(names, params, strict=True)))
+        asyncio.run(run(lambda c: _seed_0046(Con(c))))
+        command.upgrade(cfg, "0046_mail_verify")
+        asyncio.run(run(lambda c: _check_0046(lambda q: [tuple(r) for r in c.execute(text(q))])))
+        command.downgrade(cfg, "0045_device_attributes")
+        left = asyncio.run(run(lambda c: [r[0] for r in c.execute(text(
+            "select tablename from pg_tables where tablename like 'mail_%'"))]))
+        assert sorted(left) == ["mail_server"]
+    finally:
+        stop()

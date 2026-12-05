@@ -1,0 +1,27 @@
+# NetConfig Manager（GET /api/metrics）を Prometheus で取得する設定の例。
+# prometheus.yml の scrape_configs に、この job を追加します（global の scrape_interval などはお使いの設定のままです）。
+# 手順は docs/monitoring/README.md を参照してください。
+#
+# 事前に、アプリの .env に METRICS_ENABLED=true と METRICS_TOKEN（24 文字以上）を書いて有効にします。
+# 確認: promtool check config /etc/prometheus/prometheus.yml
+scrape_configs:
+  - job_name: netconfig-manager
+    scheme: https
+    metrics_path: /api/metrics
+    scrape_interval: 60s   # アプリは結果を 15 秒だけ覚えます。15〜60 秒で足ります
+    scrape_timeout: 30s    # アプリの集計は最大 20 秒で打ち切られます（それより長くします。scrape_interval 以下）
+    authorization:
+      type: Bearer
+      # .env の METRICS_TOKEN の値だけを書いたファイル（末尾の改行は無視されます）。Prometheus だけが読める権限（600）にします
+      credentials_file: /etc/prometheus/netconfig-manager.token
+    tls_config:
+      # 自己署名の証明書・組織内の認証局（CA）の証明書のときは、その CA の証明書（PEM）を指定します。
+      # 公的な認証局の証明書なら、この行は要りません
+      ca_file: /etc/prometheus/netconfig-manager-ca.crt
+      # 証明書の名前（ホスト名）が接続先と違う場合だけ指定します
+      # server_name: ncm.example.internal
+      # insecure_skip_verify: true   # 検証を止める設定です。使わないでください
+    static_configs:
+      - targets: ["ncm.example.internal"]   # ホスト名（ポートが 443 以外なら ncm.example.internal:8443）
+        labels:
+          service: netconfig-manager

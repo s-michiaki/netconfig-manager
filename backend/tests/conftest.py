@@ -77,3 +77,32 @@ def _no_container_marker(monkeypatch):
     """
     from app.services import system
     monkeypatch.setattr(system, "CONTAINER_MARKERS", ())
+
+
+@pytest.fixture(autouse=True)
+def _reset_mail_verify_sends():
+    """メールの宛先の確認（#30）のメールを送った記録を、テストごとに消す
+
+    同じ例示のアドレス（me@example.test など）を、いくつものテストが別々の利用者で登録するため、アドレスごとの
+    回数・間隔の制限が前のテストから持ち越されないように。制限そのものは test_mail_verify.py で確かめる
+    """
+    import sqlite3
+    try:
+        con = sqlite3.connect(f"{TMP}/t.db", timeout=5)
+        try:
+            con.execute("DELETE FROM mail_verify_sends")
+            con.commit()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pass  # まだ表が無い（アプリを起動する前のテスト）
+
+
+def confirm_mail(c, headers, sent, address):
+    """確認のメール（偽の SMTP に届いたもの。sent は [(送信元, メール)]）のコードで、宛先を確認済みにする（#30）"""
+    import re
+    msg = next(m for _, m in reversed(sent)
+               if m["To"].lower() == address.lower() and "メールアドレスの確認" in m["Subject"])
+    code = re.search(r"確認コード: ([A-Z2-7-]+)", msg.get_body(("plain",)).get_content()).group(1)
+    r = c.post("/api/notifications/verify-mail", json={"token": code}, headers=headers)
+    assert r.status_code == 200, r.text
