@@ -21,6 +21,7 @@ from app.api import (
     dashboard,
     device_groups,
     devices,
+    hostkeys,
     ignore_rules,
     jump_hosts,
     mail,
@@ -145,7 +146,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="NetConfig Manager API",
     description="ネットワーク機器のコンフィグ収集・世代管理システム",
-    version="1.75.0",
+    version="1.76.0",
     lifespan=lifespan,
     # Swagger UI・ReDoc（CDN のスクリプトを読む）は使わない。API の一覧は DOCS_ENABLED のときだけ、外部のスクリプトを
     # 使わない /docs と /openapi.json を出す（下の install_api_docs）。本番では python -m app.tools.api_list で見る
@@ -192,6 +193,8 @@ app.include_router(ignore_rules.router, prefix="/api/ignore-rules", tags=["ignor
 app.include_router(
     maintenance.router, prefix="/api/maintenance-windows", tags=["maintenance"], dependencies=protected
 )
+# SSH ホスト鍵の一覧・削除（管理者のみ。中間者対策の要なので、API トークンでは使わせない）
+app.include_router(hostkeys.router, prefix="/api/hostkeys", tags=["hostkeys"], dependencies=protected + session_only)
 app.include_router(audit.router, prefix="/api/audit", tags=["audit"], dependencies=protected)
 app.include_router(activity.router, prefix="/api/activity", tags=["activity"], dependencies=protected)
 app.include_router(ping.router, prefix="/api/ping", tags=["ping"], dependencies=protected)

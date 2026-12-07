@@ -111,6 +111,57 @@ test("CSV から機器をまとめて登録する（内容を確認してから�
   }
 });
 
+test("CSV 取り込み: 事前確認で更新と作られるグループを見てから、既存の機器を更新する", async ({ page }) => {
+  await login(page);
+  const prefix = "E2E-IMPUPD-";
+  const groupName = `${prefix}新グループ`;
+  const token = await page.evaluate(() => localStorage.getItem("access_token"));
+  const headers = { Authorization: `Bearer ${token}` };
+  // e2e の DB は全テストで共有。作った機器・グループは必ず消す
+  const cleanup = async () => {
+    await deleteImported(page, prefix);
+    const groups: { id: string; name: string }[] = await (await page.request.get("/api/device-groups/", { headers })).json();
+    for (const g of groups.filter((x) => x.name.startsWith(prefix))) {
+      expect([200, 204]).toContain((await page.request.delete(`/api/device-groups/${g.id}`, { headers })).status());
+    }
+  };
+  await cleanup();
+  try {
+    const seed = await page.request.post("/api/devices/", {
+      headers, data: { name: `${prefix}A`, hostname: "192.0.2.70", platform: "cisco_ios", username: "admin", password: "pw-old", owner: "旧担当" },
+    });
+    expect(seed.status()).toBe(201);
+    const seeded: { id: string } = await seed.json();
+    await page.reload();
+    await page.getByRole("button", { name: "CSV 取り込み" }).click();
+    const modal = page.locator(".imp-modal");
+    // ホストだけ新しい値、パスワード・担当は空（変えない）
+    const csv = "名前,ホスト / IP,グループ,機種,ユーザー名,パスワード,担当\r\n"
+      + `${prefix}A,192.0.2.71,${groupName},,,,\r\n`;
+    await modal.locator('input[type="file"]').setInputFiles({ name: "devices.csv", mimeType: "text/csv", buffer: Buffer.from(csv) });
+    await modal.getByLabel(/更新する/).check();
+    await modal.getByLabel(/新しくグループを作る/).check();
+    await modal.getByRole("button", { name: "内容を確認" }).click();
+    await expect(modal.locator(".imp-summary")).toContainText("更新 1 件");
+    await expect(modal.locator(".imp-row-update")).toContainText("ホスト / IP");
+    await expect(modal).toContainText(`新しく作るグループ: ${groupName}`);
+    // 事前確認では何も変わらない
+    const before = await (await page.request.get(`/api/devices/${seeded.id}`, { headers })).json();
+    expect(before.hostname).toBe("192.0.2.70");
+    await modal.getByRole("button", { name: "1 台を登録・更新する" }).click();
+    await expect(modal.locator(".imp-summary")).toContainText("1 台を更新しました");
+    await expect(modal.locator(".imp-summary")).not.toContainText("登録");
+    await modal.getByRole("button", { name: "閉じる" }).click();
+    const after = await (await page.request.get(`/api/devices/${seeded.id}`, { headers })).json();
+    expect(after.hostname).toBe("192.0.2.71");
+    expect(after.owner).toBe("旧担当"); // 空の欄は変えない
+    expect(after.has_password).toBe(true);
+    expect(after.group_id).not.toBeNull();
+  } finally {
+    await cleanup();
+  }
+});
+
 test("CSV 取り込みは管理者だけに表示する", async ({ browser }) => {
   for (const user of [USERS.op, USERS.viewer]) {
     // ユーザーごとに新しいコンテキストを使う（古い画面のポーリングが 401 でログイン画面へ移動し、次のログインと重なるのを防ぐ）

@@ -138,6 +138,7 @@ def main() -> None:
             await db.commit()
     asyncio.run(inventory())
     asyncio.run(vulns(devs))
+    known_hosts()
     print("seeded")
 
 
@@ -233,6 +234,29 @@ async def vulns(devs: dict) -> None:
         await db.flush()
         await vuln_service.reconcile(db)
         await db.commit()
+
+
+# SSH ホスト鍵（hostkeys.spec.ts）。実際は収集・ターミナルで初めて接続したときに記録する。
+# 192.0.2.201・192.0.2.202 は登録機器の無い記録で、spec が削除する（CI のリトライ（retries: 1）でも残るよう 2 つ）
+HOSTKEY_DELETABLE = ["192.0.2.201", "192.0.2.202"]
+
+
+def known_hosts() -> None:
+    from pathlib import Path
+
+    import paramiko
+
+    from app.core.config import settings
+
+    path = Path(settings.SSH_KNOWN_HOSTS)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rsa, ecdsa = paramiko.RSAKey.generate(2048), paramiko.ECDSAKey.generate()
+    lines = [f"10.0.1.1 {rsa.get_name()} {rsa.get_base64()}", f"10.0.1.1 {ecdsa.get_name()} {ecdsa.get_base64()}",
+             f"10.0.1.12 {ecdsa.get_name()} {ecdsa.get_base64()}"]
+    lines += [f"{h} {ecdsa.get_name()} {ecdsa.get_base64()}" for h in HOSTKEY_DELETABLE]
+    lines.append("壊れた行の見本")
+    path.write_text("".join(x + "\n" for x in lines), encoding="utf-8")
+    path.chmod(0o600)
 
 
 if __name__ == "__main__":

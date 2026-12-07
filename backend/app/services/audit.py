@@ -134,6 +134,7 @@ ACTIONS = {
     "command.export": "コマンド実行結果の出力",
     "command.view": "コマンド実行結果の閲覧（ほかの人の実行）",
     "ssh.hostkey_added": "SSH ホスト鍵の新規登録（TOFU）",
+    "ssh.hostkey_deleted": "SSH ホスト鍵の削除",
 }
 
 MAX_DETAIL_LENGTH = 4000

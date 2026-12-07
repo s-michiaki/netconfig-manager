@@ -133,6 +133,7 @@ test("閲覧者には管理用の項目が出ない", async ({ browser }) => {
     await expect(link(page, "/users")).toHaveCount(0);
     await expect(link(page, "/audit")).toHaveCount(0);
     await expect(link(page, "/system")).toHaveCount(0);
+    await expect(link(page, "/hostkeys")).toHaveCount(0);
   } finally {
     await ctx.close();
   }

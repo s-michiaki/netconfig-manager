@@ -282,9 +282,10 @@ async def _check_profile(db: AsyncSession, profile_id: str) -> CredentialProfile
     return profile
 
 
-async def _require_profile_use(db: AsyncSession, user, profile: CredentialProfile) -> None:
-    """このプロファイルを機器に割り当ててよいか（所有者・管理グループ・使用を許可されたグループ）"""
-    if not (await profile_access.load(db, user)).can_use(profile):
+async def _require_profile_use(db: AsyncSession, user, profile: CredentialProfile, access=None) -> None:
+    """このプロファイルを機器に割り当ててよいか（所有者・管理グループ・使用を許可されたグループ）。
+    access は読み込み済みの権限（CSV 取り込みが 1 台ごとに全件を読み直さないため）"""
+    if not (access or await profile_access.load(db, user)).can_use(profile):
         raise HTTPException(status_code=403, detail=profile_access.deny_use(profile.name))
 
 
@@ -488,13 +489,17 @@ async def import_devices(
     file: UploadFile = File(...),
     dry_run: bool = Form(True),  # 既定は確認だけ（うっかり登録しないように）
     skip_errors: bool = Form(False),  # True: エラーの行を飛ばして正しい行だけ登録する
-    on_duplicate: Literal["skip", "error"] = Form("skip"),  # 既にある機器と名前が同じ行の扱い
+    # 既にある機器と名前が同じ行の扱い。update は CSV の値で更新する（空の欄は変えない）
+    on_duplicate: Literal["skip", "error", "update"] = Form("skip"),
+    create_groups: bool = Form(False),  # True: CSV にあって登録されていないグループ名を新しく作る
     db: AsyncSession = Depends(get_db),
     audit: Audit = Depends(get_audit),
 ):
-    """CSV から機器をまとめて登録する。dry_run=true は確認だけで DB を変えない
+    """CSV から機器をまとめて登録・更新する。dry_run=true は確認だけで DB を変えない
 
     本登録でも必ず検証し直す（確認から登録までの間に機器が増えることがあるため）。
+    全体で 1 つのトランザクション（途中で失敗したら何も変わらない）。
+    更新は 1 台ずつの編集（PUT）と同じ検証・権限の確認・監査ログを通す。
     結果・エラー・監査ログにはパスワードなどの認証情報を入れない
     """
     raw = await file.read(device_import.MAX_IMPORT_BYTES + 1)
@@ -509,17 +514,37 @@ async def import_devices(
     access = await profile_access.load(db, audit.user)
     all_profiles = (await db.execute(select(CredentialProfile))).scalars().all()
     usable = {p.id for p in all_profiles if access.can_use(p)}
-    results = await device_import.validate(db, parsed, on_duplicate, usable)
-    counts = {s: sum(r.status == s for r in results) for s in ("ok", "error", "skip")}
+    results = await device_import.validate(db, parsed, on_duplicate, usable, create_groups)
+    counts = {s: sum(r.status == s for r in results) for s in ("ok", "update", "error", "skip")}
+    # 作られるグループ名（エラーでない行のものを、表記のゆれをまとめて 1 つずつ）
+    new_groups: dict[str, str] = {}
+    for r in results:
+        if r.new_group and r.status in ("ok", "update"):
+            new_groups.setdefault(device_import._norm(r.new_group), r.new_group)
     created: list[Device] = []
+    updated: list[Device] = []
+    made_groups: dict[str, DeviceGroup] = {}
     tags_to_set: list[tuple[str, list[str]]] = []
-    if not dry_run and counts["ok"] and (skip_errors or not counts["error"]):
+    assigned: list[tuple[CredentialProfile, str]] = []  # 通知用（プロファイル, 機器名）
+    retargeted: list[tuple[CredentialProfile, str]] = []
+    changed_rows = counts["ok"] + counts["update"]
+    if not dry_run and changed_rows and (skip_errors or not counts["error"]):
         if any(r.data and r.data.get("tags") for r in results):
             await device_tags.lock_tag_writes(db)
+        if new_groups:
+            last = (await db.execute(select(func.max(DeviceGroup.sort_order)))).scalar() or 0
+            for i, (key, gname) in enumerate(new_groups.items(), 1):
+                g = DeviceGroup(id=str(uuid.uuid4()), name=gname, description=None, color=None, sort_order=last + i)
+                db.add(g)
+                made_groups[key] = g
+                audit("device_group.create", target_type="device_group", target_id=g.id, target_name=g.name,
+                      detail={"via": "csv"})
         for r in results:
             if r.status != "ok" or r.data is None:
                 continue
             data = {**r.data, "private_key": None, "key_passphrase": None}
+            if r.new_group:
+                data["group_id"] = made_groups[device_import._norm(r.new_group)].id
             row_tags = data.pop("tags", None) or []
             data["enable_secret"] = data.get("enable_secret") or None
             if data.get("credential_profile_id"):
@@ -538,10 +563,52 @@ async def import_devices(
                           "group_id": device.group_id, **auth, "via": "csv",
                           **{k: v for k, v in (("location", device.location), ("owner", device.owner),
                                                ("tags", row_tags)) if v}})
-        audit("device.import", detail={"rows": len(results), "created": len(created), "skipped": counts["skip"],
-                                       "errors": counts["error"], "skip_errors": skip_errors,
-                                       "on_duplicate": on_duplicate, "encoding": encoding,
-                                       "names": [d.name for d in created[:30]]})
+        retry = ("ほかの操作で同じ名前の機器・グループが登録されました。"
+                 "もう一度「内容を確認」からやり直してください")
+        stale = "ほかの操作で機器が変更・削除されました。もう一度「内容を確認」からやり直してください"
+        try:
+            await db.flush()  # グループ・新規の機器を先に書く（同時の操作との衝突をここで 409 にする）
+        except IntegrityError as e:
+            await db.rollback()
+            raise HTTPException(status_code=409, detail=retry) from e
+        for r in results:
+            if r.status != "update" or r.data is None or r.device_id is None:
+                continue
+            fields = dict(r.data)
+            if r.new_group:
+                fields["group_id"] = made_groups[device_import._norm(r.new_group)].id
+            try:
+                # 1 台ずつの編集（PUT）と同じ処理。パスワードが空の行は変えない
+                device, assigned_profile, kept_profile = await _apply_device_update(
+                    db, r.device_id, DeviceUpdate.model_validate(fields), audit, extra_audit={"via": "csv"},
+                    access=access)
+                await db.flush()  # 失敗を、この行の適用の中で受ける（次の行や最後の commit に持ち越さない）
+            except IntegrityError as e:
+                await db.rollback()
+                raise HTTPException(status_code=409, detail=retry) from e
+            except StaleDataError as e:  # 更新する機器が、ほかの操作で変更・削除された
+                await db.rollback()
+                raise HTTPException(status_code=409, detail=stale) from e
+            except HTTPException as e:
+                await db.rollback()
+                if e.status_code == 409:  # 同時の操作との衝突（_flush_or_409 など）。更新の行のせいではない
+                    raise HTTPException(status_code=409, detail=retry) from e
+                if e.status_code == 404:  # 更新する機器が、確認のあとに削除された
+                    raise HTTPException(status_code=409, detail=stale) from e
+                raise HTTPException(status_code=e.status_code,
+                                    detail=f"{r.line} 行目（{r.name}）: {e.detail}。何も変更していません") from e
+            updated.append(device)
+            if assigned_profile is not None:
+                assigned.append((assigned_profile, device.name))
+            elif kept_profile is not None:
+                retargeted.append((kept_profile, device.name))
+        audit("device.import", detail={"rows": len(results), "created": len(created), "updated": len(updated),
+                                       "skipped": counts["skip"], "errors": counts["error"],
+                                       "skip_errors": skip_errors, "on_duplicate": on_duplicate,
+                                       "create_groups": create_groups,
+                                       "groups": [g.name for g in made_groups.values()][:30], "encoding": encoding,
+                                       "names": [d.name for d in created[:30]],
+                                       "updated_names": [d.name for d in updated[:30]]})
         try:
             for device_id, row_tags in tags_to_set:
                 await device_tags.set_device_tags(db, device_id, row_tags)
@@ -550,23 +617,34 @@ async def import_devices(
             raise HTTPException(status_code=422, detail=f"{e}。もう一度「内容を確認」からやり直してください") from e
         except IntegrityError as e:
             await db.rollback()
-            raise HTTPException(status_code=409, detail="ほかの操作で同じ名前の機器が登録されました。"
-                                                        "もう一度「内容を確認」からやり直してください") from e
+            raise HTTPException(status_code=409, detail=retry) from e
+        except StaleDataError as e:
+            await db.rollback()
+            raise HTTPException(status_code=409, detail=stale) from e
         try:
             await db.commit()
         except IntegrityError as e:
             await db.rollback()
-            raise HTTPException(status_code=409, detail="ほかの操作で同じ名前の機器が登録されました。"
-                                                        "もう一度「内容を確認」からやり直してください") from e
+            raise HTTPException(status_code=409, detail=retry) from e
+        except StaleDataError as e:
+            await db.rollback()
+            raise HTTPException(status_code=409, detail=stale) from e
         for p in all_profiles:  # ほかの人のプロファイルを割り当てたら、所有者へ知らせる
             names = [d.name for d in created if d.credential_profile_id == p.id]
+            names += [n for pr, n in assigned if pr.id == p.id]
             if names:
                 _notify_profile_owner(background, p, audit.user, "が機器に割り当てられました（CSV 取り込み）", names)
+            moved = [n for pr, n in retargeted if pr.id == p.id]
+            if moved:
+                _notify_profile_owner(background, p, audit.user, "を使う機器の接続先が変更されました（CSV 取り込み）", moved)
     return {
         "dry_run": dry_run, "encoding": encoding, "total": len(results), **counts,
-        "created": len(created), "registered": bool(created), "ignored_columns": parsed.ignored_columns,
+        "created": len(created), "updated": len(updated), "registered": bool(created or updated),
+        "groups_to_create": list(new_groups.values()), "groups_created": len(made_groups),
+        "ignored_columns": parsed.ignored_columns,
         "rows": [r.public() for r in results],
     }
+
 
 @router.get("/defaults", response_model=DeviceDefaults, dependencies=[Depends(require(Perm.DEVICE_READ))])
 async def device_defaults():
@@ -744,6 +822,25 @@ async def update_device(
     device_id: str, payload: DeviceUpdate, background: BackgroundTasks, db: AsyncSession = Depends(get_db),
     audit: Audit = Depends(get_audit),
 ):
+    device, profile, kept_profile = await _apply_device_update(db, device_id, payload, audit)
+    await _commit_or_409(db)
+    await _refresh_or_404(db, device)
+    if profile is not None:
+        _notify_profile_owner(background, profile, audit.user, "が機器に割り当てられました", [device.name])
+    elif kept_profile is not None:
+        _notify_profile_owner(background, kept_profile, audit.user, "を使う機器の接続先が変更されました", [device.name])
+    return _to_response(device, await _refs(db))
+
+
+async def _apply_device_update(
+    db: AsyncSession, device_id: str, payload: DeviceUpdate, audit: Audit, extra_audit: dict | None = None,
+    access=None,
+) -> tuple[Device, CredentialProfile | None, CredentialProfile | None]:
+    """機器 1 台の更新（検証・権限の確認・監査ログ）。コミットはしない（PUT と CSV 取り込みで共通）
+
+    戻り値: (機器, 新しく割り当てたプロファイル, 使い続けるプロファイルで接続先を変えたときのプロファイル)。
+    呼び出し側がコミットしたあと、所有者へ知らせる
+    """
     device = await _get_or_404(db, device_id)
     data = payload.model_dump(exclude_unset=True)
     new_tags = data.get("tags")  # None（未指定）なら変更しない。[] なら全部外す
@@ -763,7 +860,7 @@ async def update_device(
     leaving_profile = bool(device.credential_profile_id) and not use_profile
     assigning = bool(profile) and profile.id != device.credential_profile_id
     if assigning:
-        await _require_profile_use(db, audit.user, profile)
+        await _require_profile_use(db, audit.user, profile, access)
     # プロファイルを使い続ける機器の接続先（ホスト・ポート・踏み台）を変えるのも「使用」に当たる。
     # 接続先を書き換えると、次の接続でプロファイルのパスワードがそこへ送られるため
     retarget = [k for k in ("hostname", "port") if data.get(k) is not None and data[k] != getattr(device, k)]
@@ -772,7 +869,7 @@ async def update_device(
     kept_profile = None
     if retarget and use_profile and use_profile == device.credential_profile_id:
         kept_profile = await _check_profile(db, use_profile)
-        await _require_profile_use(db, audit.user, kept_profile)
+        await _require_profile_use(db, audit.user, kept_profile, access)
     if use_profile:
         # プロファイルを使う機器では、機器側の認証情報の入力は使わない（保存もしない）
         for f in (*CREDENTIAL_FIELDS, "clear_password", "clear_private_key", "clear_enable_secret"):
@@ -780,7 +877,8 @@ async def update_device(
     detail = changed_fields(data, {"password", "private_key", "key_passphrase", "enable_secret"})
     if "credential_profile_id" in data:
         detail["credential_profile"] = profile.name if profile else None  # 付け替えを名前でも残す
-    audit("device.update", target_type="device", target_id=device.id, target_name=device.name, detail=detail)
+    audit("device.update", target_type="device", target_id=device.id, target_name=device.name,
+          detail={**detail, **(extra_audit or {})})
     clear_enable = data.pop("clear_enable_secret", False)
     clear_password = data.pop("clear_password", False)
     clear_key = data.pop("clear_private_key", False)
@@ -826,13 +924,7 @@ async def update_device(
         raise HTTPException(status_code=422, detail="パスワードとSSH秘密鍵の両方を削除することはできません")
     if new_tags is not None:
         await _apply_tags(db, device, new_tags)
-    await _commit_or_409(db)
-    await _refresh_or_404(db, device)
-    if assigning:
-        _notify_profile_owner(background, profile, audit.user, "が機器に割り当てられました", [device.name])
-    elif kept_profile is not None:
-        _notify_profile_owner(background, kept_profile, audit.user, "を使う機器の接続先が変更されました", [device.name])
-    return _to_response(device, await _refs(db))
+    return device, (profile if assigning else None), kept_profile
 
 
 @router.delete(

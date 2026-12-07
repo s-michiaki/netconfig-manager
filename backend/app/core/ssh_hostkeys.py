@@ -8,13 +8,24 @@
   この版より前の記録（踏み台の区別なし。`[host]:port`）しか無い機器は、その記録と比べ、一致して接続できたら踏み台ごとの
   名前でも記録する（引き継ぎ）。一致しなければ今までどおり拒否する（strict でも、引き継ぎで「未登録」にはならない）
 - TOFU で新しく登録したら、指紋などを take_events() で取り出せる形でためる（呼び出し側がアクティビティ・監査ログに残す）
+- 管理画面（api/hostkeys.py）向けに、行の一覧（list_entries）と削除（remove_entries）を持つ。
+  削除は一時ファイルに書いてから置き換える。追記と削除は同じロック（known_hosts そのものへの flock）で順番にし、
+  置き換えのあいだ待っていた追記は、ロックを取ったあと開いたファイルが置き換え前のもの（別の inode）なら開き直す（行を失わない）
 """
 import base64
+import binascii
 import fcntl
 import hashlib
+import hmac
 import logging
+import os
+import re
+import stat
+import tempfile
 import threading
+from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 import paramiko
 
@@ -49,19 +60,52 @@ def fingerprint(key: paramiko.PKey) -> str:
     return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
 
 
-def _append_known_host(hostname: str, key: paramiko.PKey) -> None:
-    path = _known_hosts_path()
+@contextmanager
+def _locked(path: Path):
+    """known_hosts を開いて排他ロックを取る（追記・削除で共通）。
+
+    削除は一時ファイルへの置き換えなので、ロックを待っているあいだにファイルが置き換わることがある。
+    ロックを取れたら、開いたものがいまのパスのファイル（同じ inode）かを確かめ、違えば開き直す
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = f"{hostname} {key.get_name()} {key.get_base64()}\n"
-    # 複数ワーカーから同時に追記されても壊れないようにロックする
-    with open(path, "a+", encoding="utf-8") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+    while True:
+        # バイトのまま扱う（UTF-8 でない行・改行の書き方を変えない）
+        f = open(path, "a+b")  # noqa: SIM115 ロックを持ったまま呼び出し側へ渡すため
         try:
-            f.seek(0)
-            if line not in f.read():
-                f.write(line)
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                now = os.stat(path)
+            except FileNotFoundError:
+                now = None
+            held = os.fstat(f.fileno())
+            if now is not None and (now.st_ino, now.st_dev) == (held.st_ino, held.st_dev):
+                break
+        except BaseException:
+            f.close()
+            raise
+        f.close()  # 置き換え前のファイルだった（閉じるとロックも外れる）
+    try:
+        yield f
+    finally:
+        try:
+            f.flush()  # 書いた分は、ロックを外す前にファイルへ（外してから書くと、置き換えと入れ違って失われる）
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
+            f.close()
+
+
+def _append_known_host(hostname: str, key: paramiko.PKey) -> None:
+    line = f"{hostname} {key.get_name()} {key.get_base64()}\n".encode()
+    # 複数ワーカーから同時に追記されても壊れないようにロックする
+    with _locked(_known_hosts_path()) as f:
+        f.seek(0)
+        data = f.read()
+        # 同じ行が既にあるかは行ごとに比べる（ファイル全体への部分一致だと、`jump-<ID>/10.0.0.1 …` や `110.0.0.1 …` の
+        # 中の `10.0.0.1 …` を「ある」と取り違え、直接の記録が書かれず毎回 TOFU の新規登録になる）
+        want = line.rstrip(b"\n")
+        if all(raw.strip() != want for raw, _sep in _lines(data)):
+            # 手で直して最後の改行が無いファイルでも、前の行とつながらないように
+            f.write((b"\n" if data and not data.endswith((b"\n", b"\r")) else b"") + line)
 
 
 def _stored_keys() -> paramiko.HostKeys:
@@ -171,3 +215,218 @@ def describe_ssh_error(e: Exception) -> str:
     if isinstance(e, (OSError, paramiko.SSHException)):
         return f"接続できませんでした ({type(e).__name__})"
     return "接続に失敗しました"
+
+
+# ---------------------------------------------------------------- 一覧・削除（管理画面）
+#
+# 行の読み方は paramiko（HostKeys.load）に合わせる:
+# - 改行は \n・\r\n・\r だけ（テキストモードの読み込み）。U+2028・\x85・\x0c などでは分けない
+# - 前後の空白を除き、空行と # で始まる行は飛ばす。欄は 1 つの空白かタブで分ける（連続した空白は空の欄になる）
+# - 鍵として読めない行（種類が未知・本文が壊れている・@cert-authority / @revoked の印）は、paramiko も使わない
+# 書き換えはバイトのまま行い、変えない行は元のバイト列（改行の書き方も）のまま書き戻す
+
+HASHED_PREFIX = "|1|"  # ssh-keygen -H でハッシュ化した名前
+_BRACKET_RE = re.compile(r"^\[(?P<host>[^\]]+)\]:(?P<port>\d{1,5})$")
+_JUMP_RE = re.compile(r"^jump-(?P<jump>[^/\s]+)/(?P<rest>.+)$")
+_NEWLINE_RE = re.compile(rb"(\r\n|\r|\n)")
+_FIELD_RE = re.compile(" |\t")
+MARKER = "marker"  # @cert-authority・@revoked の行
+BAD = "bad"  # 読めない行
+
+
+def split_name(name: str) -> tuple[str | None, str, int]:
+    """記録の名前を (踏み台の ID, ホスト, ポート) に分ける。`jump-<ID>/[host]:port`・`[host]:port`・`host`（22 番）"""
+    jump_id = None
+    m = _JUMP_RE.match(name)
+    if m:
+        jump_id, name = m.group("jump"), m.group("rest")
+    b = _BRACKET_RE.match(name)
+    if b and 1 <= int(b.group("port")) <= 65535:
+        return jump_id, b.group("host"), int(b.group("port"))
+    return jump_id, name, 22
+
+
+def _lines(data: bytes) -> list[tuple[bytes, bytes]]:
+    """(行, 改行) の並び。最後の行に改行が無ければ改行は b"" """
+    parts = _NEWLINE_RE.split(data)
+    out = [(parts[i], parts[i + 1] if i + 1 < len(parts) else b"") for i in range(0, len(parts), 2)]
+    if out and out[-1] == (b"", b""):
+        out.pop()
+    return out
+
+
+def _parse_line(raw: bytes) -> tuple[list[str], str, str] | str | None:
+    """1 行を (名前の一覧, 鍵の種類, 指紋) に。空行・コメントは None、印の行は MARKER、paramiko が読まない行は BAD"""
+    line = raw.decode("utf-8", "surrogateescape").strip()
+    if not line or line[0] == "#":
+        return None
+    if line[0] == "@":
+        return MARKER
+    try:
+        entry = paramiko.hostkeys.HostKeyEntry.from_line(line)
+    except Exception:  # noqa: BLE001 paramiko が読めない行（読み込みでは飛ばされる）
+        return BAD
+    if entry is None:
+        return BAD
+    names, key_type, b64 = _FIELD_RE.split(line)[:3]
+    try:
+        blob = base64.decodebytes(b64.encode())  # paramiko と同じ（緩い）復号
+    except (binascii.Error, ValueError):
+        return BAD
+    fp = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+    return names.split(","), key_type, fp
+
+
+def _read_bytes() -> bytes:
+    path = _known_hosts_path()
+    return path.read_bytes() if path.is_file() else b""
+
+
+class Listing(NamedTuple):
+    items: list[dict]
+    skipped: int  # 読めずに飛ばした行
+    markers: int  # @cert-authority / @revoked の行
+    non_utf8: int  # UTF-8 として読めない行（paramiko はファイル全体を読めず、すべての接続が失敗する）
+
+
+def list_entries() -> Listing:
+    """known_hosts の行の一覧と、飛ばした行などの数。鍵の本文は返さない。
+
+    1 行に名前が複数（カンマ区切り）あれば名前ごとに 1 件（pos は行の中の何番目か）。
+    ハッシュ化された名前は hashed=True で、ホスト・ポートは None（照合用に hashed_name。API の応答には出さない）
+    """
+    items: list[dict] = []
+    skipped = markers = non_utf8 = 0
+    for no, (raw, _sep) in enumerate(_lines(_read_bytes()), start=1):
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError:
+            non_utf8 += 1
+        parsed = _parse_line(raw)
+        if parsed is None:
+            continue
+        if parsed == MARKER:
+            markers += 1
+            continue
+        if parsed == BAD:
+            skipped += 1
+            continue
+        names, key_type, fp = parsed
+        for pos, name in enumerate(names):
+            if not name:
+                continue
+            if name.startswith(HASHED_PREFIX):
+                items.append({"line": no, "pos": pos, "name": None, "hashed": True, "jump_id": None, "host": None,
+                              "port": None, "key_type": key_type, "fingerprint": fp, "hashed_name": name})
+                continue
+            jump_id, host, port = split_name(name)
+            items.append({"line": no, "pos": pos, "name": name, "hashed": False, "jump_id": jump_id, "host": host,
+                          "port": port, "key_type": key_type, "fingerprint": fp})
+    return Listing(items, skipped, markers, non_utf8)
+
+
+def hashed_name_matches(name: str, host: str, port: int, jump_id: str | None = None) -> bool:
+    """ハッシュ化された名前が、そのホスト・ポート（踏み台ごとの記録なら jump_id も）の記録か"""
+    canonical = host_key_name(host, port)
+    return _hashed_matches(name, scoped_name(jump_id, canonical) if jump_id else canonical)
+
+
+def _hashed_matches(name: str, canonical: str) -> bool:
+    """ハッシュ化された名前（|1|salt|hash）が canonical のものか。形の崩れた名前は「一致しない」"""
+    parts = name.split("|")
+    if len(parts) != 4 or parts[0] or parts[1] != "1":
+        return False
+    try:
+        salt = base64.b64decode(parts[2], validate=True)
+        want = base64.b64decode(parts[3], validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    if len(salt) != hashlib.sha1().digest_size:
+        return False
+    got = hmac.new(salt, canonical.encode("utf-8", "surrogateescape"), hashlib.sha1).digest()
+    return hmac.compare_digest(got, want)
+
+
+def _replace_file(f, path: Path, data: bytes) -> None:
+    """一時ファイルに書いてから置き換える（権限はいまのファイルに合わせ、所有者も合わせられれば合わせる）。
+    f はロック中のいまのファイル"""
+    st = os.fstat(f.fileno())
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fchmod(out.fileno(), stat.S_IMODE(st.st_mode))
+            try:
+                os.fchown(out.fileno(), st.st_uid, st.st_gid)
+            except PermissionError:
+                pass  # ほかの利用者の持ち物のファイル（root 以外で動かしているとき）。権限は合わせてある
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    try:
+        dfd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def remove_entries(host: str, port: int, key_type: str | None = None, jump_id: str | None = None,
+                   legacy: bool = False) -> list[dict]:
+    """指定したホスト・ポート（踏み台ごとの記録なら jump_id も）の行を消し、消したもの（名前・種類・指紋）を返す。
+
+    key_type を省くと、そのホストの全種類。legacy=True（jump_id があるときだけ意味を持つ）なら、同じホスト・ポートの
+    以前の版の記録（踏み台の区別なし）も消す（消したものは legacy=True）。
+    1 行に名前が複数あれば、その名前だけを行から外す（ほかの名前は残す）。同じホストのハッシュ化された名前も消す。
+    追記（_append_known_host）と同じロックの中で読み直してから書くので、同時の追記は失われない
+    """
+    path = _known_hosts_path()
+    if not path.is_file():
+        return []
+    targets = {(jump_id, host, port): False}
+    if legacy and jump_id:
+        targets[(None, host, port)] = True
+    canonical = {(scoped_name(j, host_key_name(h, p)) if j else host_key_name(h, p)): lg
+                 for (j, h, p), lg in targets.items()}
+
+    def match(name: str) -> bool | None:
+        """消す名前なら、以前の版の記録か（True / False）。消さないなら None"""
+        if name.startswith(HASHED_PREFIX):
+            return next((lg for c, lg in canonical.items() if _hashed_matches(name, c)), None)
+        return targets.get(split_name(name)) if name else None
+
+    removed: list[dict] = []
+    with _locked(path) as f:
+        f.seek(0)
+        out: list[bytes] = []
+        for raw, sep in _lines(f.read()):
+            parsed = _parse_line(raw)
+            if not isinstance(parsed, tuple) or (key_type is not None and parsed[1] != key_type):
+                out.append(raw + sep)  # コメント・空行・印・読めない行・ほかの種類は元のまま残す
+                continue
+            names, kt, fp = parsed
+            hits = [match(n) for n in names]
+            if all(h is None for h in hits):
+                out.append(raw + sep)
+                continue
+            for n, h in zip(names, hits, strict=True):
+                if h is not None:
+                    hashed = n.startswith(HASHED_PREFIX)
+                    removed.append({"name": None if hashed else n, "hashed": hashed, "legacy": h, "key_type": kt,
+                                    "fingerprint": fp})
+            keep = [n for n, h in zip(names, hits, strict=True) if h is None]
+            if keep:
+                line = raw.decode("utf-8", "surrogateescape").strip()
+                rest = line[len(_FIELD_RE.split(line, maxsplit=1)[0]):]
+                out.append((",".join(keep) + rest).encode("utf-8", "surrogateescape") + sep)
+        if removed:
+            _replace_file(f, path, b"".join(out))
+    for r in removed:
+        logger.warning("SSH ホスト鍵の記録を削除しました: %s %s %s", r["name"] or "(ハッシュ化された行)", r["key_type"],
+                       r["fingerprint"])
+    return removed

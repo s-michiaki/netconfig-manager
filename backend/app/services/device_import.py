@@ -141,15 +141,18 @@ class RowResult:
     group: str | None
     jump_host: str | None
     credential_profile: str | None = None
-    status: str = "ok"  # ok（登録できる） / error / skip（同じ名前の機器が既にある）
+    status: str = "ok"  # ok（新規に登録できる） / update（既存の機器を更新する） / error / skip（飛ばす）
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
-    data: dict | None = None  # 登録に使う値（認証情報を含む。画面には返さない）
+    data: dict | None = None  # 登録・更新に使う値（認証情報を含む。画面には返さない）
+    device_id: str | None = None  # update のとき、更新する機器の ID
+    new_group: str | None = None  # 無いグループを作る指定（create_groups）のとき、作るグループ名
+    changes: list[str] = field(default_factory=list)  # update のとき、変える項目の列名（値は入れない）
 
     def public(self) -> dict:
         return {"line": self.line, "name": self.name, "hostname": self.hostname, "platform": self.platform,
                 "group": self.group, "jump_host": self.jump_host, "credential_profile": self.credential_profile,
-                "status": self.status,
+                "status": self.status, "new_group": self.new_group, "changes": self.changes,
                 "errors": self.errors, "warnings": self.warnings}
 
 
@@ -208,6 +211,20 @@ def _lookup(value: str | None, index: dict[str, list[tuple[str, str]]], label: s
     return hits[0][0]
 
 
+def _lookup_group(value: str | None, index: dict[str, list[tuple[str, str]]], create: bool,
+                  errs: dict[str, str]) -> tuple[str | None, str | None]:
+    """グループ名 → (ID, 作るグループ名)。無い名前は、create のときだけ「作る」（名前の規則は 1 つずつの作成と同じ）"""
+    if value and create and not index.get(_norm(value)):
+        from app.api.device_groups import GroupIn  # 循環 import を避けてここで読む
+        try:
+            GroupIn.model_validate({"name": value})
+        except ValidationError as e:
+            errs["group"] = f"グループ名が正しくありません（{_pydantic_message(e.errors()[0])}）"
+            return None, None
+        return None, value
+    return _lookup(value, index, "グループ", "group", errs), None
+
+
 def _pydantic_message(err: dict) -> str:
     """pydantic の検証エラーを日本語にする（入力値は含めない）"""
     t, ctx = err.get("type", ""), err.get("ctx") or {}
@@ -228,18 +245,165 @@ def _pydantic_message(err: dict) -> str:
     return "値が正しくありません"
 
 
+def _error_key_message(err: dict) -> tuple[str, str]:
+    key = str(err["loc"][0]) if err.get("loc") else ""
+    if key == "hostname" and err.get("type") == "string_pattern_mismatch":
+        return key, "使えない文字があります（英数字と . : - _ のみ。IP アドレスかホスト名を書いてください）"
+    return key, _pydantic_message(err)
+
+
+# 更新の行で、項目名 → 変える項目として画面に出す列名
+_CHANGE_LABELS = {"hostname": "hostname", "platform": "platform", "port": "port", "group_id": "group",
+                  "jump_host_id": "jump_host", "credential_profile_id": "credential_profile",
+                  "is_active": "is_active", "username": "username", "password": "password",
+                  "enable_secret": "enable_secret", "read_timeout": "read_timeout", "description": "description",
+                  "location": "location", "owner": "owner", "tags": "tags"}
+
+
+def _validate_update_row(line, name, cell, ex, groups, jumps, profiles, usable_profiles, create_groups, tag_keys,
+                         device_update_model, current_tags) -> RowResult:
+    """同じ名前の機器を CSV の値で更新する行。空の欄は「変えない」（パスワードの欄が空でも既存の認証情報は残す）"""
+    platform_in = cell("platform").strip()
+    group_in = cell("group").strip() or None
+    jump_in = cell("jump_host").strip() or None
+    profile_in = cell("credential_profile").strip() or None
+    platform_id = resolve_platform(platform_in) if platform_in else None
+    hostname = unicodedata.normalize("NFKC", cell("hostname")).strip()
+    row = RowResult(line=line, name=name, hostname=hostname or ex.hostname,
+                    platform=(PLATFORMS[platform_id].label if platform_id else platform_in)
+                    or (PLATFORMS[ex.platform].label if ex.platform in PLATFORMS else ex.platform),
+                    group=group_in, jump_host=jump_in, credential_profile=profile_in, device_id=ex.id)
+    errs: dict[str, str] = {}
+    body: dict = {}
+    if platform_in:
+        if platform_id:
+            body["platform"] = platform_id
+        else:
+            errs["platform"] = (f"「{platform_in}」は対応する機種にありません（機種の ID か表示名で指定します。"
+                                "例: cisco_ios、Cisco IOS）")
+    if hostname:
+        body["hostname"] = hostname
+    for key in ("port", "read_timeout"):
+        v = unicodedata.normalize("NFKC", cell(key)).strip()
+        if v:
+            body[key] = v
+    for key in ("description", "location", "owner"):
+        v = _unquote(cell(key).strip())
+        if v:
+            body[key] = v
+    active_in = cell("is_active").strip()
+    if active_in:
+        parsed_bool = _parse_bool(active_in)
+        if parsed_bool is None:
+            errs["is_active"] = "「はい」か「いいえ」で入力してください"
+        else:
+            body["is_active"] = parsed_bool
+    tags = [t for t in device_tags.split_tags(_unquote(cell("tags"))) if t.strip()]
+    if tags:  # 空なら変えない（[] で全部外してしまわない）
+        body["tags"] = tags
+    group_id, new_group = _lookup_group(group_in, groups, create_groups, errs)
+    if group_id:
+        body["group_id"] = group_id
+    jump_id = _lookup(jump_in, jumps, "踏み台", "jump_host", errs)
+    if jump_id:
+        body["jump_host_id"] = jump_id
+    profile_id = _lookup(profile_in, profiles, "認証情報プロファイル", "credential_profile", errs)
+    if profile_id == ex.credential_profile_id:
+        profile_id = None  # 今と同じプロファイルは変更ではない（使用の権限も確かめない。PUT の assigning と同じ）
+        profile_same = bool(profile_in) and not errs.get("credential_profile")
+    else:
+        profile_same = False
+    if profile_id and usable_profiles is not None and profile_id not in usable_profiles:
+        errs["credential_profile"] = (f"「{profile_in}」を使用できません（使用できるのは、所有者と、"
+                                      "使用を許可されたユーザーグループのメンバーだけです）")
+    secrets = {k: cell(k) for k in ("username", "password", "enable_secret")}
+    secrets["username"] = secrets["username"].strip()
+    if profile_id:
+        body["credential_profile_id"] = profile_id  # 機器側の認証情報は消える（1 台ずつの編集と同じ）
+        if not ex.credential_profile_id and (ex.has_password or ex.has_private_key):
+            row.warnings.append("この機器だけの認証情報（パスワード・SSH 鍵）は、プロファイルを使うため消えます")
+        if any(secrets.values()):
+            row.warnings.append("認証情報プロファイルを使うため、この行のユーザー名・パスワード・"
+                                "Enable パスワードは使いません")
+    elif ex.credential_profile_id or profile_same:
+        if any(secrets.values()):
+            row.warnings.append("この機器は認証情報プロファイルを使っているため、この行のユーザー名・パスワード・"
+                                "Enable パスワードは使いません（プロファイルの列で付け替えられます）")
+    else:
+        body.update({k: v for k, v in secrets.items() if v})
+    try:
+        payload = device_update_model.model_validate(body)
+    except ValidationError as e:
+        payload = None
+        for err in e.errors():
+            key, msg = _error_key_message(err)
+            if key not in errs:
+                errs[key] = msg
+    if errs:
+        row.status = "error"
+        row.errors = [f"{LABELS.get(k, k)}: {m}" if k else m for k, m in errs.items()]
+        return row
+    fields = payload.model_dump(exclude_unset=True) if payload else {}
+    # 今の値と同じ項目は変える項目から外す（検証したあとの値で比べる）。
+    # パスワード・Enable パスワードは今の値と比べられないので、欄に値があれば「変更」として扱う
+    for k in list(fields):
+        if k in ("password", "enable_secret"):
+            continue
+        if k == "tags":
+            same = {device_tags.tag_key(t) for t in fields[k]} == {device_tags.tag_key(t) for t in current_tags}
+        else:
+            same = fields[k] == getattr(ex, k, None)
+        if same:
+            del fields[k]
+    # 使い続けるプロファイルの機器は、接続先（ホスト・ポート・踏み台）を変えるのにもプロファイルの使用権限がいる
+    if (ex.credential_profile_id and "credential_profile_id" not in fields and usable_profiles is not None
+            and ex.credential_profile_id not in usable_profiles
+            and any(k in fields for k in ("hostname", "port", "jump_host_id"))):
+        row.status = "error"
+        row.errors = ["認証情報プロファイル: この機器は使用を許可されていない認証情報プロファイルを使っているため、"
+                      "接続先（ホスト・ポート・踏み台）は変えられません"]
+        return row
+    if new_group:
+        row.new_group = new_group
+        row.warnings.append(f"グループ「{new_group}」を新しく作ります")
+    if not fields and not new_group:
+        row.status = "skip"
+        row.warnings.append("変える項目がありません（空の欄は変えません）")
+        return row
+    new_keys = {device_tags.tag_key(t) for t in fields.get("tags") or []} - tag_keys
+    if len(tag_keys) + len(new_keys) > device_tags.MAX_TAGS_TOTAL:
+        row.status = "error"
+        row.errors = [f"{LABELS['tags']}: タグの種類が上限（{device_tags.MAX_TAGS_TOTAL} 種類）を超えます"]
+        return row
+    tag_keys |= new_keys
+    row.status = "update"
+    row.data = fields
+    row.changes = [LABELS[v] for k, v in _CHANGE_LABELS.items() if k in fields] + (
+        [LABELS["group"]] if new_group else [])
+    return row
+
+
 async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "skip",
-                   usable_profiles: set[str] | None = None) -> list[RowResult]:
+                   usable_profiles: set[str] | None = None, create_groups: bool = False) -> list[RowResult]:
     """各行を確かめる。DB は読むだけで変更しない
 
     usable_profiles: 取り込む人が使用できる認証情報プロファイルの ID（None は確かめない）
+    on_duplicate: 同じ名前の機器があるとき skip（飛ばす） / error / update（CSV の値で更新。空の欄は変えない）
+    create_groups: 無いグループ名を新しく作る（False のときはエラー）
     """
-    from app.api.devices import DeviceCreate  # API の入力規則をそのまま使う（循環 import を避けてここで読む）
+    from app.api.devices import DeviceCreate, DeviceUpdate  # API の入力規則をそのまま使う（循環 import を避ける）
 
     groups = await _name_index(db, DeviceGroup)
     jumps = await _name_index(db, JumpHost)
     profiles = await _name_index(db, CredentialProfile)
-    existing = dict((await db.execute(select(Device.name, Device.hostname))).all())
+    existing_devices = {d.name: d for d in (await db.execute(select(
+        Device.id, Device.name, Device.hostname, Device.port, Device.platform, Device.jump_host_id,
+        Device.credential_profile_id, Device.username, Device.description, Device.location, Device.owner,
+        Device.is_active, Device.group_id, Device.read_timeout,
+        Device.password.is_not(None).label("has_password"),
+        Device.private_key.is_not(None).label("has_private_key")))).all()}
+    tags_map = await device_tags.tags_by_device(db) if on_duplicate == "update" else {}
+    existing = {n: d.hostname for n, d in existing_devices.items()}
     existing_fold = {n.casefold(): n for n in existing}
     hosts: dict[str, str] = {}  # ホスト / IP（小文字）→ その機器の名前
     for n, h in existing.items():
@@ -261,6 +425,14 @@ async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "ski
         jump_in = cell("jump_host").strip() or None
         profile_in = cell("credential_profile").strip() or None
         platform_id = resolve_platform(platform_in) if platform_in else None
+        if on_duplicate == "update" and name in existing_devices and name not in seen:
+            row = _validate_update_row(
+                line, name, cell, existing_devices[name], groups, jumps, profiles, usable_profiles, create_groups,
+                tag_keys, DeviceUpdate, tags_map.get(existing_devices[name].id, []))
+            seen.setdefault(name, line)
+            seen_fold.setdefault(name.casefold(), name)
+            results.append(row)
+            continue
         row = RowResult(line=line, name=name, hostname=hostname,
                         platform=PLATFORMS[platform_id].label if platform_id else platform_in,
                         group=group_in, jump_host=jump_in, credential_profile=profile_in)
@@ -282,7 +454,7 @@ async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "ski
             errs["password"] = ("空です（SSH 鍵は CSV では登録できません。パスワードを入力するか、"
                                 "認証情報プロファイルを指定するか、機器を 1 台ずつ登録してください）")
 
-        group_id = _lookup(group_in, groups, "グループ", "group", errs)
+        group_id, new_group = _lookup_group(group_in, groups, create_groups, errs)
         jump_id = _lookup(jump_in, jumps, "踏み台", "jump_host", errs)
         profile_id = _lookup(profile_in, profiles, "認証情報プロファイル", "credential_profile", errs)
         if profile_id and usable_profiles is not None and profile_id not in usable_profiles:
@@ -321,13 +493,9 @@ async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "ski
         except ValidationError as e:
             payload = None
             for err in e.errors():
-                key = str(err["loc"][0]) if err.get("loc") else ""
-                if key in errs:
-                    continue
-                if key == "hostname" and err.get("type") == "string_pattern_mismatch":
-                    errs[key] = "使えない文字があります（英数字と . : - _ のみ。IP アドレスかホスト名を書いてください）"
-                else:
-                    errs[key] = _pydantic_message(err)
+                key, msg = _error_key_message(err)
+                if key not in errs:
+                    errs[key] = msg
 
         # 同じ名前（既存の機器・このファイルの前の行）
         if name:
@@ -362,6 +530,9 @@ async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "ski
             if other and other != name:
                 row.warnings.append(f"「{other}」と同じホスト / IP です")
             row.data = payload.model_dump() if payload else None
+            if new_group:
+                row.new_group = new_group
+                row.warnings.append(f"グループ「{new_group}」を新しく作ります")
         if hostname and row.status != "error":
             hosts.setdefault(hostname.lower(), name)
         results.append(row)
@@ -378,6 +549,7 @@ def template_rows() -> tuple[list[str], list[list]]:
          "（認証情報プロファイルを指定した行は、ユーザー名・パスワードを空にします）。"
          "機種は ID（cisco_ios など）か表示名（Cisco IOS など）。グループ・踏み台・認証情報プロファイルは登録済みの名前。"
          "設置場所・担当・タグは任意（タグは ; で区切って複数）。"
+         "同じ名前の機器を更新するときは、変えない項目の欄を空にします（パスワードも空なら今のまま）。"
          "パスワードは平文です。取り込んだらこのファイルを削除してください"] + [""] * (len(header) - 1),
         ["本社-コアSW", "192.0.2.1", 22, "", "Cisco IOS", "", "", "はい", "admin", "", "", "", "例: 本社 1F",
          "本社 3F サーバー室", "ネットワーク担当", "本番;コア"],

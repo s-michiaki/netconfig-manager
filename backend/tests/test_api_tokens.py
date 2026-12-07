@@ -212,6 +212,9 @@ ROUTES = {
     "POST /api/vulns/fetch": S,
     "POST /api/vulns/fortinet/import": S,
     "GET /api/vulns/fortinet/import": S,
+    # SSH ホスト鍵の一覧・削除（中間者対策の要。管理者がログインして行う）
+    "GET /api/hostkeys/": S,
+    "DELETE /api/hostkeys/": S,
     # 通知の設定（送信先・Webhook の URL を含む）
     "GET /api/notifications/me": S,
     "PUT /api/notifications/me": S,

@@ -50,6 +50,9 @@ class Perm(str, Enum):
     MAINTENANCE_READ = "maintenance:read"
     # メンテナンス時間帯の登録・変更・削除・有効／無効。計画作業をする人が自分で登録できるよう、オペレーター以上
     MAINTENANCE_WRITE = "maintenance:write"
+    # SSH ホスト鍵（known_hosts）の一覧・削除。中間者対策の要なので管理者のみ。
+    # API トークンでは使えない（ログインのセッションだけ）
+    HOSTKEY_ADMIN = "hostkey:admin"
 
 
 _VIEWER = {

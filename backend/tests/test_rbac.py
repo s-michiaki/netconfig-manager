@@ -95,6 +95,9 @@ def test_me_returns_permissions(client, users):
         ("get", "/api/commands/runs/none", None, {"viewer": 403, "operator": 404, "admin": 404}),
         ("get", "/api/commands/runs/none/export", None, {"viewer": 403, "operator": 404}),
         ("post", "/api/commands/runs", {"device_ids": [], "commands": ["show clock"]}, {"viewer": 403, "operator": 422}),
+        # SSH ホスト鍵の一覧・削除は管理者のみ（該当の記録が無いので、削除は権限を通ったあと 404）
+        ("get", "/api/hostkeys/", None, {"viewer": 403, "operator": 403, "admin": 200}),
+        ("delete", "/api/hostkeys/?host=192.0.2.250", None, {"viewer": 403, "operator": 403, "admin": 404}),
         ("get", "/api/users/", None, {"viewer": 403, "operator": 403, "admin": 200}),
         ("get", "/api/users/roles", None, {"operator": 403, "admin": 200}),
     ],

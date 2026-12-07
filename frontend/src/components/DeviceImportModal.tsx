@@ -13,7 +13,9 @@ interface ImportRow {
   group: string | null;
   jump_host: string | null;
   credential_profile: string | null;
-  status: "ok" | "error" | "skip";
+  status: "ok" | "update" | "error" | "skip";
+  new_group: string | null;
+  changes: string[]; // 更新する行で、変える項目の列名（値は含まない）
   errors: string[];
   warnings: string[];
 }
@@ -25,22 +27,28 @@ interface ImportResult {
   ok: number;
   error: number;
   skip: number;
+  update: number;
   created: number;
+  updated: number;
   registered: boolean;
+  groups_to_create: string[];
+  groups_created: number;
   ignored_columns: string[];
   rows: ImportRow[];
 }
 
 const STATUS_LABEL: Record<ImportRow["status"], [string, string]> = {
   ok: ["登録できます", "badge-success"],
+  update: ["更新します", "badge-warning"],
   error: ["エラー", "badge-danger"],
   skip: ["スキップ", "badge-neutral"],
 };
 
 /** CSV から機器をまとめて登録する（内容を確認 → 登録する、の 2 段階。ファイルはサーバーで解釈する） */
-export default function DeviceImportModal({ onClose, onDone }: { onClose: () => void; onDone: (created: number) => void }) {
+export default function DeviceImportModal({ onClose, onDone }: { onClose: () => void; onDone: (created: number, updated: number) => void }) {
   const [file, setFile] = useState<File | null>(null);
-  const [onDuplicate, setOnDuplicate] = useState<"skip" | "error">("skip");
+  const [onDuplicate, setOnDuplicate] = useState<"skip" | "error" | "update">("skip");
+  const [createGroups, setCreateGroups] = useState(false);
   const [skipErrors, setSkipErrors] = useState(false);
   const [result, setResult] = useState<ImportResult | null>(null);
   const [done, setDone] = useState<ImportResult | null>(null);
@@ -70,6 +78,7 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
     fd.append("dry_run", String(dryRun));
     fd.append("skip_errors", String(skipErrors));
     fd.append("on_duplicate", onDuplicate);
+    fd.append("create_groups", String(createGroups));
     setBusy(true);
     setError("");
     try {
@@ -78,7 +87,7 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
         setResult(r.data);
       } else if (r.data.registered) {
         setDone(r.data);
-        onDone(r.data.created);
+        onDone(r.data.created, r.data.updated);
       } else {
         // 確認のあとで状況が変わった（同じ名前の機器が登録されたなど）。最新の結果を見せる
         setResult(r.data);
@@ -92,7 +101,7 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
     }
   };
 
-  const willCreate = result ? (result.error && !skipErrors ? 0 : result.ok) : 0;
+  const willCreate = result ? (result.error && !skipErrors ? 0 : result.ok + result.update) : 0;
 
   return (
     // 確認結果を誤って失わないよう、外側のクリックでは閉じない
@@ -107,7 +116,10 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
         {done ? (
           <>
             <p className="imp-summary">
-              {done.created} 台を登録しました
+              {done.created > 0 || done.updated === 0
+                ? `${done.created} 台を登録${done.updated > 0 ? `・${done.updated} 台を更新` : ""}しました`
+                : `${done.updated} 台を更新しました`}
+              {done.groups_created > 0 && `（グループ ${done.groups_created} 件を新しく作りました）`}
               {(done.skip > 0 || done.error > 0) && `（スキップ ${done.skip} 件・エラー ${done.error} 件は登録していません）`}。
             </p>
             <p className="topo-muted topo-small">コンフィグはまだ収集していません。デバイス管理の「一括収集」などで収集できます。</p>
@@ -119,7 +131,7 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
           <>
             <p className="topo-muted topo-small imp-help">
               {"1 行目は列の見出しです（台帳 CSV と同じ見出し＋「ユーザー名」「パスワード」など）。"
-                + "機種は ID か表示名、グループ・踏み台・認証情報プロファイルは登録済みの名前で指定します"
+                + "機種は ID か表示名、グループ・踏み台・認証情報プロファイルは登録済みの名前で指定します（グループは下の選択で新しく作れます）"
                 + "（認証情報プロファイルを指定した行は、ユーザー名・パスワードを空にします）。設置場所・担当・タグの列は任意です（タグは ; 区切りで複数）。SSH 鍵は CSV では登録できません。"
                 + "Excel で編集すると、数字だけ・先頭が 0 のパスワードが変わることがあります（列を「文字列」にしてください）。"}
             </p>
@@ -136,8 +148,15 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
               <legend>既に同じ名前の機器がある行</legend>
               <label><input type="radio" name="imp-dup" checked={onDuplicate === "skip"}
                 onChange={() => { setOnDuplicate("skip"); setResult(null); }} /> スキップする（登録済みとして飛ばす）</label>
+              <label><input type="radio" name="imp-dup" checked={onDuplicate === "update"}
+                onChange={() => { setOnDuplicate("update"); setResult(null); }} /> 更新する（CSV の値で上書き。空の欄は変えません）</label>
               <label><input type="radio" name="imp-dup" checked={onDuplicate === "error"}
                 onChange={() => { setOnDuplicate("error"); setResult(null); }} /> エラーにする</label>
+            </fieldset>
+            <fieldset className="imp-options">
+              <legend>登録されていないグループ名</legend>
+              <label><input type="checkbox" checked={createGroups}
+                onChange={(e) => { setCreateGroups(e.target.checked); setResult(null); }} /> 新しくグループを作る（チェックしない場合はエラー）</label>
             </fieldset>
 
             {error && <p className="form-error">{error}</p>}
@@ -145,10 +164,14 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
             {result && (
               <div className="imp-result">
                 <p className="imp-summary">
-                  {result.total} 行: 登録できる <b className="imp-ok">{result.ok}</b> 件 / エラー{" "}
+                  {result.total} 行: 登録できる <b className="imp-ok">{result.ok}</b> 件
+                  {(result.update > 0 || onDuplicate === "update") && <> / 更新 <b className="imp-ok">{result.update}</b> 件</>} / エラー{" "}
                   <b className={result.error ? "imp-ng" : ""}>{result.error}</b> 件 / スキップ {result.skip} 件
                   <span className="topo-muted">（{result.encoding === "shift_jis" ? "Shift_JIS" : "UTF-8"} として読み込みました）</span>
                 </p>
+                {result.groups_to_create.length > 0 && (result.error === 0 || skipErrors) && (
+                  <p className="topo-small">新しく作るグループ: {result.groups_to_create.join("、")}</p>
+                )}
                 {result.ignored_columns.length > 0 && (
                   <p className="topo-muted topo-small">使わない列: {result.ignored_columns.join("、")}</p>
                 )}
@@ -170,6 +193,11 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
                           </td>
                           <td>
                             <span className={`badge ${STATUS_LABEL[r.status][1]}`}>{STATUS_LABEL[r.status][0]}</span>
+                            {r.status === "update" && r.changes.length > 0 && (
+                              <div className="imp-msg topo-muted">変える項目: {r.changes.join("、")}
+                                {r.changes.some((c) => c === "パスワード" || c === "Enable パスワード")
+                                  && "（パスワード・Enable パスワードは今の値と比べられないため、値があれば変更として扱います）"}</div>
+                            )}
                             {r.errors.map((m) => <div key={m} className="imp-msg imp-ng">{m}</div>)}
                             {r.warnings.map((m) => <div key={m} className="imp-msg imp-warn-text">{m}</div>)}
                           </td>
@@ -202,7 +230,7 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
               </button>
               {result && (
                 <button className="btn btn-primary" onClick={() => send(false)} disabled={busy || willCreate === 0}>
-                  {busy ? "登録中..." : `${willCreate} 台を登録する`}
+                  {busy ? "登録中..." : `${willCreate} 台を${result && result.update > 0 ? "登録・更新" : "登録"}する`}
                 </button>
               )}
             </div>

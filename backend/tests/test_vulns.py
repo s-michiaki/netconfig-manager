@@ -1165,20 +1165,21 @@ def test_api_eol_manual_crud_and_priority(ctx, net, enabled):
                 {**body, "kind": "hardware", "branch": "", "model": ""}, {**body, "eol_date": "2030-13-01"},
                 {**body, "note": "x" * 501}):
         assert c.put("/api/vulns/eol", json=bad, headers=op).status_code == 422, bad
+    # 手入力の期限は遠い将来（2098〜2099 年）に置く。近い年のままだと、その日を過ぎた日から days_left > 0 の確認が落ちる
     r = c.put("/api/vulns/eol", json=body, headers=op)
     assert r.status_code == 200 and r.json()["source"] == "manual" and r.json()["updated_by"] == ctx["op_name"]
     eid = r.json()["id"]
-    assert c.put("/api/vulns/eol", json={**body, "eol_date": "2031-01-31"}, headers=op).json()["id"] == eid  # 同じキーは更新
+    assert c.put("/api/vulns/eol", json={**body, "eol_date": "2099-01-31"}, headers=op).json()["id"] == eid  # 同じキーは更新
     hw = c.put("/api/vulns/eol", json={"platform": "paloalto_panos", "kind": "hardware", "model": "PA-440",
-                                       "eol_date": "2029-05-31", "eos_date": "2026-05-31"}, headers=admin)
+                                       "eol_date": "2098-05-31", "eos_date": "2026-05-31"}, headers=admin)
     assert hw.status_code == 200 and hw.json()["branch"] == ""
     rows = c.get("/api/vulns/eol", headers=view).json()
     assert {(x["source"], x["kind"]) for x in rows["items"]} >= {("manual", "os"), ("manual", "hardware"), ("endoflife.date", "os")}
     assert any(p["id"] == "paloalto_panos" for p in rows["platforms"])
 
     dev = {x["device_id"]: x for x in c.get("/api/vulns/eol/devices", headers=view).json()["items"]}[a]
-    assert dev["os"]["source"] == "manual" and dev["os"]["eol_date"] == "2031-01-31"  # 手入力が自動取得より優先
-    assert dev["hardware"]["eol_date"] == "2029-05-31" and dev["branch"] == "10.2" and dev["days_left"] > 0
+    assert dev["os"]["source"] == "manual" and dev["os"]["eol_date"] == "2099-01-31"  # 手入力が自動取得より優先
+    assert dev["hardware"]["eol_date"] == "2098-05-31" and dev["branch"] == "10.2" and dev["days_left"] > 0
     run(_fetch(["eol"]))
     dev = {x["device_id"]: x for x in c.get("/api/vulns/eol/devices", headers=view).json()["items"]}[a]
     assert dev["os"]["source"] == "manual"  # 自動取得のやり直しでも変わらない

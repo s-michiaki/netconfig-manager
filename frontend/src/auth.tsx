@@ -31,6 +31,7 @@ export const PERM = {
   VULN_WRITE: "vuln:write",
   MAINTENANCE_READ: "maintenance:read",
   MAINTENANCE_WRITE: "maintenance:write",
+  HOSTKEY_ADMIN: "hostkey:admin",
 } as const;
 export type Perm = (typeof PERM)[keyof typeof PERM];
 

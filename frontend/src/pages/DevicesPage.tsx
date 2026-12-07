@@ -992,7 +992,7 @@ export default function DevicesPage() {
       {managing && <GroupManagerModal groups={groups} onClose={() => setManaging(false)} onChanged={load} />}
       {importing && (
         <DeviceImportModal onClose={() => setImporting(false)}
-          onDone={(n) => { load(); setError(""); setMessage(`CSV から ${n} 台を登録しました。取り込んだ CSV ファイルは削除してください。`); }} />
+          onDone={(n, u) => { load(); setError(""); setMessage(`CSV から ${n > 0 || u === 0 ? `${n} 台を登録${u > 0 ? `・${u} 台を更新` : ""}` : `${u} 台を更新`}しました。取り込んだ CSV ファイルは削除してください。`); }} />
       )}
       <div className="page-header">
         <span className="page-title">デバイス管理<HelpLink topic="devices" /></span>
