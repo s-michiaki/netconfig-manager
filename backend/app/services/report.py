@@ -57,10 +57,10 @@ from app.models.api_token import ApiToken
 from app.models.audit import AuditLog
 from app.models.compliance import ComplianceResult, ComplianceRule
 from app.models.device import CollectLog, ConfigBaseline, ConfigReview, ConfigSnapshot, Device
-from app.models.notification import NotificationSetting, ReportSend, UserGroup, UserGroupMember
+from app.models.notification import NotificationSetting, NotificationSettingTag, ReportSend, UserGroup, UserGroupMember
 from app.models.ping import PingTarget
 from app.models.user import User
-from app.services import mail, mail_verify, notify, system
+from app.services import device_tags, mail, mail_verify, notify, system
 from app.services.activity import record as record_activity
 from app.services.config_service import first_commit_hash, peek_first_commit
 
@@ -209,9 +209,13 @@ async def _scope_devices(db: AsyncSession, setting: NotificationSetting) -> dict
     """対象の機器（通知設定の絞り込みに合うもの）。{機器 ID: {name, group_id, active, startup...}}"""
     rows = (await db.execute(select(Device.id, Device.name, Device.group_id, Device.is_active, Device.startup_state,
                                     Device.startup_added, Device.startup_removed))).all()
+    # 対象のタグ（集計の時点で、そのタグがどれか 1 つでも付いている機器も範囲に入る）
+    stags = set((await db.execute(select(NotificationSettingTag.tag_id).where(
+        NotificationSettingTag.setting_id == setting.id))).scalars()) if setting.id and not setting.all_devices else set()
+    tag_map = await device_tags.tag_ids_by_device(db) if stags else {}
     return {r.id: {"name": r.name, "group_id": r.group_id, "active": bool(r.is_active), "startup": r.startup_state,
                    "s_add": r.startup_added or 0, "s_rem": r.startup_removed or 0}
-            for r in rows if setting.matches(r.group_id)}
+            for r in rows if setting.matches(r.group_id, tag_map.get(r.id, ()), stags)}
 
 
 def _top(counter: dict[str, int], names: dict[str, str], limit: int) -> list[tuple[str, int]]:

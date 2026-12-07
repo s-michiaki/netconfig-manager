@@ -1,4 +1,5 @@
-import { defineConfig } from "vite";
+/// <reference types="node" />
+import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 
 // 開発サーバーは /api を backend に中継する（ブラウザからは同一オリジンに見える）
@@ -19,6 +20,15 @@ export default defineConfig({
         },
       },
     },
+  },
+  // 単体テスト（Vitest。npm run test）。画面の操作の確認は Playwright の e2e/ 側で行うので、e2e/ は拾わない
+  test: {
+    include: ["src/**/*.test.{ts,tsx}"],
+    exclude: ["node_modules/**", "dist/**", "e2e/**"],
+    environment: "jsdom",
+    setupFiles: ["src/test-setup.ts"],
+    restoreMocks: true,
+    env: { TZ: "Asia/Tokyo" }, // 日時の整形のテストが、実行する場所のタイムゾーンに左右されないように
   },
   server: {
     host: "0.0.0.0",

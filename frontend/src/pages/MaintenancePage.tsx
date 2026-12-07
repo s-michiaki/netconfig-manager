@@ -3,14 +3,16 @@ import { useCallback, useEffect, useState } from "react";
 import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
 import HelpLink from "../components/HelpLink";
+import { SavedTagSelector, type TagCount, type TagRef } from "../components/TagSelector";
 
-type Scope = "all" | "groups" | "devices";
+type Scope = "all" | "groups" | "devices" | "tags";
 type Kind = "once" | "weekly";
 type Status = "active" | "scheduled" | "ended" | "disabled";
 
 interface Win {
   id: string; name: string; note: string | null; enabled: boolean; scope: Scope;
   group_ids: string[]; group_names: string[]; device_ids: string[]; device_names: string[];
+  tag_ids: string[]; tag_names: string[];
   kind: Kind; starts_at: string | null; ends_at: string | null; weekdays: number[]; start_time: string | null;
   duration_min: number | null; until_date: string | null; status: Status; next_start: string | null; current_end: string | null;
   target_count: number; target_empty: boolean; timezone: string; created_by: string | null; updated_by: string | null;
@@ -18,7 +20,7 @@ interface Win {
 interface Group { id: string; name: string; color?: string | null; }
 interface DeviceItem { id: string; name: string; hostname: string; }
 interface Form {
-  name: string; note: string; enabled: boolean; scope: Scope; group_ids: string[]; device_ids: string[]; kind: Kind;
+  name: string; note: string; enabled: boolean; scope: Scope; group_ids: string[]; device_ids: string[]; tags: TagRef[]; kind: Kind;
   starts_at: string; ends_at: string; weekdays: number[]; start_time: string; duration_min: string; until_date: string;
 }
 
@@ -26,7 +28,7 @@ const WEEKDAYS = ["月", "火", "水", "木", "金", "土", "日"];
 const STATUS_LABEL: Record<Status, string> = { active: "実施中", scheduled: "予定", ended: "終了", disabled: "無効" };
 const STATUS_BADGE: Record<Status, string> = { active: "badge-warning", scheduled: "badge-success", ended: "badge-neutral", disabled: "badge-neutral" };
 const EMPTY: Form = {
-  name: "", note: "", enabled: true, scope: "devices", group_ids: [], device_ids: [], kind: "once",
+  name: "", note: "", enabled: true, scope: "devices", group_ids: [], device_ids: [], tags: [], kind: "once",
   starts_at: "", ends_at: "", weekdays: [], start_time: "22:00", duration_min: "120", until_date: "",
 };
 
@@ -36,6 +38,7 @@ const fmt = (s: string | null) => (s ? s.replace("T", " ").replace(/-/g, "/") : 
 function formOf(w: Win): Form {
   return {
     name: w.name, note: w.note ?? "", enabled: w.enabled, scope: w.scope, group_ids: w.group_ids, device_ids: w.device_ids,
+    tags: (w.tag_ids ?? []).map((id, i) => ({ id, name: w.tag_names[i] ?? id })),
     kind: w.kind, starts_at: w.starts_at ?? "", ends_at: w.ends_at ?? "", weekdays: w.weekdays, start_time: w.start_time ?? "22:00",
     duration_min: String(w.duration_min ?? 120), until_date: w.until_date ?? "",
   };
@@ -44,7 +47,8 @@ function formOf(w: Win): Form {
 function bodyOf(f: Form) {
   return {
     name: f.name.trim(), note: f.note.trim() || null, enabled: f.enabled, scope: f.scope,
-    group_ids: f.scope === "groups" ? f.group_ids : [], device_ids: f.scope === "devices" ? f.device_ids : [], kind: f.kind,
+    group_ids: f.scope === "groups" ? f.group_ids : [], device_ids: f.scope === "devices" ? f.device_ids : [],
+    tag_ids: f.scope === "tags" ? f.tags.map((t) => t.id) : [], kind: f.kind,
     starts_at: f.kind === "once" ? f.starts_at : null, ends_at: f.kind === "once" ? f.ends_at : null,
     weekdays: f.kind === "weekly" ? f.weekdays : [], start_time: f.kind === "weekly" ? f.start_time : null,
     duration_min: f.kind === "weekly" ? Number(f.duration_min) : null, until_date: f.kind === "weekly" && f.until_date ? f.until_date : null,
@@ -54,6 +58,7 @@ function bodyOf(f: Form) {
 function targetText(w: Win): string {
   if (w.scope === "all") return "すべての機器";
   if (w.scope === "groups") return `機器グループ: ${w.group_names.join("・") || "（なし）"}`;
+  if (w.scope === "tags") return `タグ: ${(w.tag_names ?? []).join("・") || "（なし）"}（どれかが付いている機器）`;
   const names = w.device_names;
   return `機器: ${names.slice(0, 3).join("・")}${names.length > 3 ? ` ほか ${names.length - 3} 台` : ""}` + (names.length ? "" : "（なし）");
 }
@@ -66,8 +71,9 @@ function periodText(w: Win): string {
   return `毎週 ${days} ${w.start_time ?? ""} から ${len}${w.until_date ? `（${w.until_date.replace(/-/g, "/")} まで）` : ""}`;
 }
 
-function WindowModal({ win, groups, devices, timezone, onClose, onSaved }: {
-  win: Win | null; timezone: string; groups: Group[]; devices: DeviceItem[]; onClose: () => void; onSaved: (msg: string) => void;
+function WindowModal({ win, groups, devices, tags, timezone, onClose, onSaved }: {
+  win: Win | null; timezone: string; groups: Group[]; devices: DeviceItem[]; tags: TagCount[];
+  onClose: () => void; onSaved: (msg: string) => void;
 }) {
   const [form, setForm] = useState<Form>(() => (win ? formOf(win) : EMPTY));
   const [q, setQ] = useState("");
@@ -86,6 +92,7 @@ function WindowModal({ win, groups, devices, timezone, onClose, onSaved }: {
     const msg = !form.name.trim() ? "名前を入力してください"
       : form.scope === "groups" && !form.group_ids.length ? "対象の機器グループを選んでください"
       : form.scope === "devices" && !form.device_ids.length ? "対象の機器を選んでください"
+      : form.scope === "tags" && !form.tags.length ? "対象のタグを選んでください"
       : form.kind === "once" && (!form.starts_at || !form.ends_at) ? "開始日時と終了日時を入力してください"
       : form.kind === "once" && form.ends_at <= form.starts_at ? "終了日時は開始日時より後にしてください"
       : form.kind === "weekly" && !form.weekdays.length ? "曜日を 1 つ以上選んでください"
@@ -118,6 +125,7 @@ function WindowModal({ win, groups, devices, timezone, onClose, onSaved }: {
           <select id="mw-scope" value={form.scope} onChange={(e) => set("scope", e.target.value as Scope)}>
             <option value="devices">機器（複数選べます）</option>
             <option value="groups">機器グループ（複数選べます）</option>
+            <option value="tags">タグ（複数選べます）</option>
             <option value="all">すべての機器</option>
           </select>
           {form.scope === "groups" && (
@@ -145,6 +153,9 @@ function WindowModal({ win, groups, devices, timezone, onClose, onSaved }: {
               </div>
               <p className="topo-muted topo-small">{form.device_ids.length} 台を選択中</p>
             </>
+          )}
+          {form.scope === "tags" && (
+            <SavedTagSelector candidates={tags} value={form.tags} onChange={(v) => set("tags", v)} />
           )}
           {form.scope === "all" && <p className="topo-muted topo-small" style={{ marginTop: 4 }}>登録されているすべての機器の通知を止めます。</p>}
         </div>
@@ -219,6 +230,7 @@ export default function MaintenancePage() {
   const [wins, setWins] = useState<Win[] | null>(null);
   const [groups, setGroups] = useState<Group[]>([]);
   const [devices, setDevices] = useState<DeviceItem[]>([]);
+  const [tags, setTags] = useState<TagCount[]>([]);
   const [modal, setModal] = useState<{ win: Win | null } | null>(null);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -231,6 +243,7 @@ export default function MaintenancePage() {
     load();
     api.get<Group[]>("/device-groups/").then((r) => setGroups(r.data)).catch(() => undefined);
     api.get<DeviceItem[]>("/devices/").then((r) => setDevices(r.data)).catch(() => undefined);
+    api.get<TagCount[]>("/devices/tags").then((r) => setTags(r.data)).catch(() => undefined);
     api.get<{ timezone: string }>("/maintenance-windows/active").then((r) => setTimezone(r.data.timezone)).catch(() => undefined);
   }, [load]);
 
@@ -303,7 +316,7 @@ export default function MaintenancePage() {
         )}
       </div>
       {modal && (
-        <WindowModal win={modal.win} timezone={timezone} groups={groups} devices={devices} onClose={() => setModal(null)}
+        <WindowModal win={modal.win} timezone={timezone} groups={groups} devices={devices} tags={tags} onClose={() => setModal(null)}
           onSaved={(m) => { setModal(null); setMessage(m); load(); }} />
       )}
     </div>

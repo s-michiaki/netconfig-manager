@@ -44,7 +44,7 @@ def test_legacy_db_is_stamped_and_upgraded(monkeypatch, with_users):
     migrate.run_migrations()  # 2回目は何もしない（冪等）
 
     con = sqlite3.connect(path)
-    assert con.execute("select version_num from alembic_version").fetchone()[0] == "0047_compliance_check_state"
+    assert con.execute("select version_num from alembic_version").fetchone()[0] == "0048_setting_tags"
     cols = [r[1] for r in con.execute("pragma table_info(devices)")]
     assert "jump_host_id" in cols and "private_key" in cols and "credential_profile_id" in cols
     # 既存の機器はプロファイルなし・ユーザー名はそのまま（今までどおり機器側の認証情報で接続する）
@@ -55,7 +55,8 @@ def test_legacy_db_is_stamped_and_upgraded(monkeypatch, with_users):
     assert {"remediation", "reference", "category"} <= set(rule_cols)
     tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
     assert {"users", "jump_hosts", "config_comments", "credential_profiles", "command_runs", "command_results", "api_tokens",
-            "report_sends", "maintenance_windows", "mail_address_verifications", "mail_verify_sends"} <= tables
+            "report_sends", "maintenance_windows", "mail_address_verifications", "mail_verify_sends",
+            "maintenance_window_tags", "schedule_tags", "notification_setting_tags"} <= tables
     # メンテナンス時間帯: 空のテーブルが増えるだけ（既存の環境は何もしなくてよい）
     assert con.execute("select count(*) from maintenance_windows").fetchone()[0] == 0
     mw_cols = {r[1] for r in con.execute("pragma table_info(maintenance_windows)")}
@@ -303,3 +304,127 @@ def test_0047_compliance_check_state(monkeypatch):
     command.downgrade(cfg, "0046_mail_verify")
     assert not [c for (_, c, *_) in con.execute("pragma table_info(compliance_rules)") if c.startswith("check_")]
     con.close()
+
+
+def _seed_0048(con):
+    """0047 の DB に、タグ・時間帯（グループ）・スケジュール（全機器）・通知設定（グループ）を入れる"""
+    con.execute("insert into tags (id, name, name_key) values ('t1', '本番', '本番')")
+    con.execute("insert into maintenance_windows (id, name, is_enabled, scope, group_ids_json, kind) "
+                "values ('w1', '作業', true, 'groups', '[\"g1\"]', 'once')")
+    con.execute("insert into schedules (id, name, cron_expression, target, is_active, created_at, kind) "
+                "values ('s1', '夜間', '0 3 * * *', 'all', true, '2026-01-01', 'collect')")
+    con.execute("insert into notification_settings (id, owner_type, owner_id, mode, all_devices, device_group_ids, "
+                "include_ungrouped, updated_at) values ('n1', 'user', 'u1', 'custom', false, '[\"g1\"]', false, "
+                "'2026-01-01')")
+
+
+def _check_0048(q, ex):
+    """既存の行はそのまま。中間の表は空。設定を消すと行も消え（CASCADE）、参照されているタグは消せない（NO ACTION）"""
+    assert q("select scope, group_ids_json from maintenance_windows") == [("groups", '["g1"]')]
+    assert q("select target from schedules") == [("all",)]
+    assert q("select all_devices, device_group_ids from notification_settings") in ([(False, '["g1"]')], [(0, '["g1"]')])
+    for t in ("maintenance_window_tags", "schedule_tags", "notification_setting_tags"):
+        assert q(f"select count(*) from {t}") == [(0,)]
+    ex("insert into maintenance_window_tags (window_id, tag_id) values ('w1', 't1')")
+    ex("insert into schedule_tags (schedule_id, tag_id) values ('s1', 't1')")
+    ex("insert into notification_setting_tags (setting_id, tag_id) values ('n1', 't1')")
+
+
+def test_0048_setting_tags_sqlite(monkeypatch):
+    """0048: 設定の対象のタグの中間の表を足す（既存の設定は変わらない）。downgrade で外す"""
+    from alembic import command
+
+    path = f"{TMP}/m0048.db"
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{path}")
+    cfg = migrate._alembic_config()
+    command.upgrade(cfg, "0047_compliance_check_state")
+    con = sqlite3.connect(path)
+    _seed_0048(con)
+    con.commit()
+    command.upgrade(cfg, "0048_setting_tags")
+    _check_0048(lambda x: con.execute(x).fetchall(), con.execute)
+    con.commit()
+    for t, owner in (("maintenance_window_tags", "maintenance_windows"), ("schedule_tags", "schedules"),
+                     ("notification_setting_tags", "notification_settings")):
+        fks = {r[2]: r[6] for r in con.execute(f"pragma foreign_key_list({t})")}  # 参照先 → ON DELETE
+        assert fks == {owner: "CASCADE", "tags": "NO ACTION"}
+        assert any(r[1] == f"ix_{t}_tag_id" for r in con.execute(f"pragma index_list({t})"))
+    command.downgrade(cfg, "0047_compliance_check_state")
+    tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
+    assert not {"maintenance_window_tags", "schedule_tags", "notification_setting_tags"} & tables
+    assert con.execute("select scope from maintenance_windows").fetchall() == [("groups",)]
+    con.close()
+
+
+def test_0048_on_postgresql(monkeypatch):
+    """0048 を PostgreSQL 16 でも。外部キー（設定の側は CASCADE、タグの側は NO ACTION）と、付いていないタグを消す処理・
+    統合の付け替えの SQL を確かめる。起動できない環境では skip"""
+    import asyncio
+
+    import sqlalchemy.exc
+    from alembic import command
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+    from test_metrics import _pg_server
+
+    from app.services import device_tags
+
+    port, stop = _pg_server()
+    url = f"postgresql+asyncpg://pg@127.0.0.1:{port}/postgres"
+    try:
+        monkeypatch.setattr(settings, "DATABASE_URL", url)
+        cfg = migrate._alembic_config()
+        command.upgrade(cfg, "0047_compliance_check_state")
+
+        async def run(fn):
+            engine = create_async_engine(url)
+            try:
+                async with engine.begin() as conn:
+                    return await conn.run_sync(fn)
+            finally:
+                await engine.dispose()
+
+        asyncio.run(run(lambda c: _seed_0048(type("C", (), {"execute": lambda self, q: c.execute(text(q))})())))
+        command.upgrade(cfg, "0048_setting_tags")
+        asyncio.run(run(lambda c: _check_0048(lambda q: [tuple(r) for r in c.execute(text(q))],
+                                              lambda q: c.execute(text(q)))))
+
+        async def app_sql():
+            engine = create_async_engine(url)
+            try:
+                async with AsyncSession(engine) as db:
+                    # 参照されているタグは、どの機器にも付いていなくても消さない
+                    await device_tags.lock_tag_writes(db)
+                    await device_tags.prune_unused(db)
+                    assert (await db.execute(text("select count(*) from tags"))).scalar_one() == 1
+                    # 参照されているタグを消すと外部キーで弾かれる（黙って「対象なし」にならない）
+                    try:
+                        await db.execute(text("delete from tags where id = 't1'"))
+                        raise AssertionError("参照されているタグを消せてしまった")
+                    except sqlalchemy.exc.IntegrityError:
+                        await db.rollback()
+                    # 統合の付け替え: t2 が残る。n1 は両方を参照していたので 1 つにまとまる
+                    await db.execute(text("insert into tags (id, name, name_key) values ('t2', '本番系', '本番系')"))
+                    await db.execute(text("insert into notification_setting_tags values ('n1', 't2')"))
+                    assert await device_tags._move_setting_refs(db, "t1", "t2") == 3
+                    await db.execute(text("delete from tags where id = 't1'"))
+                    rows = (await db.execute(text(
+                        "select 'w', tag_id from maintenance_window_tags union all select 's', tag_id from schedule_tags "
+                        "union all select 'n', tag_id from notification_setting_tags order by 1"))).all()
+                    assert [tuple(r) for r in rows] == [("n", "t2"), ("s", "t2"), ("w", "t2")]
+                    # 設定を消すと中間の行も消える（CASCADE）。参照が無くなったタグは消える
+                    await db.execute(text("delete from maintenance_windows"))
+                    await db.execute(text("delete from schedules"))
+                    await db.execute(text("delete from notification_settings"))
+                    await device_tags.prune_unused(db)
+                    assert (await db.execute(text("select count(*) from tags"))).scalar_one() == 0
+                    await db.commit()
+            finally:
+                await engine.dispose()
+        asyncio.run(app_sql())
+        command.downgrade(cfg, "0047_compliance_check_state")
+        left = asyncio.run(run(lambda c: [r[0] for r in c.execute(text(
+            "select tablename from pg_tables where tablename like '%\\_tags' order by 1"))]))
+        assert left == ["device_tags"]
+    finally:
+        stop()

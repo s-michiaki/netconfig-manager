@@ -1,3 +1,8 @@
+"""スケジュール（定期的なコンフィグ収集・コンプライアンスチェック）の API
+
+対象（target）: all（全機器）/ group:<グループID> / 機器 ID / tags（タグ。tag_ids。実行のときに、そのタグがどれか
+1 つでも付いている有効な機器＝OR。あとで付けた機器も入り、外した機器は外れる）
+"""
 import uuid
 from datetime import datetime
 from typing import Annotated, Literal
@@ -5,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from croniter import croniter
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,7 +18,8 @@ from app.api.deps import require
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.permissions import Perm
-from app.models.device import Device, DeviceGroup, Schedule
+from app.models.device import Device, DeviceGroup, Schedule, ScheduleTag
+from app.services import device_tags
 from app.services.audit import Audit, get_audit
 
 router = APIRouter()
@@ -32,11 +38,21 @@ class ScheduleCreate(BaseModel):
     target: str = "all"
     kind: Literal["collect", "compliance"] = "collect"  # コンフィグ収集 / コンプライアンスチェック
     is_active: bool = True
+    # target が "tags" のときの対象のタグ（どれか 1 つでも付いている機器＝OR）。ほかの target では使わない
+    tag_ids: list[Annotated[str, StringConstraints(max_length=36)]] = Field(
+        default_factory=list, max_length=device_tags.MAX_TAGS_PER_SETTING)
 
     @field_validator("cron_expression")
     @classmethod
     def _check_cron(cls, v: str) -> str:
         return validate_cron(v)
+
+    @model_validator(mode="after")
+    def _tags(self):
+        self.tag_ids = list(dict.fromkeys(self.tag_ids)) if self.target == "tags" else []
+        if self.target == "tags" and not self.tag_ids:
+            raise ValueError("対象のタグを選んでください")
+        return self
 
 
 class ScheduleResponse(BaseModel):
@@ -49,11 +65,20 @@ class ScheduleResponse(BaseModel):
     kind: str
     is_active: bool
     next_run: str | None = None
+    tag_ids: list[str] = []  # target が tags のときの対象のタグ（名前の順）
+    tag_names: list[str] = []
 
 
-async def _check_target(db: AsyncSession, target: str) -> None:
-    """対象: all（全機器）/ group:<グループID>（グループの機器）/ 機器 ID"""
+async def _check_target(db: AsyncSession, target: str, tag_ids: list[str]) -> None:
+    """対象: all（全機器）/ group:<グループID>（グループの機器）/ 機器 ID / tags（tag_ids のタグ）"""
     if target == "all":
+        return
+    if target == "tags":
+        await device_tags.lock_tag_writes(db)  # 確かめてから書くまでに、付いていないタグを消す処理と行き違わないように
+        try:
+            await device_tags.check_tag_ids(db, tag_ids)
+        except device_tags.SettingTagNotFound as e:
+            raise HTTPException(status_code=422, detail=str(e)) from e
         return
     if target.startswith("group:"):
         if not await db.get(DeviceGroup, target.split(":", 1)[1]):
@@ -63,8 +88,10 @@ async def _check_target(db: AsyncSession, target: str) -> None:
         raise HTTPException(status_code=422, detail="対象には all・group:<グループID>・登録済みデバイスのIDを指定してください")
 
 
-def _to_response(s: Schedule) -> ScheduleResponse:
+def _to_response(s: Schedule, tags: list[tuple[str, str]] | None = None) -> ScheduleResponse:
     resp = ScheduleResponse.model_validate(s)
+    resp.tag_ids = [i for i, _ in tags or []]
+    resp.tag_names = [n for _, n in tags or []]
     if s.is_active:
         try:
             now = datetime.now(ZoneInfo(settings.TIMEZONE))
@@ -77,7 +104,8 @@ def _to_response(s: Schedule) -> ScheduleResponse:
 @router.get("/", response_model=list[ScheduleResponse], dependencies=[Depends(require(Perm.SCHEDULE_READ))])
 async def list_schedules(db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(Schedule).order_by(Schedule.name))
-    return [_to_response(s) for s in result.scalars().all()]
+    tags = await device_tags.setting_tags(db, ScheduleTag, "schedule_id")
+    return [_to_response(s, tags.get(s.id)) for s in result.scalars().all()]
 
 
 @router.post(
@@ -89,14 +117,20 @@ async def list_schedules(db: AsyncSession = Depends(get_db)):
 async def create_schedule(
     payload: ScheduleCreate, db: AsyncSession = Depends(get_db), audit: Audit = Depends(get_audit)
 ):
-    await _check_target(db, payload.target)
-    schedule = Schedule(id=str(uuid.uuid4()), **payload.model_dump())
+    await _check_target(db, payload.target, payload.tag_ids)
+    schedule = Schedule(id=str(uuid.uuid4()), **payload.model_dump(exclude={"tag_ids"}))
     db.add(schedule)
-    audit("schedule.create", target_type="schedule", target_id=schedule.id, target_name=schedule.name,
-          detail={"cron": schedule.cron_expression, "target": schedule.target, "kind": schedule.kind})
+    tags: list[tuple[str, str]] = []
+    if payload.target == "tags":
+        await device_tags.set_setting_tags(db, ScheduleTag, "schedule_id", schedule.id, payload.tag_ids)
+        tags = (await device_tags.setting_tags(db, ScheduleTag, "schedule_id", [schedule.id])).get(schedule.id, [])
+    detail = {"cron": schedule.cron_expression, "target": schedule.target, "kind": schedule.kind}
+    if tags:
+        detail["tags"] = [n for _, n in tags]
+    audit("schedule.create", target_type="schedule", target_id=schedule.id, target_name=schedule.name, detail=detail)
     await db.commit()
     await db.refresh(schedule)
-    return _to_response(schedule)
+    return _to_response(schedule, tags)
 
 
 @router.delete(
@@ -106,6 +140,9 @@ async def delete_schedule(schedule_id: str, db: AsyncSession = Depends(get_db), 
     schedule = await db.get(Schedule, schedule_id)
     if not schedule:
         raise HTTPException(status_code=404, detail="Schedule not found")
+    if schedule.target == "tags":
+        await device_tags.lock_tag_writes(db)
+        await device_tags.delete_setting_tags(db, ScheduleTag, "schedule_id", [schedule.id])
     await db.delete(schedule)
     audit("schedule.delete", target_type="schedule", target_id=schedule.id, target_name=schedule.name)
     await db.commit()
@@ -123,4 +160,5 @@ async def toggle_schedule(schedule_id: str, db: AsyncSession = Depends(get_db), 
           detail={"is_active": schedule.is_active})
     await db.commit()
     await db.refresh(schedule)
-    return _to_response(schedule)
+    tags = await device_tags.setting_tags(db, ScheduleTag, "schedule_id", [schedule.id])
+    return _to_response(schedule, tags.get(schedule.id))

@@ -15,9 +15,18 @@ from app.core.database import get_db
 from app.core.permissions import Perm, has_permission
 from app.core.timeutil import utcnow
 from app.models.compliance import ComplianceRule
-from app.models.device import CollectLog, ConfigComment, ConfigReview, ConfigSnapshot, Device, DeviceGroup, Schedule
+from app.models.device import (
+    CollectLog,
+    ConfigComment,
+    ConfigReview,
+    ConfigSnapshot,
+    Device,
+    DeviceGroup,
+    Schedule,
+    ScheduleTag,
+)
 from app.models.user import User
-from app.services import overview
+from app.services import device_tags, overview
 
 router = APIRouter()
 VULN_EOL_DAYS = 90  # タイルの「サポート終了まで」の日数
@@ -89,6 +98,7 @@ async def dashboard(db: AsyncSession = Depends(get_db), user: User = Depends(get
     groups = dict((await db.execute(select(DeviceGroup.id, DeviceGroup.name))).all())
     local_now = datetime.now(ZoneInfo(settings.TIMEZONE))
     upcoming = []
+    sched_tags = await device_tags.setting_tags(db, ScheduleTag, "schedule_id")
     for s in (await db.execute(select(Schedule).where(Schedule.is_active.is_(True)))).scalars():
         try:
             nxt = croniter(s.cron_expression, local_now).get_next(datetime)
@@ -96,6 +106,8 @@ async def dashboard(db: AsyncSession = Depends(get_db), user: User = Depends(get
             continue
         if s.target == "all":
             target = "全機器"
+        elif s.target == "tags":
+            target = f"タグ「{'・'.join(n for _, n in sched_tags.get(s.id, [])) or '（なし）'}」"
         elif s.target.startswith("group:"):
             target = f"グループ「{groups.get(s.target.split(':', 1)[1], '（削除済み）')}」"
         else:

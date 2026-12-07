@@ -4,12 +4,13 @@
   - 1 回だけ: starts_at <= now < ends_at（開始の瞬間は中、終了の瞬間は外）
   - 毎週: settings.TIMEZONE の壁時計で「曜日 + 開始時刻」から duration_min 分（経過時間）。日をまたいでよい。
     夏時間のある地域でも、毎週同じ壁時計の時刻に始まる（存在しない時刻は夏時間の切り替えの直後にずれる）
-- 対象の判定は機器ごと（機器の所属グループは、そのときの値を見る。機器・グループが消えたら対象から外れる）
+- 対象の判定は機器ごと（機器の所属グループは、そのときの値を見る。機器・グループが消えたら対象から外れる）。
+  タグ（scope=tags）は、判定のときにそのタグがどれか 1 つでも付いている機器（OR）。あとで付けた機器も入り、外した機器は外れる
 - 通知を止める所は services/notify.py の mute_filter（機器に関する通知）と services/ping_monitor.py
   （Ping 監視。「通知済み」の印を時間帯の中では付けない）
 """
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -19,13 +20,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.timeutil import utcnow
 from app.models.device import Device, DeviceGroup
-from app.models.maintenance import MaintenanceWindow
+from app.models.maintenance import MaintenanceWindow, MaintenanceWindowTag
+from app.services import device_tags
 
 MAX_WINDOWS = 200  # 登録できる件数
 MAX_ONCE_MIN = 7 * 24 * 60  # 1 回だけの時間帯の長さの上限（7 日）
 MAX_WEEKLY_MIN = 24 * 60  # 毎週の繰り返しの 1 回の長さの上限（24 時間）
 MAX_TARGETS = 1000  # 機器・グループの選択数の上限
-SCOPES = ("all", "groups", "devices")
+SCOPES = ("all", "groups", "devices", "tags")
 KINDS = ("once", "weekly")
 WEEKDAY_LABELS = "月火水木金土日"
 
@@ -104,10 +106,11 @@ def window_status(w: MaintenanceWindow, now: datetime) -> str:
 
 @dataclass
 class Targets:
-    """時間帯の対象（存在する機器・グループだけ）"""
+    """時間帯の対象（存在する機器・グループだけ。タグは、解決した時点でそのタグが付いている機器を device_ids に入れる）"""
     all: bool
     group_ids: set[str]
     device_ids: set[str]
+    tag_ids: set[str] = field(default_factory=set)  # scope=tags のときの対象のタグ（存在するもの）
 
     def matches(self, device_id: str, group_id: str | None) -> bool:
         if self.all:
@@ -119,6 +122,10 @@ async def resolve_targets(db: AsyncSession, w: MaintenanceWindow) -> Targets:
     """消えた機器・グループを除いた対象"""
     if w.scope == "all":
         return Targets(True, set(), set())
+    if w.scope == "tags":
+        tids = set((await db.execute(select(MaintenanceWindowTag.tag_id)
+                                     .where(MaintenanceWindowTag.window_id == w.id))).scalars())
+        return Targets(False, set(), set(await device_tags.device_ids_with_tags(db, tids)), tids)
     if w.scope == "groups":
         ids = set((await db.execute(select(DeviceGroup.id).where(DeviceGroup.id.in_(w.group_ids)))).scalars()) \
             if w.group_ids else set()

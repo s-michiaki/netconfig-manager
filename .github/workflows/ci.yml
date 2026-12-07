@@ -1,6 +1,6 @@
 # プッシュ・プルリクエストごとにテストとビルドを実行する
 #   backend : ロックファイルの確認、ruff（リンター）と pytest（SQLite・fakeredis・テスト用 SSH サーバーを使うので DB / Redis は不要）
-#   frontend: 型チェック（tsc）と本番ビルド（vite build）
+#   frontend: リンター（ESLint）・単体テスト（Vitest）・型チェック（tsc）と本番ビルド（vite build）
 #   backend-image: backend のイメージが root 以外（uid 10001）・ケーパビリティなしで動くか（#38）
 #   e2e     : 画面テスト（Playwright。backend を SQLite で起動し、初期データを入れて Chromium で操作する）
 name: CI
@@ -77,6 +77,10 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: 依存パッケージのインストール
         run: npm ci
+      - name: リンター（ESLint）
+        run: npm run lint
+      - name: 単体テスト（Vitest）
+        run: npm run test
       - name: 型チェック
         run: npx tsc -b
       - name: ビルド

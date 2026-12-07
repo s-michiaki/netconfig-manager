@@ -848,7 +848,6 @@ export default function DevicesPage() {
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   /** 収集を依頼した直後に呼ぶ: しばらく短い間隔で状態を確認する */
   const watchCollect = () => {

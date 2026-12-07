@@ -69,3 +69,52 @@ export default function TagSelector({ devices, onPick, disabled = false, ready =
     </div>
   );
 }
+
+export interface TagRef { id: string; name: string; }
+/** GET /devices/tags の 1 行。機器 0 台でも、設定から参照されていれば出る（setting_count はその数） */
+export interface TagCount { id: string; name: string; device_count: number; setting_count?: number; }
+
+/**
+ * 設定（メンテナンス時間帯・スケジュール・通知設定）の対象に、タグを保存して使う選び方。
+ * 上の TagSelector（選んだ時点の機器に展開するだけ）と違い、タグそのものを保存する。使うとき（時間帯の判定・
+ * スケジュールの実行・通知の送信）に、その時点でタグが付いている機器が対象になる。複数のタグは「どれかが付いている機器（OR）」に固定。
+ * candidates は GET /devices/tags（機器に付いているタグと、機器 0 台でも設定から参照されているタグ。外したあとでも選び直せる）。
+ * value は、いま保存している（または選んだ）タグ。
+ */
+export function SavedTagSelector({ candidates, value, onChange, disabled = false, label = "対象のタグ" }: {
+  candidates: TagCount[]; value: TagRef[]; onChange: (v: TagRef[]) => void; disabled?: boolean; label?: string;
+}) {
+  const picked = new Set(value.map((t) => t.id));
+  const count = (id: string) => candidates.find((c) => c.id === id)?.device_count ?? 0;
+  return (
+    <div className="tag-selector saved-tag-selector" style={{ marginTop: 6 }}>
+      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <select value="" disabled={disabled} aria-label={`${label}を追加`} style={{ width: 220 }}
+          onChange={(e) => {
+            const t = candidates.find((c) => c.id === e.target.value);
+            if (t) onChange([...value, { id: t.id, name: t.name }]);
+          }}>
+          <option value="">{candidates.length ? "タグを追加…" : "タグがありません（デバイス管理で機器に付けます）"}</option>
+          {candidates.filter((c) => !picked.has(c.id)).map((c) => (
+            <option key={c.id} value={c.id}>{c.name}（{c.device_count} 台）</option>
+          ))}
+        </select>
+        {value.length > 0 && (
+          <span className="tag-chips tag-filter-active" aria-label={label}>
+            {value.map((t) => (
+              <span key={t.id} className="tag-chip" title={`いま ${count(t.id)} 台に付いています`}>
+                {t.name}
+                <button type="button" className="tag-chip-x" aria-label={`タグ「${t.name}」を外す`} disabled={disabled}
+                  onClick={() => onChange(value.filter((x) => x.id !== t.id))}>×</button>
+              </span>
+            ))}
+          </span>
+        )}
+      </div>
+      <p className="topo-muted topo-small" style={{ marginTop: 4 }}>
+        タグを保存します。使うときに、その時点でタグが付いている機器が対象になります（あとでタグを付けた機器も入り、外した機器は外れます）。
+        複数のタグは、どれか 1 つでも付いている機器が対象です。
+      </p>
+    </div>
+  );
+}

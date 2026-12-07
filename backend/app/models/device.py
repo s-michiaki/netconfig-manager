@@ -117,6 +117,20 @@ class DeviceTag(Base):
     )
 
 
+class ScheduleTag(Base):
+    """スケジュールの対象のタグ（target が "tags" のとき）。スケジュールを消すとこの行も消える（SQLite では明示して消す）。
+    タグの側は RESTRICT 相当（参照されているタグは消さない。統合では付け替える。services/device_tags.py）"""
+
+    __tablename__ = "schedule_tags"
+
+    schedule_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("schedules.id", name="fk_schedule_tags_schedule_id", ondelete="CASCADE"), primary_key=True
+    )
+    tag_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("tags.id", name="fk_schedule_tags_tag_id"), primary_key=True, index=True,
+    )
+
+
 class Device(Base):
     __tablename__ = "devices"
 
@@ -303,7 +317,9 @@ class Schedule(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     cron_expression: Mapped[str] = mapped_column(String(64), nullable=False)
-    target: Mapped[str] = mapped_column(String(256), default="all")  # "all" / "group:<id>" / device_id
+    # "all" / "group:<id>" / device_id / "tags"（タグ。中間の表 schedule_tags。実行のときに、そのタグがどれか 1 つでも
+    # 付いている機器＝OR）
+    target: Mapped[str] = mapped_column(String(256), default="all")
     # collect: コンフィグ収集 / compliance: 収集済みのコンフィグをコンプライアンスチェック（収集はしない）
     kind: Mapped[str] = mapped_column(String(16), nullable=False, default="collect", server_default="collect")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)

@@ -8,6 +8,8 @@ Gitリポジトリは機器ごとに GIT_REPO_PATH/<device_id>/ に作成する�
 import difflib
 import logging
 import re
+import socket
+import time
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -342,6 +344,56 @@ def repo_path(device_id: str) -> Path:
     return Path(settings.GIT_REPO_PATH) / device_id
 
 
+STALE_LOCK_SEC = 600  # これより古い .git の中のロックファイルは、書いているプロセスが居ない残りとみなす
+LOCK_GLOBS = ("index.lock", "config.lock", "HEAD.lock", "packed-refs.lock", "gc.pid.lock", "shallow.lock",
+              "objects/info/commit-graph.lock", "refs/**/*.lock", "logs/**/*.lock")
+
+
+def _gc_alive(gitdir: Path) -> bool:
+    """gc.pid（「PID ホスト名」）の gc が、同じホストで生きているか（/proc/<pid> があり、git のプロセスである）
+
+    PID だけで見ると、止めた gc の番号がほかのプロセスに使い回されたときに「生きている」と取り違え、
+    残ったロックファイルをいつまでも片付けられない。プロセスの名前（comm）が git で始まることも確かめる。
+    """
+    try:
+        parts = (gitdir / "gc.pid").read_text(encoding="utf-8", errors="replace").split()
+        if len(parts) < 2 or parts[1] != socket.gethostname():
+            return False
+        comm = Path("/proc", str(int(parts[0])), "comm").read_text(encoding="utf-8", errors="replace").strip()
+        return comm.startswith("git")
+    except (OSError, ValueError):
+        return False
+
+
+def clean_locks(path: Path, force: bool = False) -> list[str]:
+    """.git の中のロックファイル・gc.pid の残りを消す。消した相対パスを返す
+
+    収集のロック（netconfig:collect:<機器ID>）を持って呼ぶこと（そのリポジトリに書いているプロセスが居ない前提）。
+    force=False: STALE_LOCK_SEC より古いものだけ。force=True: 古さを問わず（自分が止めた gc の残り）。
+    .git がシンボリックリンクなら何もしない（リンクの先のロックを消さない）
+    """
+    gitdir = path / ".git"
+    if gitdir.is_symlink() or not gitdir.is_dir():
+        return []
+    if _gc_alive(gitdir):  # 動いている git gc のロックは、force でも消さない
+        return []
+    now = time.time()
+    removed = []
+    cands: list[Path] = []
+    for pat in (*LOCK_GLOBS, "gc.pid"):
+        cands += list(gitdir.glob(pat))
+    for f in cands:
+        try:
+            if not f.is_file() or f.is_symlink():
+                continue
+            if force or now - f.stat().st_mtime > STALE_LOCK_SEC:
+                f.unlink()
+                removed.append(str(f.relative_to(gitdir)))
+        except OSError:
+            continue
+    return removed
+
+
 def _open_repo(device_id: str) -> git.Repo | None:
     path = repo_path(device_id)
     if not (path / ".git").exists():
@@ -356,9 +408,17 @@ def _get_or_init_repo(device_id: str) -> tuple[git.Repo, Path]:
         repo = git.Repo(path)
     else:
         repo = git.Repo.init(path)
-    with repo.config_writer() as cw:
-        cw.set_value("user", "name", "NetConfig System")
-        cw.set_value("user", "email", "netconfig@system.local")
+    # 設定済みなら書かない（毎回 .git/config.lock を作らない）。違うときだけ書く
+    try:
+        rd = repo.config_reader("repository")
+        same = (rd.get_value("user", "name", None) == "NetConfig System"
+                and rd.get_value("user", "email", None) == "netconfig@system.local")
+    except Exception:  # noqa: BLE001 - 読めなければ書き直す
+        same = False
+    if not same:
+        with repo.config_writer() as cw:
+            cw.set_value("user", "name", "NetConfig System")
+            cw.set_value("user", "email", "netconfig@system.local")
     return repo, path / CONFIG_FILENAME
 
 
@@ -422,6 +482,14 @@ def count_changes(old: str, new: str) -> tuple[int, int]:
 
 
 def save_config(device_id: str, config_text: str, triggered_by: str) -> CollectResult:
+    # 収集のロックを持って呼ばれる（collect_config_sync ← worker.collect_device_config のみ）。強制終了された収集・gc が
+    # 残した古いロックファイルが、次の整理まで収集の保存を失敗させ続けないよう、書き込みの前に片付ける（新しいものは消さない）
+    try:
+        gone = clean_locks(repo_path(device_id))
+        if gone:
+            logger.warning("コンフィグ履歴の古いロックファイルを消しました device=%s: %s", device_id, gone)
+    except Exception:  # noqa: BLE001 - 掃除の失敗で収集を止めない
+        logger.warning("コンフィグ履歴のロックファイルを確かめられませんでした device=%s", device_id, exc_info=True)
     repo, config_file = _get_or_init_repo(device_id)
     current = config_file.read_text(encoding="utf-8") if config_file.exists() else ""
     if current == config_text:

@@ -48,6 +48,7 @@ EVENTS: dict[str, tuple[str, str]] = {
     "system.alert": ("システムの異常", "error"),
     "system.recovered": ("システムの復旧", "info"),
     "system.key_rotation": ("暗号鍵の入れ替え", "info"),
+    "system.config_history_gc": ("コンフィグ履歴の整理（git gc）", "info"),
     "backup.completed": ("バックアップ完了", "info"),
     "backup.failed": ("バックアップ失敗", "error"),
     "backup.offsite_failed": ("外部へのコピーの失敗", "warning"),

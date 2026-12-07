@@ -55,6 +55,20 @@ ruff check .          # 指摘の確認
 ruff check --fix .    # 自動で直せるものを修正
 ```
 
+frontend のリンター（ESLint）と単体テスト（Vitest）:
+
+```bash
+cd frontend
+npm run lint    # ESLint（設定は eslint.config.js）。error があれば失敗する。warn は残してよい（--max-warnings は付けない）
+npm run test    # Vitest を 1 回実行して終わる（watch にしない）。テストは src/__tests__/*.test.ts(x)
+```
+
+- リンター: `typescript-eslint` の recommended（型情報を使わない側）と、React hooks の規則（`rules-of-hooks` は error、`exhaustive-deps` は warn）、`eqeqeq`（`x == null` だけは意図して使っているので許す）。対象は `src/`・`e2e/`・設定ファイル。`no-irregular-whitespace` は、画面の文言に全角空白・NBSP をわざと使っているため、文字列・テンプレート・JSX の文字の中は見ない（コードの位置にあるものは検出する）
+- **warn のまま残している規則**: `react-hooks/exhaustive-deps`（4 件: `App.tsx`・`ActivityPage.tsx`・`AuditPage.tsx`・`HistoryPage.tsx`）。依存を足すと再実行の頻度が変わって動きが変わりうるため、直さずに残している。画面の改修で見直すときに、動きを確かめながら 1 件ずつ直す（直したら件数をここから減らす）
+- 単体テストで確かめるもの: 画面を介さずに結果が決まる関数（エラーの文の組み立て・権限の判定・日時・サイズの整形・タグの正規化と入力の確定の規則・構成図の API と画面の形の変換・コンプライアンスの例外の正規表現・ヘルプの項目と App.tsx・backend の権限・ドキュメントの見出しとの整合）と、入力の規則を持つ部品（`TagInput`・`TagSelector`。API はモック）。テスト用に関数を取り出すときは、動きを変えずに同じファイルから `export` するだけにする
+- e2e（Playwright）で確かめるもの: 画面の流れ（ログイン・権限による表示の違い・各画面の操作・ダウンロード・WebSocket・CSP）。backend との結合や、ブラウザの実際の動きが要るもの。単体テストは `e2e/` を拾わない（`vite.config.ts` の `test.include`）
+- 単体テストの日時はタイムゾーンを `Asia/Tokyo` に固定して実行する（`vite.config.ts` の `test.env`）。テストの名前・コメントは日本語、例に使う名前は汎用的なもの（機器名は `sw-01`、IP は文書用の 192.0.2.0/24 など）
+
 画面テスト（Playwright。`frontend/e2e/`）: backend を SQLite で起動し、初期データ（`e2e/seed.py`）を入れてから Chromium で操作します（全画面を開けるか・左ペインの大項目の開閉・ログイン・権限・グループ・世代管理（2 世代・別の機器との比較、コンフィグの保存、変更へのコメント）・変更の確認（一覧 → 確認済み → 世代管理のバッジ・ダッシュボード）・基準の世代（基準にする → バッジ・ずれのタブ・ダッシュボード → 最新を基準にする → 解除）・コンプライアンスの例外とルール集・直し方・構成図の編集と書き出し・監査ログの CSV・認証情報プロファイルの割り当てなど）。
 `csp` プロジェクト（`e2e/tests/csp.spec.ts`）だけは、本番ビルド（`dist/e2e-csp`）を本番の nginx と同じ CSP（`nginx/csp.inc` から読み取る）を付けて配信し（`e2e/vite.csp.config.ts`。4173 番）、全画面・構成図の書き出しと印刷・CSV のダウンロード・WebSocket が CSP に止められないこと、外部から何も読み込まないことを確かめます（開発サーバーはホットリロード用のインラインのスクリプトを使うため、本番と同じ CSP では確認できません）。
 
@@ -67,7 +81,7 @@ PYTHON=python3 npm run e2e         # backend の依存パッケージが入っ�
 GitHub に push すると、GitHub Actions（`.github/workflows/ci.yml`）が自動で次を実行します（結果はリポジトリの「Actions」タブで確認）:
 
 - backend: ロックファイルが `requirements*.in` と合っているかの確認（`scripts/lock_deps.sh --check`）、ruff、導入・運用スクリプトの構文検査（`bash -n scripts/*.sh scripts/lib/*.sh`）、pytest（Python 3.12。`tests/test_os_scripts.py` が、偽の os-release と偽のコマンドで AlmaLinux・Ubuntu の分岐を確かめます。`tests/test_setup_script.py` は `setup.sh` を最初から最後まで走らせます。一時ディレクトリの中に導入先を作り、PATH の先頭に置いた偽のコマンド（sudo・dnf・apt-get・git・podman・podman-compose・firewall-cmd・ufw・systemctl・curl など。呼び出しを記録するだけ）で、AlmaLinux 10・Ubuntu 24.04 のそれぞれについて、初回（パッケージの導入・`.env` の作成とキー・ポート開放・ビルドと起動・自動起動・最後の確認）、更新（`.env` が 1 バイトも変わらない・`git pull`・再ビルドとコンテナの再作成・`setup.sh` が変わったときのやり直し）、途中の失敗（ビルド・起動の失敗で 0 以外で終わり、後の手順を呼ばない）、対象外の OS で止まること（dnf があっても）、`.env` の書き方（末尾の改行なし・CRLF・引用符つきのポート・`=` `#` `$` を含む値）でも更新で 1 バイトも変わらないこと、末尾に改行が無い古い `.env` に足りないキーが別の行として足されること、バックアップを `.env` の変更より前に取ること、`endfield-news-bot`・crontab・`python3-pip` に触れないこと、`rm -rf`・`podman system prune`・`volume rm`・`down -v`・パッケージの削除のような消す操作を呼ばないことを、記録から確かめます。偽の sudo は、`/opt`・`/etc`・`/root`・`/var`・`/usr`・`/run`・`/sys` など一時ディレクトリの外のパスが引数のどこかに含まれる呼び出しを実行せずに落とすので、実際のサーバーの設定には触れません。実機の動作の確認ではありません。アプリを root 以外で動かす変更（#38）は、偽の `podman volume`・`find`（所有者の検査）・`chown` で、root の持ち物のボリュームの所有者を作り直しの前に uid 10001 へ合わせること・2 回目は何もしないこと・途中の失敗で作り直さずに止まること・初回の起動で作られたボリュームも確かめること・`certs-outbound/` の CA に読む権限を付けること・コンテナの uid の確認を、`tests/test_restore_script.py` は戻したボリュームの所有者を合わせることを確かめます）
-- frontend: `npm ci` → 型チェック（tsc）→ 本番ビルド（vite build）（Node.js 22）
+- frontend: `npm ci` → リンター（ESLint）→ 単体テスト（Vitest）→ 型チェック（tsc。テストと設定ファイルも含む）→ 本番ビルド（vite build）（Node.js 22）
 - nginx: `frontend/Dockerfile` と同じ nginx のイメージか、脆弱性の修正版（`NGINX_MIN`、今は 1.30.7）以上かを確かめ、設定を読み込み（`nginx -t`）、HTTPS（本番と同じく `no-new-privileges` 付き）・HTTP のそれぞれで起動して、CSP・HSTS などのヘッダーが付くこと（HSTS は HTTPS のときだけ）を確かめます
 - backend-image: backend のイメージを docker でビルドし、本番と同じ制限（`--cap-drop ALL`・`no-new-privileges`）で uid・gid 10001 で動くこと、ボリュームの置き場所・HOME・`/tmp` に書けてソースには書けないこと、新しい名前付きボリュームに Git のリポジトリを作れること、ケーパビリティなしで非特権の ICMP（`net.ipv4.ping_group_range`）の Ping を送れることを確かめます（本番は Podman なので、Podman での確認は実機で行います）
 - e2e: 画面テスト（`csp` プロジェクトを含む。失敗したときはレポートとスクリーンショットを Artifacts に保存）
@@ -278,6 +292,7 @@ netconfig-manager/
 │           ├── report.py        # 定期レポート（週次・月次）の集計・本文・送る日の判定・二重送信の防止（report_sends）
 │           ├── ping.py          # ICMP 送信（icmplib）・名前解決・一定間隔の実行
 │           ├── git_export.py    # コンフィグ履歴を外部 Git（GitLab / Gitea）へ push（書き出し用のリポジトリの更新・認証・失敗の説明）
+│           ├── config_history.py # コンフィグ履歴の大きさ・世代の数の測定（worker→Redis）と、週 1 回の git gc（収集と同じ機器ごとのロック・時間切れ）
 │           ├── ping_monitor.py  # Ping監視の常時監視（worker から実行。結果の記録・応答なし / 復旧の判定・推移の集計）
 │           ├── monitoring.py    # SNMP（pysnmp）での帯域の取得・bps の計算・記録の保存と削除
 │           ├── fw_hits.py       # FW ルールのヒット数の取得と読み取り（PAN-OS・FortiGate）
@@ -292,11 +307,14 @@ netconfig-manager/
     ├── nginx/                   # 本番用 nginx 設定（HTTP / HTTPS を起動時に自動選択（40-netconfig-tls.sh。HTTPS_REQUIRED=true なら証明書が無い・読めないときに起動を止める）・セキュリティヘッダー。CSP の値は csp.inc）
     ├── package.json
     ├── package-lock.json
-    ├── tsconfig.json
-    ├── vite.config.ts
+    ├── tsconfig.json            # 型チェック（src と vite.config.ts。単体テストも src に置くので含む）
+    ├── vite.config.ts           # vite の設定と Vitest の設定（test）
+    ├── eslint.config.js         # ESLint（npm run lint）
     ├── e2e/                     # 画面テスト（Playwright の設定・初期データ・テスト。CSP の確認は csp.spec.ts と vite.csp.config.ts）
     └── src/
         ├── main.tsx
+        ├── test-setup.ts        # 単体テストの共通の準備（画面と localStorage の後片付け）
+        ├── __tests__/           # 単体テスト（Vitest。npm run test）
         ├── App.tsx              # ルーティング・ログインガード・画面の遅延読み込み・左ペインのメニュー（大項目・小項目）
         ├── index.css
         ├── auth.tsx             # ログインユーザー・権限（useAuth / RequirePerm）

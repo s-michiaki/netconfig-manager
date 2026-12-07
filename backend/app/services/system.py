@@ -16,6 +16,11 @@
              利用者の作成後も残っている ADMIN_PASSWORD は warn。宛先のドメインの制限なし・Redis の認証なしは ok のまま文だけ
              （既定の設定なので）。画面に出すだけで、通知はしない
   disk     : コンフィグ履歴・ターミナルの記録の保存先の空き
+  config_history : コンフィグ履歴の容量（services/config_history.py）。worker が測って Redis に残した大きさ・世代の数・
+             機器ごとの上位と、週 1 回の git gc の最後の結果を読む（API の中でディレクトリを歩かない）。
+             CONFIG_HISTORY_WARN_MB（0 で無効）を超えた・最後の整理が失敗した／時間切れのときは warn
+             （ディスクの空きと同じく通知する）。
+             測定の記録が無ければ unknown
   cert     : HTTPS の証明書の期限。届かないときに PUBLIC_URL が https:// なら warn（証明書を読めず HTTP で動いている可能性。
              画面に出すだけで通知しない＝SILENT_ITEMS）
   backup   : 定期バックアップ（scripts/backup.sh）の結果。backup.sh が backend コンテナの
@@ -58,7 +63,7 @@ from app.core.config import settings
 from app.core.timeutil import utcnow
 from app.models.activity import ActivityLog
 from app.models.device import CollectLog, Device, Schedule
-from app.services import git_export, login_limit, notify
+from app.services import config_history, git_export, login_limit, notify
 from app.services.activity import record as record_activity
 
 logger = logging.getLogger(__name__)
@@ -73,7 +78,7 @@ DISK_WARN_PCT, DISK_ERROR_PCT = 15, 5
 CERT_WARN_DAYS, CERT_ERROR_DAYS = 30, 7
 RANK = {"unknown": 0, "ok": 0, "warn": 1, "error": 2}
 # 通知する項目（db は、止まっていると通知先も読めないため対象外）
-ALERT_KEYS = ("redis", "worker", "beat", "collect", "disk", "cert", "backup", "git_export", "images", "mail")
+ALERT_KEYS = ("redis", "worker", "beat", "collect", "disk", "config_history", "cert", "backup", "git_export", "images", "mail")
 GRACE_KEYS = ("redis", "worker", "beat")  # 一時的な停止では通知しない項目
 # 画面に出すだけで通知しない注意（ALERT_KEYS の項目の中でも）。https_down: PUBLIC_URL は https:// なのに HTTPS に届かない
 # （外部の装置で HTTPS を終端している構成・frontend の再起動と重なったときにも出るので、通知はしない。期限の通知は今までどおり）
@@ -708,6 +713,57 @@ async def check_key_rotation(redis_ok: bool = True) -> Component:
     return Component(key, label, "warn", "。".join(msg), detail, items=["old_keys"])
 
 
+def _size_mb_text(n: int) -> str:
+    if n < 1024 ** 3:
+        return f"{n / MIB:.1f} MB"
+    return f"{n / 1024 ** 3:.2f} GB"
+
+
+MIB = config_history.MIB
+GC_STATUS_TEXT = {"ok": "成功", "partial": "一部を飛ばした・失敗した", "timeout": "時間切れ", "failed": "失敗"}
+
+
+async def check_config_history(redis_ok: bool = True) -> Component:
+    """コンフィグ履歴の容量。測定（worker）と整理（git gc）の最後の結果を Redis から読む"""
+    key, label = "config_history", "コンフィグ履歴の容量"
+    detail: dict = {"warn_mb": settings.CONFIG_HISTORY_WARN_MB, "gc_enabled": settings.CONFIG_HISTORY_GC_ENABLED,
+                    "stats": None, "gc": None}
+    if not redis_ok:
+        return Component(key, label, "unknown", "Redis に接続できないため確認できません", detail)
+    try:
+        stats_raw = await login_limit.client().get(config_history.STATS_KEY)
+        gc_raw = await login_limit.client().get(config_history.GC_KEY)
+        stats = json.loads(stats_raw) if stats_raw else None
+        gc = json.loads(gc_raw) if gc_raw else None
+    except (RedisError, OSError, ValueError):
+        return Component(key, label, "unknown", "Redis に接続できないため確認できません", detail)
+    if gc:
+        gc = {**gc, "at_text": _local_time(gc.get("at"))}
+    detail["gc"] = gc
+    if not stats:
+        return Component(key, label, "unknown", "まだ測っていません（worker が 1 時間ごとに測ります）", detail)
+    stats = {**stats, "at_text": _local_time(stats.get("at"))}
+    detail["stats"] = stats
+    total = int(stats.get("total_bytes") or 0)
+    msg = [f"履歴の大きさ {_size_mb_text(total)}・世代 {int(stats.get('commits') or 0):,}（機器 {stats.get('devices', 0)} 台）"]
+    status, items = "ok", []
+    if config_history.over_threshold(total):
+        status = "warn"
+        items.append("size")
+        msg.append(f"目安（CONFIG_HISTORY_WARN_MB={settings.CONFIG_HISTORY_WARN_MB} MB）を超えています")
+    if not settings.CONFIG_HISTORY_GC_ENABLED:
+        msg.append("定期的な整理（git gc）は止めています")
+    elif not gc:
+        msg.append("まだ整理（git gc）していません（毎週日曜 4:30）")
+    else:
+        text = GC_STATUS_TEXT.get(gc.get("status"), "不明")
+        msg.append(f"最後の整理 {gc['at_text']}（{text}）")
+        if gc.get("status") in ("failed", "timeout"):
+            status = "warn"
+            items.append("gc")
+    return Component(key, label, status, "。".join(msg), detail, items=items)
+
+
 async def collect_status(db: AsyncSession, now: datetime | None = None) -> list[Component]:
     now = now or utcnow()
     database = await check_db(db)
@@ -720,8 +776,9 @@ async def collect_status(db: AsyncSession, now: datetime | None = None) -> list[
     extra = [await check_vuln(db, now)] if database.status == "ok" and settings.VULN_ENABLED else []
     if database.status == "ok":
         extra.append(await check_accounts(db, now))
-    return [*out, check_disk(), await check_cert(now), await check_backup(now, redis_c.status == "ok"),
-            await check_git_export(redis_c.status == "ok"), await check_images(now, redis_c.status == "ok"),
+    return [*out, check_disk(), await check_config_history(redis_c.status == "ok"), await check_cert(now),
+            await check_backup(now, redis_c.status == "ok"), await check_git_export(redis_c.status == "ok"),
+            await check_images(now, redis_c.status == "ok"),
             await check_outbound(now, redis_c.status == "ok"), await check_key_rotation(redis_c.status == "ok"),
             *extra]
 

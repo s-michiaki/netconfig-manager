@@ -3,8 +3,11 @@
 時間帯の中にある機器に関する通知（コンフィグの変更・収集の失敗・違反・機器情報の変化・基準からのずれ・保存し忘れ・
 Ping監視）を止める。判定は services/maintenance.py。記録（収集・変更・違反・アクティビティ・Ping の結果）は止めない。
 
-- 対象（scope）: all（すべての機器）/ groups（機器グループ。group_ids）/ devices（機器。device_ids）
-  ID は JSON の配列で持つ（機器・グループが消えても、判定では存在するものだけを見る＝対象から外れる）
+- 対象（scope）: all（すべての機器）/ groups（機器グループ。group_ids）/ devices（機器。device_ids）/
+  tags（タグ。中間の表 maintenance_window_tags。判定のときに、そのタグがどれか 1 つでも付いている機器＝OR）
+  機器・グループの ID は JSON の配列で持つ（機器・グループが消えても、判定では存在するものだけを見る＝対象から外れる）。
+  タグは tags の表への参照で持つ（名前を変えても付け替えは要らない。統合では付け替える。参照されているタグは、
+  どの機器にも付いていなくなっても消さない。services/device_tags.py）
 - 期間（kind）:
   once   = 1 回だけ。starts_at〜ends_at（UTC。naive。ほかの日時の列と同じ持ち方）
   weekly = 毎週の繰り返し。weekdays（0=月曜〜6=日曜）の start_time（"HH:MM"）から duration_min 分。
@@ -14,7 +17,7 @@ import json
 import uuid
 from datetime import date, datetime
 
-from sqlalchemy import Boolean, Date, DateTime, Integer, String, Text
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy import true as sa_true
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -37,7 +40,7 @@ class MaintenanceWindow(Base):
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     note: Mapped[str | None] = mapped_column(String(500), nullable=True)
     is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sa_true())
-    scope: Mapped[str] = mapped_column(String(16), nullable=False)  # all / groups / devices
+    scope: Mapped[str] = mapped_column(String(16), nullable=False)  # all / groups / devices / tags
     group_ids_json: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON の配列
     device_ids_json: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON の配列
     kind: Mapped[str] = mapped_column(String(16), nullable=False)  # once / weekly
@@ -63,3 +66,18 @@ class MaintenanceWindow(Base):
     @property
     def weekdays(self) -> list[int]:
         return sorted({x for x in _ids(self.weekdays_json) if isinstance(x, int) and 0 <= x <= 6})
+
+
+class MaintenanceWindowTag(Base):
+    """メンテナンス時間帯の対象のタグ（scope=tags のとき）。時間帯を消すとこの行も消える（SQLite では明示して消す）。
+    タグの側は RESTRICT 相当（参照されているタグは消さない。統合では付け替える）"""
+
+    __tablename__ = "maintenance_window_tags"
+
+    window_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("maintenance_windows.id", name="fk_mw_tags_window_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    tag_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("tags.id", name="fk_mw_tags_tag_id"), primary_key=True, index=True,
+    )

@@ -143,10 +143,10 @@ async function copyText(text: string): Promise<boolean> {
 const axiosStatus = (e: unknown) => (e as { response?: { status?: number } }).response?.status;
 
 /** 説明の行（「# 」＝# と空白で始まる行）。「#」だけの行や「#」に文字が続く行は、命令として残す */
-const isCommentLine = (l: string) => l.trimStart().startsWith("# ");
+export const isCommentLine = (l: string) => l.trimStart().startsWith("# ");
 
 /** 直し方のうち、機器に入れる行だけ（説明の行は除く） */
-function commandsOf(text: string): string {
+export function commandsOf(text: string): string {
   return text.split("\n").filter((l) => !isCommentLine(l)).join("\n").trim();
 }
 
@@ -165,7 +165,7 @@ function SevBadge({ s }: { s: Severity | null }) {
 }
 
 /** ルールの条件を1行の文章にする */
-function describe(r: RuleInput): string {
+export function describe(r: RuleInput): string {
   const how = r.match_type === "regex" ? `正規表現 /${r.pattern}/ に一致する行` : `「${r.pattern}」を含む行`;
   const exp = r.expect === "present" ? "があること" : "がないこと";
   const where = r.scope === "section" ? `/${r.section_pattern}/ の各セクションに` : "コンフィグに";
@@ -189,11 +189,11 @@ function Details({ items }: { items: string[] }) {
 // ============================================================ 例外の登録
 
 /** 該当箇所単位の例外を使えるルールか（コンフィグ全体に「必要」なルールは外す箇所が無い） */
-const patternAllowed = (r: RuleInput) => r.scope === "section" || r.expect === "absent";
-const escapeRe = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+export const patternAllowed = (r: RuleInput) => r.scope === "section" || r.expect === "absent";
+export const escapeRe = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** 違反箇所（「10行目: interface Gi0/2（…）」「4行目: ip http server」）から除外用の正規表現を作る */
-function patternFromDetail(rule: RuleInput, detail: string): string | null {
+export function patternFromDetail(rule: RuleInput, detail: string): string | null {
   const m = detail.match(/^\d+行目: (.+)$/);
   if (!m) return null;
   let text = m[1];

@@ -151,7 +151,8 @@ async def run_once(db: AsyncSession, r, now: datetime | None = None) -> dict:
         record(db, "ping.up", f"Ping監視: {u['name']}（{u['address']}）の応答が戻りました" + (f"（約 {span}）" if span else ""),
                detail={"key": u["key"], "address": u["address"], "since": u.get("since")},
                device_id=u["device_id"], device_name=u["name"] if u["device_id"] else None)
-    cache: dict[str | None, bool] = {}
+    cache = notify.DestCache(db, "ping")  # 止めた機器のタグはまとめて読む（機器ごとに問い合わせない）
+    await cache.prepare([info["device_id"] for info, _, _ in muted_events])
     for info, state_kind, window in muted_events:
         await notify.record_muted(db, "ping", info["device_id"], info["name"], info["group_id"], window,
                                   detail={"state": state_kind, "address": info["address"]}, cache=cache)

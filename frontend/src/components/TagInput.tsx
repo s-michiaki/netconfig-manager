@@ -6,11 +6,11 @@ export const MAX_TAG_LENGTH = 30; // 1 つの長さ（コードポイント。�
 const FORBIDDEN = /[,，;；\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u; // カンマ・セミコロン・制御文字・書式文字（ゼロ幅など）・改行
 
 /** 保存する表記（サーバーと同じ規則）: NFC・前後の空白を取る・途中の空白は 1 つの半角空白にまとめる */
-function clean(s: string): string {
+export function clean(s: string): string {
   return s.normalize("NFC").trim().replace(/\s+/g, " ");
 }
 /** 同じタグとみなす鍵（NFKC して小文字化。サーバーは casefold なので、完全には同じにならない文字がある） */
-function keyOf(s: string): string {
+export function keyOf(s: string): string {
   // サーバーの casefold に近づける（ß→ss など。それでも違う文字は、サーバーの 422 の文をそのまま出す）
   return s.normalize("NFKC").toLowerCase().replace(/ß/g, "ss").replace(/ς/g, "σ");
 }
@@ -19,7 +19,7 @@ const len = (s: string) => [...s].length;
 const short = (s: string) => ([...s].length <= 10 ? s : [...s].slice(0, 10).join("") + "…");
 
 /** 区切り（カンマ・セミコロン（全角も）・改行）で分けて、空を捨てる */
-function splitInput(text: string): string[] {
+export function splitInput(text: string): string[] {
   return text.split(/[,，;；\r\n]+/).map((t) => t.trim()).filter(Boolean);
 }
 

@@ -18,13 +18,14 @@ from app.models.device import (
     DeviceTag,
     JumpHost,
     Schedule,
+    ScheduleTag,
     Tag,
 )
 from app.models.ignore_rule import ConfigIgnoreRule
 from app.models.mail import MailAddressVerification, MailServer, MailVerifySend
-from app.models.maintenance import MaintenanceWindow
+from app.models.maintenance import MaintenanceWindow, MaintenanceWindowTag
 from app.models.monitoring import FwHitStatus, FwRuleHit, IfSample, MonInterface, SnmpSetting
-from app.models.notification import NotificationSetting, ReportSend, UserGroup, UserGroupMember
+from app.models.notification import NotificationSetting, NotificationSettingTag, ReportSend, UserGroup, UserGroupMember
 from app.models.ping import PingMonitor, PingResult, PingTarget
 from app.models.topology import TopologyMap
 from app.models.user import User
@@ -59,13 +60,16 @@ __all__ = [
     "MailServer",
     "MailVerifySend",
     "MaintenanceWindow",
+    "MaintenanceWindowTag",
     "MonInterface",
     "NotificationSetting",
+    "NotificationSettingTag",
     "PingMonitor",
     "PingResult",
     "PingTarget",
     "ReportSend",
     "Schedule",
+    "ScheduleTag",
     "SnmpSetting",
     "Tag",
     "TerminalSession",

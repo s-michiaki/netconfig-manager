@@ -55,6 +55,10 @@ class Settings(BaseSettings):
     GIT_EXPORT_PATH: str = ""  # 書き出し用のリポジトリの場所（空なら GIT_REPO_PATH/_export）
     GIT_EXPORT_DELAY_SEC: int = Field(default=60, ge=0, le=3600)  # 収集で変わってから push するまで（まとめるため）
     GIT_EXPORT_TIMEOUT: int = Field(default=120, ge=10, le=1800)  # push の上限（秒）
+    # コンフィグ履歴の容量（services/config_history.py）。大きさ（.git を含む合計）が WARN_MB を超えたら「システム状態」で注意
+    # （0 で無効。1 MB は 1024 × 1024 バイト）。GC_ENABLED=false で、週 1 回の git gc を止める
+    CONFIG_HISTORY_WARN_MB: int = Field(default=0, ge=0)
+    CONFIG_HISTORY_GC_ENABLED: bool = True
     TIMEZONE: str = "Asia/Tokyo"
     # 変更の確認（未確認の変更の一覧・ダッシュボードの「未確認の変更」で数える期間。日数）
     CHANGE_REVIEW_DAYS: int = Field(default=30, ge=1, le=365)

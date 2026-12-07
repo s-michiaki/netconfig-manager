@@ -82,7 +82,7 @@ const FIELD_LABELS: Record<string, string> = {
   group_id: "グループ", group: "グループ", color: "色", old_name: "変更前の名前", moved_to_ungrouped: "未分類に戻した台数",
 };
 
-function fmtDate(iso: string | null): string {
+export function fmtDate(iso: string | null): string {
   if (!iso) return "—";
   const d = new Date(/[zZ]|[+-]\d\d:\d\d$/.test(iso) ? iso : iso + "Z");
   const p = (n: number) => String(n).padStart(2, "0");
@@ -91,7 +91,7 @@ function fmtDate(iso: string | null): string {
 
 const DETAIL_LIST_SHOWN = 5;
 
-function fmtValue(v: unknown, key?: string, all = false): string {
+export function fmtValue(v: unknown, key?: string, all = false): string {
   if (v === null || v === undefined || v === "") return "—";
   if (typeof v === "boolean") return v ? "はい" : "いいえ";
   if (Array.isArray(v)) {
@@ -148,7 +148,7 @@ function DetailText({ id, detail, truncated }: { id: string; detail: string | nu
   );
 }
 
-function duration(a: string, b: string | null): string {
+export function duration(a: string, b: string | null): string {
   if (!b) return "—";
   const s = Math.max(0, Math.round((new Date(b + "Z").getTime() - new Date(a + "Z").getTime()) / 1000));
   if (s < 60) return `${s}秒`;
@@ -156,7 +156,7 @@ function duration(a: string, b: string | null): string {
   return `${Math.floor(s / 3600)}時間${Math.floor((s % 3600) / 60)}分`;
 }
 
-function fmtBytes(n: number): string {
+export function fmtBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
@@ -289,7 +289,7 @@ function LogsTab({ actions }: { actions: Record<string, string> }) {
 
 type CastEvent = [number, string, string];
 
-function parseCast(text: string): { header: { width: number; height: number; title?: string }; events: CastEvent[] } {
+export function parseCast(text: string): { header: { width: number; height: number; title?: string }; events: CastEvent[] } {
   const lines = text.split("\n").filter((l) => l.trim());
   const header = JSON.parse(lines[0]);
   const events: CastEvent[] = [];
@@ -305,7 +305,7 @@ function parseCast(text: string): { header: { width: number; height: number; tit
 
 const MAX_IDLE = 1.0; // 「待ち時間を短縮」時の最大の待ち（秒）
 
-function fmtClock(sec: number): string {
+export function fmtClock(sec: number): string {
   const s = Math.floor(sec);
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }

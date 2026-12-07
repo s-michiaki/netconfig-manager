@@ -4,7 +4,9 @@
 - 通知設定はユーザーごと・ユーザーグループごとに1つ（owner_type + owner_id）
   - ユーザーの mode: inherit = 所属グループの設定を使う（既定。設定が無い場合も同じ）
                      custom  = 自分の通知先・対象を使う / off = 通知しない
-- 対象は機器のグループ（device_group_ids、未分類は include_ungrouped）。all_devices なら全機器
+- 対象は機器のグループ（device_group_ids、未分類は include_ungrouped）とタグ（中間の表 notification_setting_tags。
+  送るときに、そのタグがどれか 1 つでも付いている機器）の和集合。all_devices なら全機器。
+  対象は通知の絞り込みだけで、見せてよい機器の範囲ではない（機器の閲覧は全ロールがすべての機器を見られる）
 - 通知する内容は on_change（コンフィグの変更）/ on_violation（コンプライアンス違反の発生）/ on_failure（収集の失敗）/
   on_system（システムの異常。対象の機器グループに関係なく送る）/ on_inventory（機器情報の変化）/
   on_ping（Ping監視の応答なし・復旧）/ on_drift（基準の世代からのずれ）/ on_unsaved（保存し忘れ）/
@@ -15,6 +17,7 @@
 """
 import json
 import uuid
+from collections.abc import Collection
 from datetime import datetime
 
 from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
@@ -105,9 +108,16 @@ class NotificationSetting(Base):
         """この設定で通知する内容か（change / violation / failure / system / inventory / ping / drift / unsaved / vuln）"""
         return bool(getattr(self, f"on_{event}", False))
 
-    def matches(self, device_group_id: str | None) -> bool:
-        """この設定の対象に、指定したグループの機器が含まれるか"""
+    def matches(self, device_group_id: str | None, device_tag_ids: Collection[str] = (),
+                setting_tag_ids: Collection[str] = ()) -> bool:
+        """この設定の対象に、指定したグループの機器が含まれるか
+
+        device_tag_ids: 機器に付いているタグの ID。setting_tag_ids: この設定の対象のタグの ID
+        （notification_setting_tags。呼び出し側が読んで渡す）。どちらかが空ならタグでは合わない
+        """
         if self.all_devices:
+            return True
+        if setting_tag_ids and device_tag_ids and not set(setting_tag_ids).isdisjoint(device_tag_ids):
             return True
         if device_group_id is None:
             return self.include_ungrouped
@@ -121,6 +131,21 @@ class NotificationSetting(Base):
     @property
     def emails(self) -> list[str]:
         return [a.strip() for a in (self.email_to or "").split(",") if a.strip()]
+
+
+class NotificationSettingTag(Base):
+    """通知設定の対象のタグ（グループ・未分類の指定との和集合）。設定を消すとこの行も消える（SQLite では明示して消す）。
+    タグの側は RESTRICT 相当（参照されているタグは消さない。統合では付け替える。services/device_tags.py）"""
+
+    __tablename__ = "notification_setting_tags"
+
+    setting_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("notification_settings.id", name="fk_ns_tags_setting_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    tag_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("tags.id", name="fk_ns_tags_tag_id"), primary_key=True, index=True,
+    )
 
 
 class ReportSend(Base):

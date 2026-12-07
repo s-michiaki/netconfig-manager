@@ -3,7 +3,7 @@ import axios from "axios";
 import { api } from "../api/client";
 
 /** Content-Disposition からファイル名を取り出す（日本語の名前は filename*=UTF-8''... に入っている） */
-function filenameOf(header: string, fallback: string): string {
+export function filenameOf(header: string, fallback: string): string {
   const star = /filename\*=UTF-8''([^;]+)/i.exec(header);
   if (star) {
     try {

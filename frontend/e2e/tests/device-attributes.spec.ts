@@ -304,3 +304,71 @@ test("コンフィグ収集・コマンド実行でタグで選ぶ（AND・OR）
     await cleanup(page);
   }
 });
+
+test("スケジュールの対象をタグで選ぶ（実行のときに付いている機器）。一覧にタグの名前が出る", async ({ page }) => {
+  await login(page);
+  await cleanup(page);
+  const h = await headers(page);
+  const name = `${PREFIX}夜間収集`;
+  /** 作ったスケジュールを消す（タグの参照が外れ、機器の削除でタグも消えるように、機器より先に消す） */
+  const removeSchedules = async () => {
+    const list: { id: string; name: string }[] = await (await page.request.get("/api/schedules/", { headers: h })).json();
+    for (const s of list.filter((x) => x.name.startsWith(PREFIX))) {
+      await page.request.delete(`/api/schedules/${s.id}`, { headers: h });
+    }
+  };
+  try {
+    await seed(page, "sch", { tags: [`${PREFIX}夜間`] });
+    await page.goto("/schedules");
+    await page.getByRole("button", { name: "＋ 追加" }).click();
+    const modal = page.locator(".modal");
+    await modal.locator(".form-group", { hasText: "名前" }).locator("input").fill(name);
+    await modal.locator(".form-group", { hasText: "対象" }).locator("select").first().selectOption("tags");
+    await expect(modal.getByText(/その時点でタグが付いている機器が対象になります/)).toBeVisible();
+    await modal.getByRole("button", { name: "追加" }).click();
+    await expect(modal.locator(".form-error")).toContainText("対象のタグを選んでください");
+    await modal.getByLabel("対象のタグを追加").selectOption({ label: `${PREFIX}夜間（1 台）` });
+    await modal.getByRole("button", { name: "追加" }).click();
+    await expect(modal).toHaveCount(0);
+    const row = page.locator("table.data-table tbody tr", { hasText: name });
+    await expect(row).toContainText(`タグ「${PREFIX}夜間」`);
+  } finally {
+    await removeSchedules();
+    await cleanup(page);
+  }
+});
+
+test("タグの管理: 設定だけが参照しているタグ（機器 0 台）も「機器 0 台・設定 n 件」と出て、名前を変えられる", async ({ page }) => {
+  await login(page);
+  await cleanup(page);
+  const h = await headers(page);
+  let windowId = "";
+  try {
+    await seed(page, "ref", { tags: [`${PREFIX}参照だけ`] });
+    const tags: { id: string; name: string }[] = await (await page.request.get("/api/devices/tags", { headers: h })).json();
+    const tag = tags.find((t) => t.name === `${PREFIX}参照だけ`)!;
+    const w = await page.request.post("/api/maintenance-windows/", {
+      headers: h, data: { name: `${PREFIX}週次`, scope: "tags", tag_ids: [tag.id], kind: "weekly", weekdays: [0], start_time: "03:00", duration_min: 10 },
+    });
+    expect(w.status()).toBe(201);
+    windowId = (await w.json()).id;
+    // 機器から外しても、時間帯が参照しているので残る
+    const list: { id: string; name: string }[] = await (await page.request.get("/api/devices/", { headers: h })).json();
+    const dev = list.find((d) => d.name === `${PREFIX}ref`)!;
+    expect((await page.request.put(`/api/devices/${dev.id}`, { headers: h, data: { tags: [] } })).ok()).toBeTruthy();
+    await page.reload();
+    await page.getByRole("button", { name: "タグの管理" }).click();
+    const dialog = page.getByRole("dialog", { name: "タグの管理" });
+    await expect(dialog.locator(".grp-row", { hasText: `${PREFIX}参照だけ` })).toContainText("機器 0 台・設定 1 件");
+    await dialog.getByRole("button", { name: `タグ「${PREFIX}参照だけ」の名前を変更` }).click();
+    await dialog.getByLabel(`タグ「${PREFIX}参照だけ」の新しい名前`).fill(`${PREFIX}参照のみ`);
+    await dialog.getByRole("button", { name: "変更", exact: true }).click();
+    await expect(dialog.getByRole("status")).toContainText(`「${PREFIX}参照のみ」に変更しました`);
+    await dialog.getByRole("button", { name: "閉じる" }).click();
+    // デバイス管理の「タグで絞り込み」には、機器 0 台のタグは出ない
+    await expect(page.getByLabel("タグで絞り込み").locator("option", { hasText: `${PREFIX}参照のみ` })).toHaveCount(0);
+  } finally {
+    if (windowId) await page.request.delete(`/api/maintenance-windows/${windowId}`, { headers: h });
+    await cleanup(page);
+  }
+});

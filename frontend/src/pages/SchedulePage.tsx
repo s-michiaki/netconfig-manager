@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
 import HelpLink from "../components/HelpLink";
+import { SavedTagSelector, type TagCount, type TagRef } from "../components/TagSelector";
 
 interface Schedule {
   id: string;
@@ -11,6 +12,8 @@ interface Schedule {
   kind: Kind;
   is_active: boolean;
   next_run: string | null;
+  tag_ids?: string[]; // 対象が「タグ」のとき
+  tag_names?: string[];
 }
 interface Device { id: string; name: string; }
 type Kind = "collect" | "compliance";
@@ -25,6 +28,8 @@ export default function SchedulePage() {
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [devices, setDevices] = useState<Device[]>([]);
   const [groups, setGroups] = useState<{ id: string; name: string }[]>([]);
+  const [tags, setTags] = useState<TagCount[]>([]);
+  const [pickedTags, setPickedTags] = useState<TagRef[]>([]);
   const [showAdd, setShowAdd] = useState(false);
   const [form, setForm] = useState(EMPTY_FORM);
   const [error, setError] = useState("");
@@ -36,10 +41,12 @@ export default function SchedulePage() {
     load();
     api.get<Device[]>("/devices/").then((r) => setDevices(r.data)).catch(() => undefined);
     api.get<{ id: string; name: string }[]>("/device-groups/").then((r) => setGroups(r.data)).catch(() => undefined);
+    api.get<TagCount[]>("/devices/tags").then((r) => setTags(r.data)).catch(() => undefined);
   }, []);
 
-  const deviceName = (id: string) => {
+  const deviceName = (id: string, s?: Schedule) => {
     if (id === "all") return "全デバイス";
+    if (id === "tags") return `タグ「${(s?.tag_names ?? []).join("・") || "（なし）"}」（実行のときに付いている有効な機器）`;
     if (id.startsWith("group:")) {
       const g = groups.find((x) => `group:${x.id}` === id);
       return g ? `グループ「${g.name}」` : "（削除されたグループ）";
@@ -49,10 +56,12 @@ export default function SchedulePage() {
 
   const create = async () => {
     setFormError("");
+    if (form.target === "tags" && !pickedTags.length) { setFormError("対象のタグを選んでください"); return; }
     try {
-      await api.post("/schedules/", form);
+      await api.post("/schedules/", { ...form, tag_ids: form.target === "tags" ? pickedTags.map((t) => t.id) : [] });
       setShowAdd(false);
       setForm(EMPTY_FORM);
+      setPickedTags([]);
       load();
     } catch (e) {
       setFormError(errorMessage(e));
@@ -120,6 +129,7 @@ export default function SchedulePage() {
               <label className="form-label">対象</label>
               <select value={form.target} onChange={(e) => setForm({ ...form, target: e.target.value })}>
                 <option value="all">全デバイス（有効なもの）</option>
+                <option value="tags">タグ（実行のときに付いている有効な機器）</option>
                 {groups.length > 0 && (
                   <optgroup label="グループ（所属する有効な機器）">
                     {groups.map((g) => <option key={g.id} value={`group:${g.id}`}>{g.name}</option>)}
@@ -129,6 +139,7 @@ export default function SchedulePage() {
                   {devices.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
                 </optgroup>
               </select>
+              {form.target === "tags" && <SavedTagSelector candidates={tags} value={pickedTags} onChange={setPickedTags} />}
             </div>
             {formError && <p className="form-error">{formError}</p>}
             <div className="btn-row">
@@ -165,7 +176,7 @@ export default function SchedulePage() {
                     {KIND_LABEL[s.kind] ?? s.kind}
                   </span>
                 </td>
-                <td style={{ color: "var(--color-muted)", fontSize: 12 }}>{deviceName(s.target)}</td>
+                <td style={{ color: "var(--color-muted)", fontSize: 12 }}>{deviceName(s.target, s)}</td>
                 <td><span className="mono" style={{ fontSize: 12 }}>{s.cron_expression}</span></td>
                 <td style={{ color: "var(--color-muted)", fontSize: 12 }}>
                   {s.next_run ? new Date(s.next_run).toLocaleString("ja-JP") : "—"}

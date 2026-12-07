@@ -199,3 +199,51 @@ test("対象の機器がすべて削除された時間帯も、有効・無効�
     await ctx.close();
   }
 });
+
+test("対象をタグで選ぶと、判定のときにタグが付いている機器が対象になる（あとで付けた機器も入る）", async ({ browser }) => {
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+  await login(page, USERS.admin);
+  const headers = await authHeaders(page);
+  const tag = "E2E-MW-本番";
+  const made: string[] = [];
+  try {
+    for (const [name, ip, tags] of [["E2E-MW-SW01", "192.0.2.71", [tag]], ["E2E-MW-SW02", "192.0.2.72", []]] as const) {
+      const r = await page.request.post("/api/devices/", {
+        headers, data: { name, hostname: ip, platform: "cisco_ios", username: "u", password: "p", tags },
+      });
+      expect(r.status()).toBe(201);
+      made.push((await r.json()).id);
+    }
+
+    await openNav(page, "/maintenance");
+    await page.getByRole("button", { name: "＋ 追加" }).click();
+    const modal = page.getByRole("dialog", { name: "メンテナンス時間帯の追加" });
+    await modal.getByLabel("名前").fill("タグの作業");
+    await modal.getByLabel("対象", { exact: true }).selectOption("tags");
+    await expect(modal.getByText(/その時点でタグが付いている機器が対象になります/)).toBeVisible();
+    await modal.getByLabel("開始日時").fill(local(-30));
+    await modal.getByLabel("終了日時").fill(local(90));
+    await modal.getByRole("button", { name: "保存" }).click();
+    await expect(modal.getByRole("alert")).toContainText("対象のタグを選んでください");
+    await modal.getByLabel("対象のタグを追加").selectOption({ label: `${tag}（1 台）` });
+    await expect(modal.getByLabel("対象のタグ", { exact: true })).toContainText(tag);
+    await modal.getByRole("button", { name: "保存" }).click();
+    await expect(modal).toHaveCount(0);
+    const row = page.locator("table.data-table tbody tr", { hasText: "タグの作業" });
+    await expect(row).toContainText(`タグ: ${tag}`);
+    await expect(row).toContainText("1 台");
+
+    // あとで 2 台目にタグを付ける → 時間帯を直さなくても対象に入る
+    expect((await page.request.put(`/api/devices/${made[1]}`, { headers, data: { tags: [tag] } })).ok()).toBeTruthy();
+    await page.reload();
+    await expect(row).toContainText("2 台");
+    await openNav(page, "/devices");
+    const card = (name: string) => page.locator(".device-card", { has: page.getByText(name, { exact: true }) });
+    await expect(card("E2E-MW-SW02").getByTestId("maintenance-badge")).toHaveText("メンテナンス中");
+  } finally {
+    await removeAll(page);
+    for (const id of made) await page.request.delete(`/api/devices/${id}`, { headers });
+    await ctx.close();
+  }
+});

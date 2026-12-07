@@ -3,6 +3,7 @@ import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
 import MailServerTab from "../components/MailServerTab";
 import HelpLink from "../components/HelpLink";
+import { SavedTagSelector, type TagCount, type TagRef } from "../components/TagSelector";
 
 /**
  * 通知（Discord / Slack / Teams / メール）: コンフィグの変更・コンプライアンス違反の発生・収集の失敗・機器情報の変化
@@ -29,6 +30,9 @@ interface Notification {
   all_devices: boolean;
   device_group_ids: string[];
   include_ungrouped: boolean;
+  /** 対象のタグ（グループ・未分類との和集合。送るときに付いている機器） */
+  tag_ids?: string[];
+  tag_names?: string[];
   on_change: boolean;
   on_violation: boolean;
   on_failure: boolean;
@@ -69,6 +73,7 @@ function targetText(n: Notification, groups: DeviceGroup[]): string {
   if (n.all_devices) return "すべての機器";
   const names = n.device_group_ids.map((id) => groups.find((g) => g.id === id)?.name).filter(Boolean) as string[];
   if (n.include_ungrouped) names.push("未分類");
+  if (n.tag_names?.length) names.push(`タグ: ${n.tag_names.join("・")}`);
   return names.length ? names.join("・") : "（なし）";
 }
 
@@ -103,7 +108,7 @@ interface FormState {
   slack: string; clearSlack: boolean;
   teams: string; clearTeams: boolean;
   email: string; // 1 行に 1 件
-  all_devices: boolean; device_group_ids: string[]; include_ungrouped: boolean;
+  all_devices: boolean; device_group_ids: string[]; include_ungrouped: boolean; tags: TagRef[];
   on_change: boolean; on_violation: boolean; on_failure: boolean; on_system: boolean;
   on_inventory: boolean; on_ping: boolean; on_drift: boolean; on_unsaved: boolean; on_vuln: boolean;
   report: ReportMode;
@@ -113,6 +118,7 @@ function initForm(n: Notification | null): FormState {
   return {
     discord: "", clearDiscord: false, slack: "", clearSlack: false, teams: "", clearTeams: false, email: (n?.email_to ?? []).join("\n"),
     all_devices: n?.all_devices ?? true, device_group_ids: n?.device_group_ids ?? [], include_ungrouped: n?.include_ungrouped ?? false,
+    tags: (n?.tag_ids ?? []).map((id, i) => ({ id, name: n?.tag_names?.[i] ?? id })),
     on_change: n?.on_change ?? true, on_violation: n?.on_violation ?? false, on_failure: n?.on_failure ?? false, on_system: n?.on_system ?? true,
     on_inventory: n?.on_inventory ?? true, on_ping: n?.on_ping ?? true, on_drift: n?.on_drift ?? false, on_unsaved: n?.on_unsaved ?? false,
     on_vuln: n?.on_vuln ?? false,
@@ -131,6 +137,7 @@ function toPayload(mode: Mode, f: FormState) {
     all_devices: f.all_devices,
     device_group_ids: f.all_devices ? [] : f.device_group_ids,
     include_ungrouped: f.all_devices ? false : f.include_ungrouped,
+    tag_ids: f.all_devices ? [] : f.tags.map((t) => t.id),
     on_change: f.on_change, on_violation: f.on_violation, on_failure: f.on_failure, on_system: f.on_system,
     on_inventory: f.on_inventory, on_ping: f.on_ping, on_drift: f.on_drift, on_unsaved: f.on_unsaved, on_vuln: f.on_vuln,
     report: f.report,
@@ -143,6 +150,11 @@ function TargetForm({
   current: Notification | null; form: FormState; setForm: (f: FormState) => void; deviceGroups: DeviceGroup[]; idPrefix: string;
 }) {
   const set = <K extends keyof FormState>(k: K, v: FormState[K]) => setForm({ ...form, [k]: v });
+  // タグの候補（機器に付いているタグ）。閲覧者も機器とタグは見られる
+  const [tagCandidates, setTagCandidates] = useState<TagCount[]>([]);
+  useEffect(() => {
+    api.get<TagCount[]>("/devices/tags").then((r) => setTagCandidates(r.data)).catch(() => undefined);
+  }, []);
   const toggleGroup = (id: string, on: boolean) =>
     set("device_group_ids", on ? [...form.device_group_ids, id] : form.device_group_ids.filter((x) => x !== id));
   return (
@@ -223,6 +235,8 @@ function TargetForm({
               <span className="ntf-dot" />未分類の機器
             </label>
             {deviceGroups.length === 0 && <p className="ntf-muted">機器のグループがまだありません（デバイス管理で作成できます）</p>}
+            <span className="form-label" style={{ marginTop: 8 }}>タグ（チェックしたグループ・未分類に加えて、タグが付いている機器も対象にします）</span>
+            <SavedTagSelector candidates={tagCandidates} value={form.tags} onChange={(v) => set("tags", v)} label={idPrefix === "me" ? "自分の通知の対象のタグ" : "グループの通知の対象のタグ"} />
           </div>
         )}
       </div>

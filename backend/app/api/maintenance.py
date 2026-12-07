@@ -3,6 +3,8 @@
 一覧は閲覧者以上、登録・変更・削除（有効／無効を含む）はオペレーター以上。
 日時は settings.TIMEZONE の壁時計（"2026-12-01T22:00" のような時刻だけの文字列）で受け渡す。DB には UTC で持つ。
 機器・グループが削除されたら対象から外れる（対象が空になった時間帯は何も止めない。一覧の target_empty）。
+対象のタグ（scope=tags。tag_ids）は、判定のときにそのタグがどれか 1 つでも付いている機器（OR）。参照しているタグは、
+どの機器にも付いていなくなっても消えない（services/device_tags.py）。
 """
 import json
 import re
@@ -21,8 +23,9 @@ from app.core.database import get_db
 from app.core.permissions import Perm
 from app.core.timeutil import utcnow
 from app.models.device import Device, DeviceGroup
-from app.models.maintenance import MaintenanceWindow
+from app.models.maintenance import MaintenanceWindow, MaintenanceWindowTag
 from app.models.user import User
+from app.services import device_tags
 from app.services import maintenance as svc
 from app.services.audit import Audit, get_audit
 
@@ -61,9 +64,10 @@ class WindowIn(BaseModel):
     name: Name
     note: Note | None = None
     enabled: bool = True
-    scope: Literal["all", "groups", "devices"]
+    scope: Literal["all", "groups", "devices", "tags"]
     group_ids: list[Id] = []
     device_ids: list[Id] = []
+    tag_ids: list[Id] = []  # scope=tags のとき。どれか 1 つでも付いている機器（OR）
     kind: Literal["once", "weekly"]
     # 1 回だけ（TIMEZONE の壁時計）
     starts_at: str | None = None
@@ -92,18 +96,25 @@ class WindowIn(BaseModel):
     def _valid(self):
         self.group_ids = list(dict.fromkeys(self.group_ids))
         self.device_ids = list(dict.fromkeys(self.device_ids))
+        self.tag_ids = list(dict.fromkeys(self.tag_ids))
         if self.scope == "all":
-            self.group_ids, self.device_ids = [], []
+            self.group_ids, self.device_ids, self.tag_ids = [], [], []
         elif self.scope == "groups":
-            self.device_ids = []
+            self.device_ids, self.tag_ids = [], []
             if not self.group_ids:
                 raise ValueError("対象の機器グループを選んでください")
+        elif self.scope == "tags":
+            self.group_ids, self.device_ids = [], []
+            if not self.tag_ids:
+                raise ValueError("対象のタグを選んでください")
         else:
-            self.group_ids = []
+            self.group_ids, self.tag_ids = [], []
             if not self.device_ids:
                 raise ValueError("対象の機器を選んでください")
         if len(self.group_ids) > svc.MAX_TARGETS or len(self.device_ids) > svc.MAX_TARGETS:
             raise ValueError(f"対象は {svc.MAX_TARGETS} 件までです")
+        if len(self.tag_ids) > device_tags.MAX_TAGS_PER_SETTING:
+            raise ValueError(f"対象のタグは {device_tags.MAX_TAGS_PER_SETTING} 個までです")
         if self.kind == "once":
             if not self.starts_at or not self.ends_at:
                 raise ValueError("開始日時と終了日時を指定してください")
@@ -135,6 +146,8 @@ class WindowOut(BaseModel):
     group_names: list[str]
     device_ids: list[str]
     device_names: list[str]
+    tag_ids: list[str] = []  # scope=tags のときの対象のタグ（名前の順）
+    tag_names: list[str] = []
     kind: str
     starts_at: str | None
     ends_at: str | None
@@ -171,11 +184,15 @@ async def _out(db: AsyncSession, w: MaintenanceWindow, now: datetime) -> WindowO
     dnames = dict((await db.execute(select(Device.id, Device.name).where(Device.id.in_(w.device_ids)))).all()) \
         if w.device_ids else {}
     span = svc.current_span(w, now)
-    empty = not (t.all or t.group_ids or t.device_ids)
+    # タグは、いま付いている機器が 0 台でも「対象なし」ではない（あとで付けた機器が入る）。参照が無いときだけ空
+    empty = not (t.all or t.group_ids or t.device_ids or t.tag_ids)
+    tags = (await device_tags.setting_tags(db, MaintenanceWindowTag, "window_id", [w.id])).get(w.id, []) \
+        if w.scope == "tags" else []
     return WindowOut(
         id=w.id, name=w.name, note=w.note, enabled=w.is_enabled, scope=w.scope,
         group_ids=[g for g in w.group_ids if g in gnames], group_names=[gnames[g] for g in w.group_ids if g in gnames],
         device_ids=[d for d in w.device_ids if d in dnames], device_names=[dnames[d] for d in w.device_ids if d in dnames],
+        tag_ids=[i for i, _ in tags], tag_names=[n for _, n in tags],
         kind=w.kind, starts_at=_local_str(w.starts_at), ends_at=_local_str(w.ends_at), weekdays=w.weekdays,
         start_time=w.start_time, duration_min=w.duration_min, until_date=w.until_date.isoformat() if w.until_date else None,
         status=svc.window_status(w, now), next_start=_local_str(svc.next_start(w, now)),
@@ -186,6 +203,12 @@ async def _out(db: AsyncSession, w: MaintenanceWindow, now: datetime) -> WindowO
 
 
 async def _check_targets(db: AsyncSession, body: WindowIn) -> None:
+    if body.tag_ids:
+        await device_tags.lock_tag_writes(db)  # 確かめてから書くまでに、付いていないタグを消す処理と行き違わないように
+        try:
+            await device_tags.check_tag_ids(db, body.tag_ids)
+        except device_tags.SettingTagNotFound as e:
+            raise HTTPException(status_code=422, detail=str(e)) from e
     if body.group_ids:
         found = set((await db.execute(select(DeviceGroup.id).where(DeviceGroup.id.in_(body.group_ids)))).scalars())
         if found != set(body.group_ids):
@@ -210,6 +233,7 @@ def _fill(w: MaintenanceWindow, body: WindowIn) -> None:
 def _detail(w: MaintenanceWindow, names: WindowOut) -> dict:
     # 名前・対象・期間だけ（機器の中身は含まれない）
     return {"enabled": w.is_enabled, "scope": w.scope, "groups": names.group_names, "devices": names.device_names[:20],
+            "tags": names.tag_names,
             "kind": w.kind, "starts_at": names.starts_at, "ends_at": names.ends_at, "weekdays": w.weekdays,
             "start_time": w.start_time, "duration_min": w.duration_min,
             "until_date": names.until_date, "timezone": settings.TIMEZONE}
@@ -255,6 +279,8 @@ async def create_window(body: WindowIn, db: AsyncSession = Depends(get_db),
     w = MaintenanceWindow(id=str(uuid.uuid4()), created_by=user.username, updated_by=user.username)
     _fill(w, body)
     db.add(w)
+    if body.tag_ids:
+        await device_tags.set_setting_tags(db, MaintenanceWindowTag, "window_id", w.id, body.tag_ids)
     out = await _out(db, w, utcnow())
     audit("maintenance.create", target_type="maintenance_window", target_id=w.id, target_name=w.name, detail=_detail(w, out))
     await db.commit()
@@ -266,9 +292,14 @@ async def update_window(window_id: str, body: WindowIn, db: AsyncSession = Depen
                         user: User = Depends(require(Perm.MAINTENANCE_WRITE)), audit: Audit = Depends(get_audit)):
     w = await _get(db, window_id)
     await _check_targets(db, body)
-    before = _detail(w, await _out(db, w, utcnow()))
+    before_out = await _out(db, w, utcnow())
+    before = _detail(w, before_out)
+    if before_out.tag_ids:  # 外したタグを消すことがある（書く前にロックを取る）
+        await device_tags.lock_tag_writes(db)
     _fill(w, body)
     w.updated_by = user.username
+    if body.tag_ids or before_out.tag_ids:
+        await device_tags.set_setting_tags(db, MaintenanceWindowTag, "window_id", w.id, body.tag_ids)
     out = await _out(db, w, utcnow())
     audit("maintenance.update", target_type="maintenance_window", target_id=w.id, target_name=w.name,
           detail={**_detail(w, out), "before": before})
@@ -303,5 +334,8 @@ async def delete_window(window_id: str, db: AsyncSession = Depends(get_db), audi
     w = await _get(db, window_id)
     out = await _out(db, w, utcnow())
     audit("maintenance.delete", target_type="maintenance_window", target_id=w.id, target_name=w.name, detail=_detail(w, out))
+    if out.tag_ids:
+        await device_tags.lock_tag_writes(db)
+        await device_tags.delete_setting_tags(db, MaintenanceWindowTag, "window_id", [w.id])
     await db.delete(w)
     await db.commit()

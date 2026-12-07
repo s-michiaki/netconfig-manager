@@ -15,6 +15,9 @@ Celeryワーカー定義
 - ping_monitor: Ping監視の常時監視（PING_MONITOR_INTERVAL_SEC ごと。応答なし・復旧を通知）
 - git_export_sync: コンフィグ履歴を外部 Git へ push（GIT_EXPORT_URL を設定したとき。収集で変わったときと 1 時間ごと）
   （収集の失敗は flush_failure_notifications で NOTIFY_FAILURE_BATCH_SEC 秒ごとにまとめて送る）
+- measure_config_history: コンフィグ履歴の大きさ・世代の数を測って Redis に残す（1 時間ごと。システム状態が読む）
+- gc_config_history: コンフィグ履歴の git gc（毎週日曜 4:30。CONFIG_HISTORY_GC_ENABLED=false で止める。
+  収集と同じ機器ごとのロックを取る）
 - fetch_vulns: 脆弱性・サポート終了日の外部からの取得（beat が毎時に判定。VULN_ENABLED のときだけ、1 日 1 回）。
   あわせて、サポート終了日が近いことの通知（1 日 1 回まで）
 - import_fortinet_advisories: 管理者が指定した Fortinet の過去の勧告の取り込み
@@ -34,6 +37,7 @@ from zoneinfo import ZoneInfo
 import redis
 from celery import Celery
 from celery.exceptions import Retry
+from celery.schedules import crontab
 from celery.signals import beat_init, worker_init, worker_ready
 from croniter import croniter
 from sqlalchemy import func, select, update
@@ -43,15 +47,28 @@ from sqlalchemy.pool import NullPool
 from app.core import outbound, ssh_hostkeys
 from app.core.config import settings
 from app.core.timeutil import utcnow
-from app.models import CollectLog, CommandResult, CommandRun, ConfigBaseline, ConfigSnapshot, Device, DeviceGroup, Schedule
+from app.models import (
+    CollectLog,
+    CommandResult,
+    CommandRun,
+    ConfigBaseline,
+    ConfigSnapshot,
+    Device,
+    DeviceGroup,
+    Schedule,
+    ScheduleTag,
+    Tag,
+)
 from app.models.command_run import STATUS_FAILED, STATUS_OK, STATUS_QUEUED, STATUS_RUNNING, STATUS_SKIPPED
 from app.services import api_tokens as api_tokens_svc
 from app.services import baseline as baseline_svc
 from app.services import (
     collect_state,
     compliance_jobs,
+    config_history,
     config_service,
     device_lock,
+    device_tags,
     failure_batch,
     fw_hits,
     git_export,
@@ -126,6 +143,7 @@ def _log_outbound(sender=None, **_kw) -> None:
     # 以前の版が Redis に残した待ち行列を、更新の直後から流す（5 分ごとの定期処理を待たない）
     _recover_quietly()
     _pump_quietly()
+    _measure_history_quietly()
 
 
 def check_command_slots(concurrency: int | None) -> bool:
@@ -204,6 +222,16 @@ celery_app.conf.update(
         "fetch-vulns": {
             "task": "app.worker.fetch_vulns",
             "schedule": 3600.0,
+        },
+        # コンフィグ履歴の容量: 測定（システム状態が読む）と、週 1 回の git gc（無効のときはタスク側で何もしない）。
+        # gc は beat の再起動に左右されないよう、間隔ではなく曜日・時刻で指定する（TIMEZONE の日曜 4:30）
+        "measure-config-history": {
+            "task": "app.worker.measure_config_history",
+            "schedule": 3600.0,
+        },
+        "gc-config-history": {
+            "task": "app.worker.gc_config_history",
+            "schedule": crontab(minute=30, hour=4, day_of_week="sun"),
         },
         "purge-audit-logs": {
             "task": "app.worker.purge_audit_logs",
@@ -582,9 +610,14 @@ def collect_device_config(
     lock = device_lock.make_lock(r, f"netconfig:collect:{device_id}")
     waiting_by = r.get(_collect_wait_key(device_id))
     waiting_by = waiting_by.decode() if isinstance(waiting_by, bytes) else waiting_by
-    if (waiting_by and waiting_by != task_id) or not lock.acquire(blocking=False):
+    # 止められなかった git gc が残っているかもしれない機器は、収集もしない（生きている gc のロックを壊さない）
+    gc_stuck = bool(r.exists(config_history.stuck_key(device_id)))
+    if gc_stuck or (waiting_by and waiting_by != task_id) or not lock.acquire(blocking=False):
         try:
-            _run_async(_record("collect.skipped", "同じ機器の収集が実行中のため、スキップしました",
+            gc_busy = bool(r.exists(config_history.running_key(device_id)))  # コンフィグ履歴の整理（git gc）中
+            _run_async(_record("collect.skipped", "コンフィグ履歴の整理が終わっていないため、スキップしました" if gc_stuck
+                               else "コンフィグ履歴の整理中のため、スキップしました" if gc_busy
+                               else "同じ機器の収集が実行中のため、スキップしました",
                                device_id=device_id, device_name=_run_async(_device_name(device_id)),
                                actor=actor, ref=ref))
         except Exception:  # noqa: BLE001 - 記録の失敗で処理を止めない
@@ -897,6 +930,79 @@ def git_export_sync():
             _run_async(_record("export.pushed", f"外部 Git へ push しました（{len(names)} 台の変更）" if names
                                else "外部 Git へ push しました", detail={"commit": result["pushed"], "devices": names[:50]}))
         return {k: result.get(k) for k in ("ok", "committed", "pushed", "error")}
+    finally:
+        try:
+            lock.release()
+        except redis.exceptions.LockError:
+            pass
+
+
+# ---------------------------------------------------------------- コンフィグ履歴の容量（services/config_history.py）
+
+GC_TIME_LIMITS = (config_history.GC_TIMEOUT_SEC + 120, config_history.GC_TIMEOUT_SEC + 240)  # 全体の上限＋後片付け
+MEASURE_TIME_LIMITS = (900, 1020)
+
+
+async def _device_names() -> dict[str, str]:
+    async with _sessionmaker()() as db:
+        return dict((await db.execute(select(Device.id, Device.name))).all())
+
+
+def _measure_history_quietly() -> None:
+    """worker の起動のあと、1 時間ごとの測定を待たずに 1 回測る（画面に「まだ測っていません」を長く出さない）"""
+    try:
+        measure_config_history.apply_async(countdown=30)
+    except Exception:  # noqa: BLE001 - 投入の失敗で起動を止めない
+        logger.exception("コンフィグ履歴の測定を投入できませんでした")
+
+
+@celery_app.task(soft_time_limit=MEASURE_TIME_LIMITS[0], time_limit=MEASURE_TIME_LIMITS[1])
+def measure_config_history():
+    """コンフィグ履歴の大きさ・世代の数・機器ごとの上位を測って Redis に残す（システム状態が読む）"""
+    names = _run_async(_device_names())
+    stats = config_history.measure(names)
+    config_history.save_json(_redis(), config_history.STATS_KEY, stats, ex=config_history.STATS_TTL_SEC)
+    return {k: stats[k] for k in ("total_bytes", "devices", "commits", "seconds")}
+
+
+@celery_app.task(soft_time_limit=GC_TIME_LIMITS[0], time_limit=GC_TIME_LIMITS[1])
+def gc_config_history():
+    """コンフィグ履歴の git gc（毎週日曜）。履歴（世代）は消さない。
+
+    機器ごとに、収集と同じロックを取ってから実行する（収集中の機器は飛ばす）。全体に時間の上限があり、超えたら残りは次の回に回す。
+    結果は Redis（システム状態）とアクティビティに残す。同時に 1 つだけ動かす
+    """
+    if not settings.CONFIG_HISTORY_GC_ENABLED:
+        return {"enabled": False}
+    r = _redis()
+    lock = r.lock(config_history.GC_LOCK_KEY, timeout=config_history.GC_TIMEOUT_SEC + 300)
+    if not lock.acquire(blocking=False):
+        return {"skipped": True}
+    try:
+        try:
+            result = config_history.run_gc(lambda device_id: device_lock.make_lock(r, f"netconfig:collect:{device_id}"), r=r)
+        except Exception as e:  # noqa: BLE001 - 失敗は記録して、システム状態に出す
+            logger.exception("コンフィグ履歴の整理（git gc）に失敗しました")
+            result = {"at": utcnow().isoformat(), "status": config_history.GC_FAILED, "repos": 0, "done": 0, "busy": 0,
+                      "failed": 0, "timed_out": False, "errors": [{"id": "-", "error": f"{type(e).__name__}"}],
+                      "before_bytes": 0, "after_bytes": 0, "seconds": 0}
+        config_history.save_json(r, config_history.GC_KEY, result)
+        status = result["status"]
+        text = {"ok": "完了しました", "partial": "一部を飛ばした・失敗したまま完了しました", "timeout": "時間切れで途中までです",
+                "failed": "失敗しました"}[status]
+        msg = (f"コンフィグ履歴の整理（git gc）が{text}（{result['done']} / {result['repos']} 台。"
+               f"収集中で飛ばした {result['busy']} 台・失敗 {result['failed']} 台。{result['seconds']} 秒）")
+        try:
+            _run_async(_record("system.config_history_gc", msg, level="info" if status == "ok" else "warning",
+                               detail={k: result[k] for k in ("status", "repos", "done", "busy", "failed", "symlinked", "errors",
+                                                              "before_bytes", "after_bytes", "seconds", "removed_locks")}))
+        except Exception:  # noqa: BLE001 - 記録の失敗で結果を変えない（Redis には残っている）
+            logger.exception("アクティビティログの記録に失敗しました")
+        try:  # 整理のあとの大きさを、次の定期の測定を待たずに反映する
+            measure_config_history.apply_async(countdown=5)
+        except Exception:  # noqa: BLE001
+            logger.exception("コンフィグ履歴の測定を投入できませんでした")
+        return {k: result[k] for k in ("status", "repos", "done", "busy", "failed")}
     finally:
         try:
             lock.release()
@@ -1770,6 +1876,18 @@ async def _active_device_ids(group_id: str | None = None) -> list[str]:
         return list(result.scalars().all())
 
 
+async def _active_device_ids_with_tags(tag_ids: list[str]) -> list[str]:
+    """有効な機器のうち、指定したタグがどれか 1 つでも付いているもの（OR。いまの時点のタグ）"""
+    async with _sessionmaker()() as db:
+        return await device_tags.device_ids_with_tags(db, set(tag_ids), active_only=True)
+
+
+async def _tag_names(tag_ids: list[str]) -> list[str]:
+    """タグの名前（名前の順。無くなったタグは除く）"""
+    async with _sessionmaker()() as db:
+        return list((await db.execute(select(Tag.name).where(Tag.id.in_(list(tag_ids))).order_by(Tag.name_key))).scalars())
+
+
 async def _group_name(group_id: str) -> str | None:
     async with _sessionmaker()() as db:
         g = await db.get(DeviceGroup, group_id)
@@ -1778,17 +1896,29 @@ async def _group_name(group_id: str) -> str | None:
 
 @celery_app.task(bind=True)
 def collect_all_devices(
-    self, triggered_by: str = "manual", actor: str | None = None, ref: str | None = None, group_id: str | None = None
+    self, triggered_by: str = "manual", actor: str | None = None, ref: str | None = None, group_id: str | None = None,
+    tag_ids: list[str] | None = None,
 ):
-    """有効な機器のコンフィグを一括収集する（group_id を指定するとそのグループだけ）。
+    """有効な機器のコンフィグを一括収集する（group_id を指定するとそのグループだけ。tag_ids を指定すると、
+    このタスクが動いた時点でそのタグがどれか 1 つでも付いている機器だけ＝タグのスケジュール）。
 
     各機器の記録はこのタスクの ID（または ref）でまとめる
     """
     actor = _actor(triggered_by, actor)
     ref = ref or self.request.id
-    device_ids = _run_async(_active_device_ids(group_id))
+    if tag_ids is not None:
+        device_ids = _run_async(_active_device_ids_with_tags(tag_ids))
+    else:
+        device_ids = _run_async(_active_device_ids(group_id))
     task_ids = [enqueue_collect(device_id, triggered_by, actor, ref).id for device_id in device_ids]
-    if triggered_by != "schedule":  # スケジュールは schedule.run で記録済み
+    if tag_ids is not None:
+        # タグの対象はこのタスクの中で決まるので、スケジュールからの実行でも台数を 1 件残す（0 台なら警告）
+        names = "・".join(_run_async(_tag_names(tag_ids))) or "（なし）"
+        msg = (f"タグ「{names}」の有効な機器 {len(task_ids)} 台の収集を開始しました" if task_ids
+               else f"タグ「{names}」が付いた有効な機器がありません（収集しませんでした）")
+        _run_async(_record("collect.batch", msg, level="info" if task_ids else "warning",
+                           detail={"devices": len(task_ids), "tag_ids": list(tag_ids)}, actor=actor, ref=ref))
+    elif triggered_by != "schedule":  # スケジュールは schedule.run で記録済み
         where = f"グループ「{_run_async(_group_name(group_id))}」の" if group_id else ""
         _run_async(_record("collect.batch", f"{where}有効な機器 {len(task_ids)} 台の収集を開始しました",
                            detail={"devices": len(task_ids), "group_id": group_id}, actor=actor, ref=ref))
@@ -1807,11 +1937,16 @@ async def _scheduled_compliance(device_ids: list[str], actor: str, ref: str, whe
 
 
 @celery_app.task
-def run_compliance_checks(actor: str, ref: str, target: str = "all") -> dict:
+def run_compliance_checks(actor: str, ref: str, target: str = "all", tag_ids: list[str] | None = None,
+                          where: str = "") -> dict:
     """収集済みのコンフィグをコンプライアンスチェックする（スケジュール用。収集はしない）
 
-    target: all（有効な機器すべて）/ group:<id> / 機器 ID。期限切れになった例外もここで反映される
+    target: all（有効な機器すべて）/ group:<id> / 機器 ID / tags（このタスクが動いた時点で tag_ids のタグが
+    どれか 1 つでも付いている有効な機器。where は記録の頭に付ける対象の説明）。期限切れになった例外もここで反映される
     """
+    if target == "tags":
+        device_ids = _run_async(_active_device_ids_with_tags(list(tag_ids or [])))
+        return _run_async(_scheduled_compliance(device_ids, actor, ref, where))
     if target == "all":
         device_ids, where = _run_async(_active_device_ids()), ""
     elif target.startswith("group:"):
@@ -1820,6 +1955,12 @@ def run_compliance_checks(actor: str, ref: str, target: str = "all") -> dict:
     else:
         device_ids, where = [target], ""
     return _run_async(_scheduled_compliance(device_ids, actor, ref, where))
+
+
+async def _schedule_tags(schedule_id: str) -> list[tuple[str, str]]:
+    """タグを対象にしたスケジュールの対象のタグ [(id, 名前)]（機器はタスクの中で求める）"""
+    async with _sessionmaker()() as db:
+        return (await device_tags.setting_tags(db, ScheduleTag, "schedule_id", [schedule_id])).get(schedule_id, [])
 
 
 async def _active_schedules() -> list[tuple[str, str, str, str, str]]:
@@ -1871,8 +2012,20 @@ def dispatch_schedules_at(now: datetime) -> dict:
         ref = str(uuid.uuid4())
         compliance = kind == "compliance"
         what = "コンプライアンスチェック" if compliance else "収集"
+        tag_ids: list[str] = []
+        where = ""
         if target == "all":
             device_name, msg = None, f"全機器の{what}を開始しました"
+        elif target == "tags":
+            # 実行の時点で、そのタグがどれか 1 つでも付いている有効な機器（あとで付けた機器も入り、外した機器は外れる）
+            tags = _run_async(_schedule_tags(schedule_id))
+            tag_ids, tag_names = [i for i, _ in tags], [n for _, n in tags]
+            if not tags:
+                _run_async(_record("schedule.invalid", f"スケジュール「{name}」の対象のタグがありません",
+                                   detail={"target": target}, actor=actor))
+                continue
+            where = f"タグ「{'・'.join(tag_names)}」の"
+            device_name, msg = None, f"{where}有効な機器の{what}を開始しました"
         elif target.startswith("group:"):
             gname = _run_async(_group_name(target.split(":", 1)[1]))
             if gname is None:
@@ -1895,12 +2048,21 @@ def dispatch_schedules_at(now: datetime) -> dict:
                 continue
             msg = f"{what}を開始しました"
         # 開始の記録を先に残す（タスクの記録と同じ ref でまとまる）
+        many = target in ("all", "tags") or target.startswith("group:")
+        detail = {"cron": cron_expression, "target": target, "schedule_kind": kind}
+        if target == "tags":
+            detail["tags"] = tag_names
         _run_async(_record("schedule.run", f"スケジュール「{name}」: {msg}",
-                           device_id=None if target == "all" or target.startswith("group:") else target,
+                           device_id=None if many else target,
                            device_name=device_name,
-                           detail={"cron": cron_expression, "target": target, "schedule_kind": kind}, actor=actor, ref=ref))
-        if compliance:
+                           detail=detail, actor=actor, ref=ref))
+        if compliance and target == "tags":
+            run_compliance_checks.delay(actor, ref, target, tag_ids, f"{where} ")
+        elif compliance:
             run_compliance_checks.delay(actor, ref, target)
+        elif target == "tags":
+            # 機器の展開と投入は別のタスクで（毎分の振り分けを止めない。全機器・グループと同じ）
+            collect_all_devices.delay("schedule", actor, ref, None, tag_ids)
         elif target == "all":
             collect_all_devices.delay("schedule", actor, ref)
         elif target.startswith("group:"):

@@ -2,7 +2,10 @@
 
 - 自分の通知設定: /me（閲覧者以上。自分の分だけ）
 - ユーザーグループ（メンバー・グループの通知設定）: /groups（管理者のみ）
-- 通知先の確認: /preview（管理者のみ。指定した機器グループの変更で、どこへ送られるか）
+- 通知先の確認: /preview（管理者のみ。指定した機器グループ・機器の変更で、どこへ送られるか）
+- 対象: すべての機器（all_devices）か、機器グループ（device_group_ids・include_ungrouped）とタグ（tag_ids）の和集合。
+  タグは送るときに、そのタグがどれか 1 つでも付いている機器（OR）。対象は通知の絞り込みで、見せてよい機器の範囲ではない
+  （機器の閲覧は全ロールがすべての機器を見られ、閲覧者も「すべての機器」を選べる）ので、タグで広げても権限は変わらない
 - 定期レポート: /report-preview（自分の設定の範囲で、直前の期間のレポートを集計して返す）、/me/report（自分の宛先へ「いま送る」）
   どちらも通知設定と同じ権限（NOTIFY_SELF）で、API トークンでは使えない（token_policy の許可一覧に無い）
 - メールの宛先の確認（#30。services/mail_verify.py）: /me/verify-mail/resend（確認のメールを送り直す）、
@@ -23,10 +26,10 @@ from app.api.deps import require
 from app.core.database import get_db
 from app.core.permissions import Perm
 from app.core.timeutil import utcnow
-from app.models.device import CredentialProfileAccess, DeviceGroup
-from app.models.notification import NotificationSetting, UserGroup, UserGroupMember
+from app.models.device import CredentialProfileAccess, Device, DeviceGroup
+from app.models.notification import NotificationSetting, NotificationSettingTag, UserGroup, UserGroupMember
 from app.models.user import User
-from app.services import mail, mail_verify, report
+from app.services import device_tags, mail, mail_verify, report
 from app.services.audit import Audit, get_audit
 from app.services.notify import (
     KINDS,
@@ -61,6 +64,10 @@ class NotificationIn(BaseModel):
     all_devices: bool = True
     device_group_ids: list[str] = Field(default_factory=list, max_length=500)
     include_ungrouped: bool = False
+    # 対象のタグ（グループ・未分類の指定との和集合。どれか 1 つでも付いている機器）。None（省略）なら変更しない、[] なら外す。
+    # all_devices が true のときは、省略しても [] として扱う
+    tag_ids: list[Annotated[str, StringConstraints(max_length=36)]] | None = Field(
+        default=None, max_length=device_tags.MAX_TAGS_PER_SETTING)
     # 通知する内容（省略時はコンフィグの変更だけ）
     on_change: bool = True
     on_violation: bool = False
@@ -97,6 +104,8 @@ class NotificationOut(BaseModel):
     all_devices: bool = True
     device_group_ids: list[str] = []
     include_ungrouped: bool = False
+    tag_ids: list[str] = []  # 対象のタグ（名前の順）
+    tag_names: list[str] = []
     on_change: bool = True
     on_violation: bool = False
     on_failure: bool = False
@@ -163,10 +172,19 @@ class PreviewItem(BaseModel):
 # ---------------------------------------------------------------- helpers
 
 
-def _out(s: NotificationSetting | None, default_mode: str, verify: list[dict] | None = None) -> NotificationOut:
+async def _tags_of(db: AsyncSession, s: NotificationSetting | None) -> list[tuple[str, str]]:
+    """通知設定の対象のタグ [(id, 名前)]"""
+    if s is None or s.id is None:
+        return []
+    return (await device_tags.setting_tags(db, NotificationSettingTag, "setting_id", [s.id])).get(s.id, [])
+
+
+def _out(s: NotificationSetting | None, default_mode: str, verify: list[dict] | None = None,
+         tags: list[tuple[str, str]] | None = None) -> NotificationOut:
     if s is None:
         return NotificationOut(mode=default_mode)
     return NotificationOut(
+        tag_ids=[i for i, _ in tags or []], tag_names=[n for _, n in tags or []],
         email_verify=[EmailVerifyState(**v) for v in verify or []],
         mode=s.mode,
         discord_webhook=mask_webhook(s.discord_webhook),
@@ -227,6 +245,17 @@ async def _apply(db: AsyncSession, owner_type: str, owner_id: str, p: Notificati
             raise HTTPException(status_code=422, detail="存在しない機器グループが含まれています")
 
     s = await _get_setting(db, owner_type, owner_id)
+    current_tags = [i for i, _ in await _tags_of(db, s)]
+    # すべての機器が対象なら、タグは使わないので持たない（省略しても [] として扱う。使われない参照を残さない）
+    tag_ids = [] if p.all_devices else current_tags if p.tag_ids is None else list(dict.fromkeys(p.tag_ids))
+    if tag_ids or current_tags:
+        # 確かめてから書くまでに、付いていないタグを消す処理と行き違わないよう、設定の行を書く前にロックを取る
+        await device_tags.lock_tag_writes(db)
+    if tag_ids and p.tag_ids is not None:
+        try:
+            await device_tags.check_tag_ids(db, tag_ids)
+        except device_tags.SettingTagNotFound as e:
+            raise HTTPException(status_code=422, detail=str(e)) from e
     if s is None:
         s = NotificationSetting(id=str(uuid.uuid4()), owner_type=owner_type, owner_id=owner_id)
         db.add(s)
@@ -261,7 +290,9 @@ async def _apply(db: AsyncSession, owner_type: str, owner_id: str, p: Notificati
         elif k not in was:
             setattr(s, col, now_t)
     s.report = p.report
-    changes.update(all_devices=p.all_devices, device_groups=len(ids), include_ungrouped=p.include_ungrouped,
+    if tag_ids != current_tags:
+        await device_tags.set_setting_tags(db, NotificationSettingTag, "setting_id", s.id, tag_ids)
+    changes.update(all_devices=p.all_devices, device_groups=len(ids), include_ungrouped=p.include_ungrouped, tags=len(tag_ids),
                    on_change=p.on_change, on_violation=p.on_violation, on_failure=p.on_failure, on_system=p.on_system,
                    on_inventory=p.on_inventory, on_ping=p.on_ping, on_drift=p.on_drift,
                    on_unsaved=p.on_unsaved, on_vuln=p.on_vuln, report=p.report)
@@ -272,9 +303,20 @@ async def _apply(db: AsyncSession, owner_type: str, owner_id: str, p: Notificati
     if p.mode == "custom" and not has_target(s):
         raise HTTPException(status_code=422,
                             detail="通知先（Discord・Slack・Teams の Webhook URL かメールの宛先）を1つ以上登録してください")
-    if p.mode == "custom" and not p.all_devices and not ids and not p.include_ungrouped:
-        raise HTTPException(status_code=422, detail="通知の対象にする機器グループを1つ以上選んでください")
+    if p.mode == "custom" and not p.all_devices and not ids and not p.include_ungrouped and not tag_ids:
+        raise HTTPException(status_code=422, detail="通知の対象にする機器グループかタグを1つ以上選んでください")
     return s, changes
+
+
+async def delete_settings_tags(db: AsyncSession, owner_type: str, owner_id: str) -> None:
+    """通知設定を消す前に、その対象のタグの行を消す（SQLite では外部キーの CASCADE が効かないので明示して消す。
+    どこにも使われなくなったタグも消す）。ユーザーの削除（api/users.py）からも呼ぶ"""
+    ids = list((await db.execute(select(NotificationSetting.id).where(
+        NotificationSetting.owner_type == owner_type, NotificationSetting.owner_id == owner_id))).scalars())
+    if ids and (await db.execute(select(NotificationSettingTag.setting_id).where(
+            NotificationSettingTag.setting_id.in_(ids)).limit(1))).first():
+        await device_tags.lock_tag_writes(db)
+        await device_tags.delete_setting_tags(db, NotificationSettingTag, "setting_id", ids)
 
 
 # テスト送信の最短の間隔（利用者ごと。グループは管理者×グループごと）。閲覧者も自分の宛先へ送れるので、
@@ -326,12 +368,12 @@ async def get_my_notification(
     groups = (await db.execute(
         select(UserGroup).where(UserGroup.id.in_(group_ids)).order_by(UserGroup.name)
     )).scalars().all() if group_ids else []
-    summaries = [
-        GroupSummary(id=g.id, name=g.name, notification=_out(await _get_setting(db, "group", g.id), "off"))
-        for g in groups
-    ]
+    summaries = []
+    for g in groups:
+        gs = await _get_setting(db, "group", g.id)
+        summaries.append(GroupSummary(id=g.id, name=g.name, notification=_out(gs, "off", tags=await _tags_of(db, gs))))
     verify = await mail_verify.status_list(db, user.id, own.emails) if own else []
-    return MyNotification(**_out(own, "inherit", verify).model_dump(), groups=summaries)
+    return MyNotification(**_out(own, "inherit", verify, await _tags_of(db, own)).model_dump(), groups=summaries)
 
 
 @router.put("/me", response_model=NotificationOut)
@@ -354,7 +396,7 @@ async def update_my_notification(
     if to_send:
         background.add_task(mail_verify.send_after_save, user.id, to_send, audit.ip)
     s = await _get_setting(db, "user", user.id)
-    out = _out(s, "inherit", await mail_verify.status_list(db, user.id, s.emails))
+    out = _out(s, "inherit", await mail_verify.status_list(db, user.id, s.emails), await _tags_of(db, s))
     # キーは email_to・email_verify[].address と同じ、入力どおりの大文字小文字のアドレス
     out.verify_mail = dict.fromkeys(to_send, "sending") or None
     return out
@@ -481,7 +523,7 @@ async def _group_out(db: AsyncSession, g: UserGroup) -> GroupOut:
     return GroupOut(
         id=g.id, name=g.name, description=g.description,
         members=[Member(id=u.id, username=u.username, is_active=u.is_active) for u in members],
-        notification=_out(await _get_setting(db, "group", g.id), "off"),
+        notification=_out(gs := await _get_setting(db, "group", g.id), "off", tags=await _tags_of(db, gs)),
     )
 
 
@@ -556,6 +598,7 @@ async def update_group(
                dependencies=[Depends(require(Perm.USER_ADMIN))])
 async def delete_group(group_id: str, db: AsyncSession = Depends(get_db), audit: Audit = Depends(get_audit)):
     g = await _get_group(db, group_id)
+    await delete_settings_tags(db, "group", g.id)
     await db.execute(delete(UserGroupMember).where(UserGroupMember.group_id == g.id))
     await db.execute(delete(NotificationSetting).where(
         NotificationSetting.owner_type == "group", NotificationSetting.owner_id == g.id
@@ -578,9 +621,18 @@ async def test_group_notification(group_id: str, db: AsyncSession = Depends(get_
 
 
 @router.get("/preview", response_model=list[PreviewItem], dependencies=[Depends(require(Perm.USER_ADMIN))])
-async def preview(device_group_id: str | None = None, event: PreviewEvent = "change",
+async def preview(device_group_id: str | None = None, event: PreviewEvent = "change", device_id: str | None = None,
                   db: AsyncSession = Depends(get_db)):
-    """指定した機器グループ（未指定なら未分類）の機器で event が起きたとき、どこへ通知されるか"""
-    dests = await resolve_destinations(db, device_group_id or None, event)
+    """指定した機器グループ（未指定なら未分類）の機器で event が起きたとき、どこへ通知されるか
+
+    device_id を指定すると、その機器（いまの所属グループとタグ）で求める（device_group_id は見ない）
+    """
+    if device_id:
+        device = await db.get(Device, device_id)
+        if device is None:
+            raise HTTPException(status_code=404, detail="機器が見つかりません")
+        dests = await resolve_destinations(db, device.group_id, event, device_id=device.id)
+    else:
+        dests = await resolve_destinations(db, device_group_id or None, event)
     return [PreviewItem(kind=d.kind, webhook=(d.url if d.kind == "email" else mask_webhook(d.url) or ""), via=sorted(d.via))
             for d in dests]

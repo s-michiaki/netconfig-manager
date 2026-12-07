@@ -96,7 +96,7 @@ const LINK_HOSTS = ["security.paloaltonetworks.com", "www.fortiguard.com", "www.
 
 /** 出典へのリンク。https で、決まったホストの URL だけ（それ以外はリンクにしない） */
 function SafeLink({ url, children }: { url: string | null; children: React.ReactNode }) {
-  let ok = false;
+  let ok: boolean;
   try {
     const u = url ? new URL(url) : null;
     ok = !!u && u.protocol === "https:" && LINK_HOSTS.includes(u.hostname) && !u.username && !u.password && !u.port;

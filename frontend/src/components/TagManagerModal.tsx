@@ -1,7 +1,15 @@
 import { useEffect, useState } from "react";
 import { api, errorMessage } from "../api/client";
 
-interface TagRow { id: string; name: string; device_count: number; }
+/** setting_count: 設定（メンテナンス時間帯・スケジュール・通知設定）から参照されている数。機器 0 台でも参照があれば出る */
+interface TagRow { id: string; name: string; device_count: number; setting_count?: number; }
+
+/** 「2台」「2台・設定 1 件」「機器 0 台・設定 1 件」 */
+function countText(t: TagRow): string {
+  const refs = t.setting_count ?? 0;
+  if (!refs) return `${t.device_count}台`;
+  return `${t.device_count ? `${t.device_count}台` : "機器 0 台"}・設定 ${refs} 件`;
+}
 
 /**
  * タグの管理（管理者）: タグごとの機器の数、名前の変更。
@@ -44,7 +52,8 @@ export default function TagManagerModal({ onClose, onChanged }: { onClose: () =>
         <p className="modal-title">タグの管理</p>
         <p className="topo-muted topo-small" style={{ marginBottom: 8 }}>
           名前を変えると、そのタグが付いているすべての機器に反映されます。全角と半角・大文字と小文字だけが違う別のタグがあるときは、2 つを統合します
-          （両方が付いていた機器は 1 つになります）。どの機器にも付いていないタグは自動で消えるので、削除の操作はありません。
+          （両方が付いていた機器は 1 つになります。設定の対象のタグも付け替わります）。どの機器にも付いていないタグは自動で消えるので、削除の操作はありません。
+          ただし、メンテナンス時間帯・スケジュール・通知設定の対象に使われているタグは、機器 0 台でも残り（タグの上限の数にも入ります）、ここに「機器 0 台・設定 n 件」と出ます（設定から外すと消えます）。
         </p>
         {error && <p className="form-error" role="alert">{error}</p>}
         {message && <p className="topo-small" role="status" style={{ color: "var(--color-success, inherit)" }}>{message}</p>}
@@ -63,7 +72,7 @@ export default function TagManagerModal({ onClose, onChanged }: { onClose: () =>
               ) : (
                 <>
                   <div className="grp-row-body">
-                    <div className="grp-row-name">{t.name}<span className="topo-muted topo-small">　{t.device_count}台</span></div>
+                    <div className="grp-row-name">{t.name}<span className="topo-muted topo-small">　{countText(t)}</span></div>
                   </div>
                   <button className="btn" disabled={busy} aria-label={`タグ「${t.name}」の名前を変更`}
                     onClick={() => { setEditing({ id: t.id, name: t.name }); setMessage(""); setError(""); }}>名前を変更</button>

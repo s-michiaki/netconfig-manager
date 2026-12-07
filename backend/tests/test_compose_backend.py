@@ -61,3 +61,31 @@ def test_terminal_wait_cleanup_waits_until_timeout():
         assert time.monotonic() - t0 < 2 and not t2.done()
         t2.cancel()
     asyncio.run(main())
+
+
+# ---- .env のキーが backend の環境に渡っていること（compose は env_file を使わず、変数を 1 つずつ渡している）
+# .env.example にあって backend の環境に渡さないキー（理由つき。足すときは理由を書く）
+_BACKUP_SH = "scripts/backup.sh が読む（ホストで動く。backend のコンテナの環境には要らない）"
+NOT_FOR_BACKEND = {
+    **dict.fromkeys(("BACKUP_COPY_DIR", "BACKUP_COPY_KEEP_DAYS", "BACKUP_COPY_REQUIRE_MOUNT", "BACKUP_DIR", "BACKUP_ENCRYPT_PASSPHRASE_FILE", "BACKUP_KEEP_DAYS", "BACKUP_POST_COMMAND", "BACKUP_TERMINAL_LOGS"), _BACKUP_SH),
+    "BACKUP_ON_CALENDAR": "scripts/setup.sh がタイマーに登録する（ホストの systemd）",
+    "HTTP_PORT": "frontend の公開ポート（compose の ports）",
+    "HTTPS_PORT": "frontend の公開ポート（compose の ports）",
+    "HTTPS_REQUIRED": "本番の構成の frontend のコンテナだけが読む（証明書が無いときの起動）",
+    "POSTGRES_PASSWORD": "db のコンテナと、backend の DATABASE_URL の中で使う（変数としては渡さない）",
+}
+
+
+def _example_keys() -> set[str]:
+    text = (ROOT / ".env.example").read_text(encoding="utf-8")
+    return set(re.findall(r"^([A-Z][A-Z0-9_]*)=", text, re.M))
+
+
+@pytest.mark.parametrize("file", ["docker-compose.yml", "docker-compose.prod.yml"])
+def test_env_example_keys_reach_backend(file):
+    path = ROOT / file
+    if not path.is_file() or not (ROOT / ".env.example").is_file():
+        pytest.skip("compose・.env.example が無い（backend だけをマウントした環境）")
+    env = yaml.safe_load(path.read_text(encoding="utf-8"))["services"]["backend"]["environment"]
+    missing = sorted(_example_keys() - set(env) - set(NOT_FOR_BACKEND))
+    assert not missing, f"{file} の backend の環境に渡っていない（.env に書いても反映されない）: {missing}"

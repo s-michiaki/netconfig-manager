@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
 from app.api.credential_profiles import key_info
-from app.api.deps import can_read_secrets, get_current_user, redact_or_fail, require
+from app.api.deps import can_read_secrets, effective_permissions, get_current_user, redact_or_fail, require
 from app.api.monitoring import delete_device_monitoring
 from app.core.config import settings
 from app.core.csv_export import csv_response, export_name
@@ -686,12 +686,19 @@ class TagCount(BaseModel):
     id: str
     name: str
     device_count: int
+    # 設定（メンテナンス時間帯・スケジュール・通知設定）から参照されている数。タグの管理（機器の編集の権限）でだけ使うので、
+    # その権限が無い人には 0（ほかの利用者の通知設定があることを、件数からも出さない）
+    setting_count: int = 0
 
 
 @router.get("/tags", response_model=list[TagCount], dependencies=[Depends(require(Perm.DEVICE_READ))])
-async def list_tags(db: AsyncSession = Depends(get_db)):
-    """使われているタグと機器数（入力の候補・タグの管理用。名前順）"""
-    return await device_tags.tag_counts(db)
+async def list_tags(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """タグと機器数・設定からの参照の数（入力の候補・タグの管理用。名前順）。機器 0 台でも、設定が参照していれば返す。
+    設定からの参照の数は、機器の編集の権限（タグの管理）を持つ人にだけ返す（ほかの人には 0。行そのものは候補として返す）"""
+    rows = await device_tags.tag_counts(db)
+    if Perm.DEVICE_WRITE not in effective_permissions(user):
+        rows = [{**r, "setting_count": 0} for r in rows]
+    return rows
 
 
 class TagBulkRequest(BaseModel):
@@ -763,7 +770,7 @@ async def rename_tag(tag_id: str, payload: TagRename, db: AsyncSession = Depends
         raise HTTPException(status_code=404, detail="タグが見つかりません") from e
     audit("device.tag_rename", target_type="tag", target_id=result["id"], target_name=result["name"],
           detail={"from": result["from"], "to": payload.name, "merged": result["merged"],
-                  "devices": result["device_count"]})
+                  "devices": result["device_count"], "settings": result["settings_moved"]})
     await db.commit()
     return result
 

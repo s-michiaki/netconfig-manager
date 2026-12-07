@@ -7,7 +7,8 @@
   NFKC で文字が増えることがある（U+FDFA は 18 文字）ので、鍵も 30 文字まで。超えるタグ・鍵に使えない文字が
   出るタグ（U+037E が ; になるなど）はエラー
 - 1 台 10 個まで・全体 200 種類まで（1 回の入力の個数は 50 個まで。api/devices.py のスキーマ）
-- どの機器にも付いていないタグは、保存のたびに消す。タグの名前の変更・統合（rename_tag）、複数の機器への付け外し
+- どの機器にも付いていないタグは、保存のたびに消す。ただし、メンテナンス時間帯・スケジュール・通知設定の対象として
+  参照されているタグは消さない（消すと設定が黙って「対象なし」になるため。参照が無くなったときに消える）。タグの名前の変更・統合（rename_tag）、複数の機器への付け外し
   （bulk_change_tags）、一覧の絞り込み（match_tags）もこのファイルに置く
 - 同時に同じ新しいタグを作っても一意制約で 500 にならないよう、INSERT ... ON CONFLICT DO NOTHING で作って引き直す。
   PostgreSQL では、タグを書く操作をアドバイザリロックで直列にする（「付いていないタグを消す」と
@@ -22,7 +23,9 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.device import Device, DeviceTag, Tag
+from app.models.device import Device, DeviceTag, ScheduleTag, Tag
+from app.models.maintenance import MaintenanceWindowTag
+from app.models.notification import NotificationSettingTag
 
 MAX_TAG_LENGTH = 30
 MAX_TAGS_PER_DEVICE = 10
@@ -97,6 +100,12 @@ class TagLimitError(ValueError):
     pass
 
 
+def _limit_message(limit: int) -> str:
+    return (f"タグの種類が上限（{limit} 種類）を超えます。使っていないタグを機器から外してください。"
+            "設定（メンテナンス時間帯・スケジュール・通知設定）から参照されているタグも数えます。"
+            "「タグの管理」で確かめてください")
+
+
 async def set_device_tags(db: AsyncSession, device_id: str, names: list[str], max_total: int | None = None) -> None:
     """機器のタグを names（正規化済み）に置き換え、付いていないタグを消す。呼ぶ前に lock_tag_writes を取っておく
 
@@ -117,7 +126,7 @@ async def set_device_tags(db: AsyncSession, device_id: str, names: list[str], ma
     if missing:
         total = (await db.execute(select(func.count()).select_from(Tag))).scalar_one()
         if total + len(missing) > limit:
-            raise TagLimitError(f"タグの種類が上限（{limit} 種類）を超えます。使っていないタグを機器から外してください")
+            raise TagLimitError(_limit_message(limit))
         ins = pg_insert if _is_postgres(db) else sqlite_insert
         # 同時に同じタグを作る要求があっても一意制約の違反にならないよう、衝突したら何もせず、引き直す
         await db.execute(ins(Tag).values([{"id": str(uuid.uuid4()), "name": keys[k], "name_key": k} for k in missing])
@@ -135,9 +144,126 @@ async def _find(db: AsyncSession, keys: list[str]) -> dict[str, Tag]:
     return {t.name_key: t for t in (await db.execute(select(Tag).where(Tag.name_key.in_(keys)))).scalars().all()}
 
 
+# 設定の対象としてタグを参照する中間の表: (モデル, 設定の側の列の名前)
+SETTING_TAG_REFS = (
+    (MaintenanceWindowTag, "window_id"),
+    (ScheduleTag, "schedule_id"),
+    (NotificationSettingTag, "setting_id"),
+)
+MAX_TAGS_PER_SETTING = MAX_TAGS_PER_INPUT  # 1 つの設定の対象に選べるタグの数
+
+
 async def prune_unused(db: AsyncSession) -> None:
-    """どの機器にも付いていないタグを消す"""
-    await db.execute(delete(Tag).where(~exists().where(DeviceTag.tag_id == Tag.id)))
+    """どの機器にも付いていないタグを消す（設定の対象として参照されているタグは残す）"""
+    cond = [~exists().where(DeviceTag.tag_id == Tag.id)]
+    cond += [~exists().where(model.tag_id == Tag.id) for model, _ in SETTING_TAG_REFS]
+    await db.execute(delete(Tag).where(*cond))
+
+
+class SettingTagNotFound(ValueError):
+    pass
+
+
+async def check_tag_ids(db: AsyncSession, tag_ids: list[str]) -> list[str]:
+    """設定の対象に選んだタグの ID を確かめる（重複を除いた順）。無い ID があれば SettingTagNotFound。
+    呼ぶ前に lock_tag_writes を取っておく（確かめてから書くまでに、付いていないタグを消す処理と行き違わないように）"""
+    ids = list(dict.fromkeys(tag_ids))
+    if len(ids) > MAX_TAGS_PER_SETTING:
+        raise SettingTagNotFound(f"対象のタグは {MAX_TAGS_PER_SETTING} 個までです")
+    if ids:
+        found = set((await db.execute(select(Tag.id).where(Tag.id.in_(ids)))).scalars())
+        if found != set(ids):
+            raise SettingTagNotFound("選んだタグが見つかりません"
+                                     "（名前の変更・統合で無くなったかもしれません。選び直してください）")
+    return ids
+
+
+async def set_setting_tags(db: AsyncSession, model, owner_col: str, owner_id: str, tag_ids: list[str]) -> bool:
+    """設定（時間帯・スケジュール・通知設定）の対象のタグを tag_ids に置き換える。外したタグがあれば、
+    どこにも使われなくなったタグを消す。返り値: 外したタグがあったか。呼ぶ前に lock_tag_writes を取り、check_tag_ids で確かめる"""
+    owner = getattr(model, owner_col)
+    await db.flush()
+    current = set((await db.execute(select(model.tag_id).where(owner == owner_id))).scalars())
+    wanted = set(tag_ids)
+    removed = current - wanted
+    if removed:
+        await db.execute(delete(model).where(owner == owner_id, model.tag_id.in_(removed)))
+    for tid in tag_ids:
+        if tid not in current:
+            db.add(model(**{owner_col: owner_id, "tag_id": tid}))
+    await db.flush()
+    if removed:
+        await prune_unused(db)
+    return bool(removed)
+
+
+async def delete_setting_tags(db: AsyncSession, model, owner_col: str, owner_ids: list[str]) -> None:
+    """設定を消すときに、その対象のタグの行を消し、どこにも使われなくなったタグを消す
+    （SQLite では外部キーの CASCADE が効かないので明示して消す）。呼ぶ前に lock_tag_writes を取る"""
+    if not owner_ids:
+        return
+    owner = getattr(model, owner_col)
+    r = await db.execute(delete(model).where(owner.in_(owner_ids)))
+    if r.rowcount:
+        await db.flush()
+        await prune_unused(db)
+
+
+async def setting_tags(db: AsyncSession, model, owner_col: str, owner_ids: list[str] | None = None
+                       ) -> dict[str, list[tuple[str, str]]]:
+    """設定 id → 対象のタグ [(タグ id, 名前)]（名前の昇順）。owner_ids を省略すると全部"""
+    owner = getattr(model, owner_col)
+    q = select(owner, Tag.id, Tag.name).join(Tag, Tag.id == model.tag_id).order_by(Tag.name_key)
+    if owner_ids is not None:
+        if not owner_ids:
+            return {}
+        q = q.where(owner.in_(owner_ids))
+    out: dict[str, list[tuple[str, str]]] = {}
+    for oid, tid, name in (await db.execute(q)).all():
+        out.setdefault(oid, []).append((tid, name))
+    return out
+
+
+async def device_ids_with_tags(db: AsyncSession, tag_ids: list[str] | set[str], active_only: bool = False) -> list[str]:
+    """指定したタグのどれか 1 つでも付いている機器（OR）の ID。active_only なら有効な機器だけ。機器名の順"""
+    if not tag_ids:
+        return []
+    q = select(Device.id).where(exists().where(DeviceTag.device_id == Device.id, DeviceTag.tag_id.in_(list(tag_ids))))
+    if active_only:
+        q = q.where(Device.is_active.is_(True))
+    return list((await db.execute(q.order_by(Device.name))).scalars())
+
+
+async def tag_ids_by_device(db: AsyncSession, device_ids: list[str] | None = None) -> dict[str, frozenset[str]]:
+    """機器 id → 付いているタグの ID。device_ids を省略すると全部"""
+    q = select(DeviceTag.device_id, DeviceTag.tag_id)
+    if device_ids is not None:
+        ids = [i for i in dict.fromkeys(device_ids) if i]
+        if not ids:
+            return {}
+        q = q.where(DeviceTag.device_id.in_(ids))
+    out: dict[str, set[str]] = {}
+    for did, tid in (await db.execute(q)).all():
+        out.setdefault(did, set()).add(tid)
+    return {k: frozenset(v) for k, v in out.items()}
+
+
+async def _move_setting_refs(db: AsyncSession, src_id: str, dst_id: str) -> int:
+    """統合で消えるタグ（src）を参照している設定を、残るタグ（dst）へ付け替える。両方を参照している設定は 1 つにまとめる。
+    返り値: 付け替えた（まとめた）設定の数"""
+    n = 0
+    for model, owner_col in SETTING_TAG_REFS:
+        owner = getattr(model, owner_col)
+        src = set((await db.execute(select(owner).where(model.tag_id == src_id))).scalars())
+        if not src:
+            continue
+        dst = set((await db.execute(select(owner).where(model.tag_id == dst_id))).scalars())
+        await db.execute(delete(model).where(model.tag_id == src_id))
+        for oid in sorted(src - dst):
+            db.add(model(**{owner_col: oid, "tag_id": dst_id}))
+        n += len(src)
+    await db.flush()
+    return n
 
 
 async def tags_by_device(db: AsyncSession) -> dict[str, list[str]]:
@@ -152,12 +278,14 @@ async def tags_by_device(db: AsyncSession) -> dict[str, list[str]]:
 
 
 async def tag_counts(db: AsyncSession) -> list[dict]:
-    """使われているタグと機器数（入力の候補・タグの管理用）"""
-    rows = (await db.execute(
-        select(Tag.id, Tag.name, Tag.name_key, func.count(DeviceTag.device_id))
-        .join(DeviceTag, DeviceTag.tag_id == Tag.id)
-        .group_by(Tag.id, Tag.name, Tag.name_key).order_by(Tag.name_key))).all()
-    return [{"id": i, "name": n, "device_count": c} for i, n, _, c in rows]
+    """すべてのタグと、付いている機器の数・設定（メンテナンス時間帯・スケジュール・通知設定）からの参照の数
+    （入力の候補・タグの管理用）。機器 0 台のタグ（設定だけが参照している）も返す。
+    参照の数は件数だけ（どの設定か・だれの通知設定かは返さない）"""
+    def _count(model):
+        return select(func.count()).select_from(model).where(model.tag_id == Tag.id).correlate(Tag).scalar_subquery()
+    refs = sum((_count(m) for m, _ in SETTING_TAG_REFS[1:]), _count(SETTING_TAG_REFS[0][0]))
+    rows = (await db.execute(select(Tag.id, Tag.name, _count(DeviceTag), refs).order_by(Tag.name_key))).all()
+    return [{"id": i, "name": n, "device_count": c, "setting_count": r} for i, n, c, r in rows]
 
 
 def query_key(raw: str) -> str:
@@ -251,7 +379,7 @@ async def bulk_change_tags(db: AsyncSession, device_ids: list[str], add: list[st
     if new_keys:  # 種類が増える操作のときだけ全体の上限を検査する（外すだけなら、既に超えていても通す）
         total = (await db.execute(select(func.count()).select_from(Tag))).scalar_one()
         if total > limit:
-            raise TagLimitError(f"タグの種類が上限（{limit} 種類）を超えます。使っていないタグを機器から外してください")
+            raise TagLimitError(_limit_message(limit))
     return {"devices": len(ids), "changed": changed, "removed": [tag_names[k] for k in sorted(removed_keys)],
             "device_names": [devices[i].name for i in ids]}
 
@@ -266,8 +394,10 @@ async def rename_tag(db: AsyncSession, tag_id: str, new_name: str) -> dict:
     - 鍵が変わらない（全角半角・大文字小文字だけの違い）: 表記だけ変える
     - 鍵が別のタグとぶつかる: 統合する。移す先（既存のタグ）の表記は変えない。両方が付いていた機器は 1 つにまとまるので、
       1 機器の個数は増えない（上限は超えない）
+    - 設定（メンテナンス時間帯・スケジュール・通知設定）の対象のタグは ID で持つので、名前の変更では何もしなくてよい。
+      統合では、消えるタグを参照している設定を、残るタグへ付け替える
     返り値: {"id": 残ったタグの id, "name": 残った表記, "merged": 統合したか, "device_count": 付いている機器の数,
-             "from": 元の表記, "moved": 付け替えた機器の数}
+             "from": 元の表記, "moved": 付け替えた機器の数, "settings_moved": 付け替えた設定の数}
     """
     tag = (await db.execute(select(Tag).where(Tag.id == tag_id))).scalar_one_or_none()
     if tag is None:
@@ -278,6 +408,7 @@ async def rename_tag(db: AsyncSession, tag_id: str, new_name: str) -> dict:
     if new_key != tag.name_key:
         other = (await db.execute(select(Tag).where(Tag.name_key == new_key, Tag.id != tag.id))).scalar_one_or_none()
     moved = 0
+    settings_moved = 0
     if other is None:
         tag.name, tag.name_key = new_name, new_key
         keep = tag
@@ -288,10 +419,12 @@ async def rename_tag(db: AsyncSession, tag_id: str, new_name: str) -> dict:
             db.add(DeviceTag(device_id=did, tag_id=other.id))
             moved += 1
         await db.execute(delete(DeviceTag).where(DeviceTag.tag_id == tag.id))
+        # 設定（時間帯・スケジュール・通知設定）の対象のタグも、残るタグへ付け替える（消すと外部キーで弾かれる）
+        settings_moved = await _move_setting_refs(db, tag.id, other.id)
         await db.flush()
         await db.delete(tag)
         keep = other
     await db.flush()
     count = (await db.execute(select(func.count()).select_from(DeviceTag).where(DeviceTag.tag_id == keep.id))).scalar_one()
     return {"id": keep.id, "name": keep.name, "merged": other is not None, "device_count": count,
-            "from": old_name, "moved": moved}
+            "from": old_name, "moved": moved, "settings_moved": settings_moved}

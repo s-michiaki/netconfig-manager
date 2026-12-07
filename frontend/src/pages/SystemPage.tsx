@@ -6,7 +6,8 @@ import HelpLink from "../components/HelpLink";
 
 /**
  * システムの状態: worker・スケジューラー・Redis・DB が動いているか、収集の状況、ディスク、証明書の期限、バックアップ、外部 Git への push、コンテナのイメージの新しさ、
- * 外部への接続（プロキシ・追加の CA。管理者は「接続を確かめる」で固定の宛先へ試せる）、暗号鍵の入れ替えの途中か（DEVICE_ENCRYPTION_KEY_OLD）
+ * 外部への接続（プロキシ・追加の CA。管理者は「接続を確かめる」で固定の宛先へ試せる）、暗号鍵の入れ替えの途中か（DEVICE_ENCRYPTION_KEY_OLD）、
+ * コンフィグ履歴の容量（大きさ・世代の数・機器ごとの上位・週 1 回の git gc の結果。worker が測った値を読むだけ）
  * 「止まっていることに気づけない」をなくすための画面。異常は通知設定（システムの異常）の通知先にも送られる
  *
  * 「項目」メニュー（再確認の横）: 全項目の状態を一覧で確認でき、選ぶと詳細を表示する。＋/− で画面に大きく（カードで）
@@ -39,6 +40,8 @@ interface Component {
     ca?: OutboundCA | null; last_check?: OutboundCheck | null;
     // 暗号鍵の入れ替え（古い鍵の数と、最後の rotate_key の件数。鍵の値は API も返さない）
     old_keys?: number; rotation?: KeyRotationResult | null;
+    // コンフィグ履歴の容量
+    warn_mb?: number; gc_enabled?: boolean; stats?: HistoryStats | null; gc?: HistoryGc | null;
   };
 }
 /** 追加で信頼する CA（OUTBOUND_CA_FILE） */
@@ -47,6 +50,17 @@ interface OutboundCA { file: string; count: number; nearest_expiry?: string; day
 export interface OutboundCheck {
   result: "ok" | "proxy_unreachable" | "proxy_auth" | "cert" | "timeout" | "proxy_refused" | "config" | "error";
   label: string; message: string; via: "proxy" | "direct" | "-"; elapsed_ms: number; target?: string; at?: string;
+}
+/** コンフィグ履歴の容量の測定（worker が 1 時間ごとに測る。services/config_history.py） */
+interface HistoryRow { id: string; name: string | null; bytes: number; commits: number; }
+interface HistoryStats {
+  at: string; at_text: string; total_bytes: number; devices: number; commits: number; repos_bytes: number; export_bytes: number; export_in_total?: boolean;
+  top_bytes: HistoryRow[]; top_commits: HistoryRow[];
+}
+/** 最後の git gc の結果 */
+interface HistoryGc {
+  at: string; at_text: string; status: "ok" | "partial" | "timeout" | "failed"; repos: number; done: number; busy: number; failed: number;
+  seconds: number; before_bytes: number; after_bytes: number; errors?: { id: string; error: string }[]; removed_locks?: string[];
 }
 /** 最後の rotate_key の結果（app/services/key_rotation.py。件数だけ） */
 interface KeyRotationResult {
@@ -76,6 +90,7 @@ const HELP: Record<string, string> = {
   schedule: "登録されているスケジュール",
   collect: "有効な機器のコンフィグを収集できているか",
   disk: "コンフィグ履歴・ターミナルの記録の保存先",
+  config_history: "コンフィグ履歴（Git）の大きさと世代の数。worker が 1 時間ごとに測ります。.env の CONFIG_HISTORY_WARN_MB を超えると注意にして通知します（既定 0 = 確認しない）。毎週日曜 4:30 に git gc で整理します（CONFIG_HISTORY_GC_ENABLED=false で止める）。古い世代は消しません",
   cert: "画面を表示するための証明書",
   backup: "DB・コンフィグ履歴・.env などの定期バックアップ（scripts/backup.sh）",
   git_export: "コンフィグ履歴を GitLab / Gitea などへ push（.env の GIT_EXPORT_URL）",
@@ -99,6 +114,53 @@ function sizeText(n: number): string {
   if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KB`;
   if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MB`;
   return `${(n / 1024 ** 3).toFixed(1)} GB`;
+}
+
+const GC_STATUS: Record<HistoryGc["status"], string> = {
+  ok: "成功", partial: "一部を飛ばした・失敗した", timeout: "時間切れ（残りは次の回）", failed: "失敗",
+};
+
+function HistoryTop({ title, rows, value }: { title: string; rows: HistoryRow[]; value: (r: HistoryRow) => string }) {
+  if (!rows.length) return null;
+  return (
+    <li>
+      {title}:
+      <ul className="sys-list">
+        {rows.map((r) => (
+          <li key={r.id} className="sys-wrap">
+            {r.name ?? <span className="topo-muted">（削除済み）{r.id.slice(0, 8)}</span>}
+            <span className="topo-muted">　{value(r)}</span>
+          </li>
+        ))}
+      </ul>
+    </li>
+  );
+}
+
+function ConfigHistoryDetail({ d }: { d: Component["detail"] }) {
+  const st = d.stats;
+  const gc = d.gc;
+  if (!st) return null;
+  return (
+    <ul className="sys-list">
+      <li>
+        大きさ（合計）: {sizeText(st.total_bytes)}（機器ごとのリポジトリ {sizeText(st.repos_bytes)}
+        {st.export_in_total === false ? "" : `・外部 Git への書き出し用 ${sizeText(st.export_bytes)}`}）
+        {st.export_in_total === false && <>　外部 Git への書き出し用（保存先の外。合計には含まない）: {sizeText(st.export_bytes)}</>}
+      </li>
+      <li>世代（コミット）: {st.commits.toLocaleString("ja-JP")}（機器 {st.devices} 台）　測った日時: {st.at_text}</li>
+      <li>目安: {d.warn_mb ? `${d.warn_mb} MB（CONFIG_HISTORY_WARN_MB）` : "設定なし（CONFIG_HISTORY_WARN_MB=0）"}</li>
+      <HistoryTop title="大きい機器" rows={st.top_bytes} value={(r) => `${sizeText(r.bytes)}・${r.commits} 世代`} />
+      <HistoryTop title="世代が多い機器" rows={st.top_commits} value={(r) => `${r.commits} 世代・${sizeText(r.bytes)}`} />
+      <li className="sys-wrap">
+        整理（git gc）: {!d.gc_enabled ? "止めています（CONFIG_HISTORY_GC_ENABLED=false）" : !gc ? "まだ実行していません（毎週日曜 4:30）" : (
+          <>{gc.at_text}　{GC_STATUS[gc.status]}（{gc.done} / {gc.repos} 台{gc.busy ? `・収集中で飛ばした ${gc.busy} 台` : ""}
+            {gc.failed ? `・失敗 ${gc.failed} 台` : ""}・{gc.seconds} 秒。{sizeText(gc.before_bytes)} → {sizeText(gc.after_bytes)}）</>
+        )}
+        {gc?.errors?.map((e) => <div key={e.id} className="form-error">{e.id.slice(0, 8)}: {e.error}</div>)}
+      </li>
+    </ul>
+  );
 }
 
 const OFFSITE: Record<Offsite, string> = { none: "設定なし", ok: "成功", failed: "失敗" };
@@ -159,6 +221,7 @@ function Detail({ c }: { c: Component }) {
       </ul>
     );
   }
+  if (c.key === "config_history" && d.stats) return <ConfigHistoryDetail d={d} />;
   if (c.key === "cert" && d.expires_at) return <p className="sys-sub">期限: {fmt(d.expires_at)}</p>;
   if (c.key === "backup" && (d.last || d.schedule)) return <BackupDetail d={d} />;
   if (c.key === "git_export" && d.url) return <GitExportDetail d={d} />;
