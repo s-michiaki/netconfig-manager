@@ -7,6 +7,8 @@ import DeviceImportModal from "../components/DeviceImportModal";
 import { type ActiveWindow, useMaintenanceActive, windowFor } from "../components/MaintenanceActive";
 import StartupDiffModal from "../components/StartupDiffModal";
 import TagInput from "../components/TagInput";
+import TagBulkBar from "../components/TagBulkBar";
+import TagManagerModal from "../components/TagManagerModal";
 import { usePlatforms } from "../platforms";
 import type { CredentialProfile } from "./CredentialProfilesPage";
 import HelpLink from "../components/HelpLink";
@@ -771,6 +773,7 @@ export default function DevicesPage() {
   const [groups, setGroups] = useState<DeviceGroup[]>([]);
   const [modal, setModal] = useState<{ device: Device | null; groupId?: string } | null>(null);
   const [managing, setManaging] = useState(false);
+  const [managingTags, setManagingTags] = useState(false);
   const [importing, setImporting] = useState(false);
   const [collecting, setCollecting] = useState(false);
   const [message, setMessage] = useState("");
@@ -912,6 +915,8 @@ export default function DevicesPage() {
       return n;
     });
 
+  const tagsOf = (id: string) => devices.find((d) => d.id === id)?.tags ?? [];
+
   const moveSelected = async () => {
     if (!selected.size) return;
     setError("");
@@ -983,6 +988,7 @@ export default function DevicesPage() {
         <DeviceModal device={modal.device} jumpHosts={jumpHosts} groups={groups} profiles={profiles} defaultGroupId={modal.groupId}
           onClose={() => setModal(null)} onSave={load} />
       )}
+      {managingTags && <TagManagerModal onClose={() => setManagingTags(false)} onChanged={load} />}
       {managing && <GroupManagerModal groups={groups} onClose={() => setManaging(false)} onChanged={load} />}
       {importing && (
         <DeviceImportModal onClose={() => setImporting(false)}
@@ -1001,6 +1007,7 @@ export default function DevicesPage() {
             </button>
           )}
           {canWrite && <button className="btn" onClick={() => setManaging(true)}>グループの管理</button>}
+          {canWrite && <button className="btn" onClick={() => setManagingTags(true)}>タグの管理</button>}
           {canWrite && (
             <button className="btn" onClick={() => setModal({ device: null, groupId: groupFilter && groupFilter !== UNGROUPED ? groupFilter : undefined })}>
               ＋ 追加
@@ -1059,10 +1066,10 @@ export default function DevicesPage() {
           {collectStatus && !collectStatus.available && (
             <span className="topo-muted topo-small" title="Redis に接続できないため、収集が動いているかを表示できません">収集の進み具合を取得できません</span>
           )}
-          {canWrite && groups.length > 0 && (
+          {canWrite && devices.length > 0 && (
             <button className={`btn${selecting ? " btn-primary" : ""}`} style={{ marginLeft: "auto" }}
               onClick={() => { setSelecting(!selecting); setSelected(new Set()); }}>
-              {selecting ? "選択をやめる" : "選択してグループへ移動"}
+              {selecting ? "選択をやめる" : "選択してグループ・タグを変更"}
             </button>
           )}
         </div>
@@ -1072,12 +1079,18 @@ export default function DevicesPage() {
             <span>{selected.size}台を選択中</span>
             <button className="link-btn" onClick={() => setSelected(new Set(visible.map((d) => d.id)))}>表示中をすべて選択</button>
             <button className="link-btn" onClick={() => setSelected(new Set())}>解除</button>
-            <select value={moveTo} onChange={(e) => setMoveTo(e.target.value)} aria-label="移動先のグループ" style={{ width: "auto" }}>
-              <option value="">移動先を選択</option>
-              {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
-              <option value={UNGROUPED}>未分類に戻す</option>
-            </select>
-            <button className="btn btn-primary" onClick={moveSelected} disabled={!selected.size || !moveTo}>移動</button>
+            {groups.length > 0 && (
+              <>
+                <select value={moveTo} onChange={(e) => setMoveTo(e.target.value)} aria-label="移動先のグループ" style={{ width: "auto" }}>
+                  <option value="">移動先を選択</option>
+                  {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+                  <option value={UNGROUPED}>未分類に戻す</option>
+                </select>
+                <button className="btn btn-primary" onClick={moveSelected} disabled={!selected.size || !moveTo}>移動</button>
+              </>
+            )}
+            <TagBulkBar deviceIds={[...selected]} tagsOf={tagsOf}
+              onDone={(m) => { setMessage(m); setSelected(new Set()); setSelecting(false); load(); }} />
           </div>
         )}
 

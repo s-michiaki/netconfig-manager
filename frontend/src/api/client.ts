@@ -119,6 +119,13 @@ export function errorMessage(err: unknown, fallback = "エラーが発生しま�
   if (axios.isAxiosError(err)) {
     const detail = (err.response?.data as { detail?: unknown } | undefined)?.detail;
     if (typeof detail === "string") return detail;
+    if (detail && typeof detail === "object" && typeof (detail as { message?: unknown }).message === "string") {
+      // タグのまとめての付け外しで上限を超える機器: メッセージに、超える機器の名前を（5 台まで）付ける
+      const d = detail as { message: string; over_limit?: { name: string; count: number }[] };
+      const over = d.over_limit ?? [];
+      const names = over.slice(0, 5).map((o) => `${o.name}（${o.count} 個になる）`).join("、");
+      return names ? `${d.message}: ${names}${over.length > 5 ? ` ほか ${over.length - 5} 台` : ""}。何も変更していません` : d.message;
+    }
     if (Array.isArray(detail)) {
       return detail
         // 入力チェック（field_validator）のメッセージに付く "Value error, " は表示しない

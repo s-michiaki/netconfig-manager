@@ -33,8 +33,38 @@ interface Rule {
   error_count: number;
   exempt_count: number;
   exception_count: number;
+  /** 再検査の状態。保存・例外・「全機器を再検査」は予約して応答し、検査は応答のあとに進む（件数は終わるまで以前のまま） */
+  check: RuleCheck;
 }
-type RuleInput = Omit<Rule, "id" | "updated_by" | "updated_at" | "pass_count" | "fail_count" | "error_count" | "exempt_count" | "exception_count">;
+interface RuleCheck {
+  state: "idle" | "pending" | "running";
+  done: number;
+  total: number;
+  requested_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  error: string | null;
+}
+type RuleInput = Omit<Rule, "id" | "updated_by" | "updated_at" | "pass_count" | "fail_count" | "error_count" | "exempt_count" | "exception_count" | "check">;
+
+/** 再検査の進み具合を読み直す間隔（ミリ秒） */
+const CHECK_POLL_MS = 1500;
+const isChecking = (r: Rule) => !!r.check && r.check.state !== "idle";
+
+/** ルールの再検査の状態（ルール一覧の「結果」の欄） */
+function CheckState({ check }: { check: RuleCheck | undefined }) {
+  if (!check) return null;
+  if (check.state === "pending") return <div><span className="badge badge-neutral" data-testid="rule-check">検査待ち</span></div>;
+  if (check.state === "running") {
+    return (
+      <div><span className="badge baseline-badge" style={{ marginLeft: 0 }} data-testid="rule-check">
+        検査中{check.total ? ` ${check.done}/${check.total}台` : ""}
+      </span></div>
+    );
+  }
+  if (check.error) return <div className="topo-small" style={{ color: "var(--color-warning)", whiteSpace: "normal" }} data-testid="rule-check">{check.error}</div>;
+  return null;
+}
 
 /** 例外（承認済みの逸脱） */
 interface CmpException {
@@ -208,7 +238,7 @@ function ExceptionModal({
         reason: reason.trim(),
         expires_at: expires ? new Date(`${expires}T23:59:59`).toISOString() : null,
       });
-      onSaved("例外を登録して再検査しました");
+      onSaved("例外を登録しました。対象を再検査しています");
       onClose();
     } catch (e) {
       setError(errorMessage(e));
@@ -716,10 +746,12 @@ export default function CompliancePage() {
   const load = useCallback(async () => {
     setError("");
     try {
-      const [s, r, ru, ex] = await Promise.all([
+      // ルール（再検査の状態）を先に読む。読んだ時点で検査が終わっていれば、あとで読む結果はその検査の後のもの。
+      // 検査中なら、終わったときにもう一度全体を読み直す（下のポーリング）。同時に読むと、検査が間で終わったときに古い結果のまま止まる
+      const ru = await api.get<Rule[]>("/compliance/rules");
+      const [s, r, ex] = await Promise.all([
         api.get<Summary>("/compliance/summary"),
         api.get<Result[]>("/compliance/results", { params: { status: "fail" } }),
-        api.get<Rule[]>("/compliance/rules"),
         api.get<CmpException[]>("/compliance/exceptions"),
       ]);
       setSummary(s.data);
@@ -737,6 +769,47 @@ export default function CompliancePage() {
     api.get<{ id: string; name: string }[]>("/device-groups/").then((r) => setGroups(r.data)).catch(() => {});
   }, [load]);
 
+  // 再検査（応答のあとに進む）の途中は、ルールの一覧だけを読み直して進み具合を出し、すべて終わったら全体を読み直す
+  const checking = rules.filter(isChecking).length;
+  const anyChecking = checking > 0;
+  useEffect(() => {
+    if (!anyChecking) return;
+    // タブが裏にある間は読み直さない（表に戻ったらすぐ読み直す）
+    let stop = false;
+    let timer = 0;
+    let busy = false;
+    const schedule = () => {
+      window.clearTimeout(timer);
+      if (!stop && !document.hidden) timer = window.setTimeout(tick, CHECK_POLL_MS);
+    };
+    const tick = async () => {
+      if (stop || busy || document.hidden) return;
+      busy = true;
+      try {
+        const ru = await api.get<Rule[]>("/compliance/rules");
+        if (stop) return;
+        if (ru.data.some(isChecking)) setRules(ru.data);
+        else await load();
+      } catch {
+        // 一時的な失敗は次の回で読み直す
+      } finally {
+        busy = false;
+      }
+      schedule();
+    };
+    const onVisible = () => {
+      if (document.hidden) window.clearTimeout(timer);
+      else void tick();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    schedule();
+    return () => {
+      stop = true;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [anyChecking, load]);
+
   useEffect(() => {
     if (!notice) return;
     const t = window.setTimeout(() => setNotice(""), 4000);
@@ -747,7 +820,7 @@ export default function CompliancePage() {
     setRunning(true);
     try {
       const r = await api.post("/compliance/run");
-      setNotice(`${r.data.devices}台 × ${r.data.rules}ルールを検査しました`);
+      setNotice(`${r.data.devices}台 × ${r.data.rules}ルールの再検査を始めました`);
       await load();
     } catch (e) {
       setError(errorMessage(e));
@@ -770,7 +843,7 @@ export default function CompliancePage() {
     if (!window.confirm(`ルール「${x.rule_name}」の例外（${x.device_name ?? "全機器"}）を削除しますか？\n削除後に再検査します。`)) return;
     try {
       await api.delete(`/compliance/exceptions/${x.id}`);
-      setNotice("例外を削除して再検査しました");
+      setNotice("例外を削除しました。対象を再検査しています");
       await load();
     } catch (e) {
       setError(errorMessage(e));
@@ -809,9 +882,10 @@ export default function CompliancePage() {
         <span className="page-title">コンプライアンス<HelpLink topic="compliance" /></span>
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
           {notice && <span className="topo-notice">{notice}</span>}
+          {checking > 0 && <span className="topo-muted topo-small" role="status" data-testid="check-status">再検査中（{checking}ルール）</span>}
           {canWrite && (
             <>
-              <button className="btn" onClick={runAll} disabled={running}>{running ? "検査中..." : "全機器を再検査"}</button>
+              <button className="btn" onClick={runAll} disabled={running || checking > 0}>{running || checking ? "検査中..." : "全機器を再検査"}</button>
               <button className="btn" onClick={() => setShowTemplates(true)}>テンプレートから追加</button>
               <button className="btn btn-primary" onClick={() => setEditing(null)}>＋ ルール追加</button>
             </>
@@ -992,6 +1066,7 @@ export default function CompliancePage() {
                       <span style={{ color: r.fail_count ? "var(--color-danger)" : undefined }}>違反 {r.fail_count}</span> / 合格 {r.pass_count}
                       {r.exempt_count ? <span> / 除外 {r.exempt_count}</span> : null}
                       {r.error_count ? <span style={{ color: "var(--color-warning)" }}> / エラー {r.error_count}</span> : null}
+                      <CheckState check={r.check} />
                       {r.exception_count ? (
                         <div><button className="link-btn" onClick={() => setTab("exceptions")}>例外 {r.exception_count}件</button></div>
                       ) : null}
@@ -1016,7 +1091,7 @@ export default function CompliancePage() {
         {tab === "exceptions" && (
           <>
             <p className="topo-muted topo-small" style={{ marginBottom: 8 }}>
-              承認済みの逸脱です。登録・削除すると対象を再検査します。期限が切れた例外は使われなくなり、5分以内に自動で再検査します。
+              承認済みの逸脱です。登録・削除すると対象を再検査します（結果は検査が終わると反映されます）。期限が切れた例外は使われなくなり、5分以内に自動で再検査します。
               追加は「違反一覧」の「例外にする」か、「ルール」の「例外」から行います。
             </p>
             <div className="table-scroll">

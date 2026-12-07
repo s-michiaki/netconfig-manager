@@ -4,6 +4,7 @@ import { api, errorMessage } from "../api/client";
 import { downloadFile } from "../components/CsvButton";
 import { usePlatforms } from "../platforms";
 import HelpLink from "../components/HelpLink";
+import TagSelector from "../components/TagSelector";
 
 /**
  * コマンド実行: 複数の機器へ、表示コマンド（show / display など。設定を変えないもの）を一括で送り、
@@ -12,7 +13,7 @@ import HelpLink from "../components/HelpLink";
  */
 
 type Status = "queued" | "running" | "ok" | "failed" | "skipped";
-interface Device { id: string; name: string; hostname: string; platform: string; is_active: boolean; group_id: string | null; group_name: string | null; }
+interface Device { id: string; name: string; hostname: string; platform: string; is_active: boolean; group_id: string | null; group_name: string | null; tags?: string[]; }
 interface Group { id: string; name: string; }
 interface Limits { enabled: boolean; max_devices: number; max_commands: number; max_command_length: number; max_output: number; retention_days: number; heads: Record<string, string>; }
 interface OutputItem { command: string; output: string; truncated: boolean; chars: number; }
@@ -383,6 +384,8 @@ export default function CommandsPage() {
               </select>
               <span className={`topo-small ${overDevices ? "cmd-over" : "topo-muted"}`}>{count(selected.size)}を選択中（上限 {maxDevices} 台）</span>
             </div>
+            <TagSelector devices={devices} selected={selected} ready={devicesLoaded}
+              onPick={(ids) => { setGroupFilter(""); setSelected(new Set(ids)); }} />
             <div className="cmd-devices">
               <table className="data-table">
                 <thead>

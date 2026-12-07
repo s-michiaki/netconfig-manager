@@ -64,6 +64,11 @@ def test_me_returns_permissions(client, users):
         ("post", "/api/devices/", {"name": "x", "hostname": "h", "platform": "cisco_ios", "username": "u", "password": "p"},
          {"viewer": 403, "operator": 403}),
         ("put", "/api/devices/{dev}", {"description": "d"}, {"viewer": 403, "operator": 403, "admin": 200}),
+        # タグのまとめての付け外し・名前の変更は機器の編集と同じ（管理者のみ）。タグの一覧は閲覧者も可
+        ("post", "/api/devices/tags/bulk", {"device_ids": ["{dev}"], "add": ["rbac-t"]}, {"viewer": 403, "operator": 403, "admin": 200}),
+        ("patch", "/api/devices/tags/none", {"name": "x"}, {"viewer": 403, "operator": 403, "admin": 404}),
+        ("get", "/api/devices/tags", None, {"viewer": 200, "operator": 200, "admin": 200}),
+        ("get", "/api/devices/?tag=rbac-t&tag_mode=any&location=a&owner=b", None, {"viewer": 200, "operator": 200, "admin": 200}),
         ("post", "/api/devices/{dev}/collect", None, {"viewer": 403, "operator": 200, "admin": 200}),
         ("post", "/api/devices/collect/all", None, {"viewer": 403, "operator": 200}),
         ("get", "/api/configs/{dev}/history", None, {"viewer": 200, "operator": 200}),
@@ -99,7 +104,7 @@ def test_permission_matrix(client, users, method, path, body, expected):
     for role, status in expected.items():
         kwargs = {"headers": users[role]}
         if body is not None:
-            kwargs["json"] = body
+            kwargs["json"] = json.loads(json.dumps(body).replace("{dev}", users["device_id"]))
         r = getattr(client, method)(path, **kwargs)
         assert r.status_code == status, (role, method, path, r.status_code, r.text)
 

@@ -57,8 +57,9 @@ def main() -> None:
                                 + "logging host 10.0.9.9\n", "schedule")
         # 変更の確認（reviews.spec.ts）用に SW-3F を 2 世代にする（検索・コンプライアンスの結果が変わらない行を足す）
         sw3f_second = cs.save_config(devs["SW-3F"]["id"], CONFIG_OK.format(name="SW-3F") + "snmp-server location rack-12\n", "schedule")
-        # ルールを作ると収集済みのコンフィグを検査する（SW-2F・DC-SW01 が違反）
-        call("POST", "/compliance/rules", h, json={
+        # ルールを作ると収集済みのコンフィグを検査する（SW-2F・DC-SW01 が違反）。既定では検査が応答のあとに走り、
+        # この TestClient を閉じると途中で止まるので、wait=true で検査の完了まで待つ
+        call("POST", "/compliance/rules", h, params={"wait": "true"}, json={
             "name": "HTTP サーバーの無効化", "severity": "medium", "match_type": "regex", "expect": "absent",
             "pattern": "^ip http server", "platforms": ["cisco_ios"]})
         m = call("POST", "/topology/maps", h, json={"name": "本社ネットワーク"})

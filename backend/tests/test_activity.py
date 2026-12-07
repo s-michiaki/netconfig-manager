@@ -8,6 +8,7 @@ from unittest import mock
 import fake_sshd
 import fakeredis
 import pytest
+from compliance_wait import wait_checks
 from fastapi.testclient import TestClient
 
 from app import worker
@@ -121,17 +122,20 @@ def test_compliance_transitions(ctx):
     }, headers=admin)
     assert rule.status_code in (200, 201), rule.text
     rule = rule.json()
+    wait_checks(c, admin, [rule["id"]])  # 検査は応答のあとに走る
     v = list(logs(c, view, device_id=d["id"], category="compliance"))
     assert v and v[0]["event"] == "compliance.violation" and rule["name"] in v[0]["message"]
     assert v[0]["actor"] == "admin" and "高" in v[0]["message"]
     # ルールを変えて違反が解消
     c.put(f"/api/compliance/rules/{rule['id']}", json={**{k: rule[k] for k in (
         "name", "severity", "match_type", "expect", "scope", "platforms")}, "pattern": "hostname R1"}, headers=admin)
+    wait_checks(c, admin, [rule["id"]])
     v = logs(c, view, device_id=d["id"], category="compliance")
     assert v[0]["event"] == "compliance.resolved"
     # 変化が無ければ記録しない
     n = len(v)
     c.post("/api/compliance/run", headers=admin)
+    wait_checks(c, admin, [rule["id"]])
     assert len(logs(c, view, device_id=d["id"], category="compliance")) == n
     c.delete(f"/api/compliance/rules/{rule['id']}", headers=admin)
 

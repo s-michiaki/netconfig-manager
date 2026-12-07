@@ -61,6 +61,15 @@ MIN_SIZE, MAX_SIZE = 1, 1000
 _cleanup_tasks: set[asyncio.Task] = set()
 
 
+async def wait_cleanup(timeout: float) -> None:
+    """API の停止時（lifespan の後片付け）に、このループの切断後の後片付け（SSH の切断・記録の終了時刻・監査ログの
+    terminal.close の保存）が終わるのを、timeout 秒まで待つ"""
+    loop = asyncio.get_running_loop()
+    tasks = {t for t in _cleanup_tasks if not t.done() and t.get_loop() is loop}
+    if tasks:
+        await asyncio.wait(tasks, timeout=timeout)
+
+
 @dataclass(eq=False)
 class _LiveTerminal:
     websocket: WebSocket

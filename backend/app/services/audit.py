@@ -54,6 +54,8 @@ ACTIONS = {
     "device.export": "機器台帳の CSV 出力",
     "device.import": "機器の CSV 一括登録",
     "device.delete": "機器削除",
+    "device.tags_bulk": "機器のタグのまとめての付け外し",
+    "device.tag_rename": "タグの名前の変更・統合",
     "device_group.create": "グループ作成",
     "device_group.update": "グループ変更",
     "device_group.reorder": "グループの並び替え",

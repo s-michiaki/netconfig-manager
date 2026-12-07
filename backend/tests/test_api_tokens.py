@@ -64,6 +64,8 @@ ROUTES = {
     "GET /api/devices/collect-status": T,
     "GET /api/devices/platforms": T,
     "GET /api/devices/tags": T,
+    "POST /api/devices/tags/bulk": T,
+    "PATCH /api/devices/tags/{tag_id}": T,
     "POST /api/devices/collect/all": T,
     "GET /api/devices/{device_id}": T,
     "GET /api/devices/{device_id}/startup-diff": T,

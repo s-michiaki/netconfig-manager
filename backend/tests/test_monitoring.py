@@ -350,8 +350,14 @@ def test_fw_hits_flow(ctx, enabled):
         assert c.post(f"/api/monitoring/fw/{fw['id']}/collect", headers=op).json() == {"task_id": "task-fw"}
 
     fr = fakeredis.FakeRedis()
+    # 最後に使われた日時は「数日前」に置き換える（見本の固定の日付のままだと、UNUSED_DAYS 日を過ぎた日から
+    # すべてのルールが未使用になり、テストが実行日によって落ちる）
+    recent = (datetime.now() - timedelta(days=2)).strftime("%a %b %e %H:%M:%S %Y")
     out1 = PANOS
-    out2 = PANOS.replace("12345 ", "12400 ").replace("982 ", "1000")
+    for stamp in ("Fri Nov  7 10:00:01 2026", "Fri Nov  7 09:00:00 2026", "Thu Nov  6 21:10:00 2026"):
+        assert stamp in out1 and len(stamp) == len(recent)
+        out1 = out1.replace(stamp, recent)
+    out2 = out1.replace("12345 ", "12400 ").replace("982 ", "1000")
     with mock.patch.object(worker, "_redis", return_value=fr):
         with mock.patch.object(fw_hits, "run_commands", return_value=[out1]):
             assert worker.collect_fw_hits_device.apply(args=(fw["id"], "admin")).get()["rules"] == 4

@@ -1,4 +1,10 @@
-"""コンプライアンスチェック API"""
+"""コンプライアンスチェック API
+
+ルールの作成・変更、例外の登録・削除、「全機器を再検査」は、再検査を予約して応答する（照合の完了は待たない）。
+進み具合はルールの check（idle / pending / running と済んだ台数）で返し、画面はそれを見て一覧を読み直す。
+?wait=true を付けると、検査が終わるまで（最長 compliance_jobs.WAIT_LIMIT 秒）待ってから応答する（API の利用者の互換用）。
+上限を超えたら、検査は続けたまま、check.state が running の状態で応答する（nginx の 60 秒の時間切れより前に）
+"""
 import json
 import uuid
 from datetime import UTC, datetime
@@ -20,6 +26,7 @@ from app.core.timeutil import utcnow
 from app.models.compliance import ComplianceException, ComplianceResult, ComplianceRule
 from app.models.device import Device
 from app.models.user import User
+from app.services import compliance_jobs
 from app.services.audit import Audit, get_audit
 from app.services.compliance import (
     MAX_PATTERN_LENGTH,
@@ -31,7 +38,6 @@ from app.services.compliance import (
     load_platforms,
     lock_result_writes,
     pattern_allowed,
-    run_checks,
     spec_of,
     validate_ignore_pattern,
     validate_spec,
@@ -79,6 +85,17 @@ class RuleIn(BaseModel):
         )
 
 
+class CheckOut(BaseModel):
+    """ルールの再検査の状態（app/services/compliance_jobs.py）"""
+    state: str  # idle（予約なし）/ pending（予約済み・まだ始まっていない）/ running（検査中）
+    done: int = 0  # 検査中: 済んだ機器の台数 / 全台数
+    total: int = 0
+    requested_at: datetime | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None  # 直前の検査が終わった時刻
+    error: str | None = None  # 直前の検査が失敗したときの理由
+
+
 class RuleOut(BaseModel):
     id: str
     name: str
@@ -101,6 +118,8 @@ class RuleOut(BaseModel):
     error_count: int = 0
     exempt_count: int = 0
     exception_count: int = 0  # 登録されている例外（期限切れを含む）
+    # 再検査の状態。作成・変更の直後は pending / running で、上の件数は検査が終わるまで以前の結果のまま
+    check: CheckOut = Field(default_factory=lambda: CheckOut(state="idle"))
 
 
 class RuleTest(BaseModel):
@@ -160,6 +179,11 @@ def _rule_out(r: ComplianceRule, counts: dict[str, dict[str, int]] | None = None
         updated_by=r.updated_by, updated_at=r.updated_at,
         pass_count=c.get("pass", 0), fail_count=c.get("fail", 0), error_count=c.get("error", 0),
         exempt_count=c.get("exempt", 0), exception_count=c.get("_exceptions", 0),
+        check=CheckOut(
+            state=r.check_state or compliance_jobs.IDLE, done=r.check_done or 0, total=r.check_total or 0,
+            requested_at=r.check_requested_at, started_at=r.check_started_at, finished_at=r.check_finished_at,
+            error=r.check_error,
+        ),
     )
 
 
@@ -218,12 +242,32 @@ async def _get_rule(db: AsyncSession, rule_id: str) -> ComplianceRule:
     return r
 
 
-async def _commit_or_409(db: AsyncSession) -> None:
+async def _flush_or_409(db: AsyncSession) -> None:
+    """同じ名前の確認だけ先に行う（予約と同じトランザクションで確定させるため、commit はまだしない）"""
     try:
-        await db.commit()
+        await db.flush()
     except IntegrityError as e:
         await db.rollback()
         raise HTTPException(status_code=409, detail="同じ名前のルールが既にあります") from e
+
+
+async def _schedule(db: AsyncSession, rule_ids: list[str], device_ids: list[str] | None, actor: str,
+                    wait: bool = False) -> dict | None:
+    """再検査を予約して commit し、この API のプロセスの実行役を起こす
+
+    wait が False なら照合の完了は待たない（None）。True なら最長 WAIT_LIMIT 秒待ち、分かれば結果の件数を返す
+    （時間切れ・件数が分からないまま終わったときは None。状態はルールの check で分かる）
+    """
+    token = await compliance_jobs.request_checks(db, rule_ids, device_ids, actor=actor)
+    await db.commit()
+    compliance_jobs.kick()
+    if not wait:
+        return None
+    return await compliance_jobs.wait_for(token, rule_ids, compliance_jobs.WAIT_LIMIT)
+
+
+# 互換用: true なら検査の完了まで（最長 WAIT_LIMIT 秒）待ってから応答する
+WaitParam = Annotated[bool, Query(description="true なら検査の完了まで（最長 50 秒）待って応答する（以前の動き）")]
 
 
 # ---------------------------------------------------------------- ルール
@@ -248,6 +292,7 @@ async def create_rule(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require(Perm.COMPLIANCE_WRITE)),
     audit: Audit = Depends(get_audit),
+    wait: WaitParam = False,
 ):
     await _check_rule(payload)
     r = ComplianceRule(id=str(uuid.uuid4()))
@@ -255,10 +300,9 @@ async def create_rule(
     db.add(r)
     audit("compliance.rule_create", target_type="compliance_rule", target_id=r.id, target_name=r.name,
           detail=_rule_detail(payload))
-    await _commit_or_409(db)
-    # 作成したルールで全機器を検査する
-    await run_checks(db, rule_ids=[r.id], actor=user.username)
-    await db.commit()
+    # 作成したルールで全機器を検査する（既定は予約して応答し、応答のあとに検査する）
+    await _flush_or_409(db)
+    await _schedule(db, [r.id], None, user.username, wait)
     await db.refresh(r)
     return _rule_out(r, await _rule_counts(db))
 
@@ -270,15 +314,27 @@ async def update_rule(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require(Perm.COMPLIANCE_WRITE)),
     audit: Audit = Depends(get_audit),
+    wait: WaitParam = False,
 ):
     await _check_rule(payload)
+    if not payload.enabled:
+        # 無効にするときは、結果をこのリクエストの中で消す（全機器の照合は要らない）。再検査・削除と同じロックを、
+        # ルールの行の書き換えより前に取る（ロックの順序を揃えてデッドロックを避ける）
+        await lock_result_writes(db)
     r = await _get_rule(db, rule_id)
     _apply(r, payload, user.username)
     audit("compliance.rule_update", target_type="compliance_rule", target_id=r.id, target_name=r.name,
           detail=_rule_detail(payload))
-    await _commit_or_409(db)
-    await run_checks(db, rule_ids=[r.id], actor=user.username)
-    await db.commit()
+    if not payload.enabled:
+        # 予約・実行中の検査は取り消す（実行中のものは、ルールの版が変わったので結果を書かない）
+        r.check_state, r.check_token, r.check_error = compliance_jobs.IDLE, None, None
+        r.check_finished_at = utcnow()
+        await _flush_or_409(db)
+        await db.execute(delete(ComplianceResult).where(ComplianceResult.rule_id == r.id))
+        await db.commit()
+    else:
+        await _flush_or_409(db)
+        await _schedule(db, [r.id], None, user.username, wait)
     await db.refresh(r)
     return _rule_out(r, await _rule_counts(db))
 
@@ -393,6 +449,7 @@ async def create_exception(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require(Perm.COMPLIANCE_WRITE)),
     audit: Audit = Depends(get_audit),
+    wait: WaitParam = False,
 ):
     if payload.ignore_pattern:
         try:
@@ -412,6 +469,9 @@ async def create_exception(
             status_code=422,
             detail="このルール（コンフィグ全体に必要な行）では箇所の除外は使えません。機器単位で除外してください",
         )
+    # 再検査の書き込み（run_checks）と同じロックを、書き込みの前に取る。検査は書き込みの前に例外を読み直し、
+    # 照合に使った例外と変わった組を書かない。その読み直しから commit までの間に例外が変わらないように
+    await lock_result_writes(db)
     e = ComplianceException(
         rule_id=rule.id, device_id=payload.device_id, ignore_pattern=payload.ignore_pattern,
         reason=payload.reason, expires_at=payload.expires_at, created_by=user.username,
@@ -421,9 +481,8 @@ async def create_exception(
           detail={"device": device.name if device else "全機器", "ignore_pattern": payload.ignore_pattern,
                   "reason": payload.reason,
                   "expires_at": payload.expires_at.isoformat() if payload.expires_at else None})
-    await db.commit()
-    await run_checks(db, device_ids=[device.id] if device else None, rule_ids=[rule.id], actor=user.username)
-    await db.commit()
+    await db.flush()
+    await _schedule(db, [rule.id], [device.id] if device else None, user.username, wait)
     await db.refresh(e)
     rules, devices = await _names(db)
     return _exception_out(e, rules, devices)
@@ -435,33 +494,54 @@ async def delete_exception(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require(Perm.COMPLIANCE_WRITE)),
     audit: Audit = Depends(get_audit),
+    wait: WaitParam = False,
 ):
     e = await db.get(ComplianceException, exception_id)
     if e is None:
         raise HTTPException(status_code=404, detail="例外が見つかりません")
     rule = await db.get(ComplianceRule, e.rule_id)
     device = await db.get(Device, e.device_id) if e.device_id else None
+    await lock_result_writes(db)  # 例外の登録と同じ（再検査の書き込みと直列にする）
     await db.delete(e)
     audit("compliance.exception_delete", target_type="compliance_rule", target_id=e.rule_id,
           target_name=rule.name if rule else None,
           detail={"device": device.name if device else "全機器", "ignore_pattern": e.ignore_pattern,
                   "reason": e.reason})
-    await db.commit()
     # 例外を外した状態で検査し直す
-    await run_checks(db, device_ids=[e.device_id] if e.device_id else None, rule_ids=[e.rule_id],
-                     actor=user.username)
-    await db.commit()
+    if rule is not None:
+        await _schedule(db, [e.rule_id], [e.device_id] if e.device_id else None, user.username, wait)
+    else:
+        await db.commit()
 
 
 # ---------------------------------------------------------------- 結果
 
 
 @router.post("/run", dependencies=[Depends(require(Perm.COMPLIANCE_WRITE))])
-async def run_all(db: AsyncSession = Depends(get_db), audit: Audit = Depends(get_audit)):
-    """全機器 × 全ルールを再検査する"""
-    result = await run_checks(db, actor=audit.user.username)
-    audit("compliance.run", detail=result)
-    await db.commit()
+async def run_all(db: AsyncSession = Depends(get_db), audit: Audit = Depends(get_audit), wait: WaitParam = False):
+    """全機器 × 全ルールを再検査する
+
+    応答は以前と同じキー（devices / rules / checked / new_violations / resolved）に、scheduled・finished・error を足したもの。
+    既定: 全ルールの再検査を予約して、すぐ応答する（checked / new_violations / resolved は null。finished は false）。
+    全ルールは 1 回の検査でまとめて照合する。進み具合は GET /rules の check で見る。
+    wait=true: 検査が終わるまで（最長 WAIT_LIMIT 秒）待ち、件数を入れて返す（finished は true）。
+    失敗したら error に理由を入れ、件数は null。
+    上限を超えたら、件数は null・finished は false のまま応答し、検査は続ける
+    """
+    rule_ids = list((await db.execute(select(ComplianceRule.id))).scalars())
+    devices = (await db.execute(select(func.count()).select_from(Device))).scalar_one()
+    result = {"scheduled": bool(rule_ids), "finished": False, "devices": devices, "rules": len(rule_ids),
+              "checked": None, "new_violations": None, "resolved": None, "error": None}
+    audit("compliance.run", detail={k: result[k] for k in ("devices", "rules")})
+    if not rule_ids:
+        await db.commit()
+        return {**result, "finished": True, "checked": 0, "new_violations": 0, "resolved": 0}
+    done = await _schedule(db, rule_ids, None, audit.user.username, wait)
+    if done is not None and done["error"]:
+        result.update(finished=True, error=done["error"])  # 保存されていないので件数は null のまま
+    elif done is not None:
+        result.update(finished=True, checked=done["checked"], new_violations=done["new_violations"],
+                      resolved=done["resolved"])
     return result
 
 

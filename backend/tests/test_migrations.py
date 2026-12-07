@@ -44,7 +44,7 @@ def test_legacy_db_is_stamped_and_upgraded(monkeypatch, with_users):
     migrate.run_migrations()  # 2回目は何もしない（冪等）
 
     con = sqlite3.connect(path)
-    assert con.execute("select version_num from alembic_version").fetchone()[0] == "0046_mail_verify"
+    assert con.execute("select version_num from alembic_version").fetchone()[0] == "0047_compliance_check_state"
     cols = [r[1] for r in con.execute("pragma table_info(devices)")]
     assert "jump_host_id" in cols and "private_key" in cols and "credential_profile_id" in cols
     # 既存の機器はプロファイルなし・ユーザー名はそのまま（今までどおり機器側の認証情報で接続する）
@@ -282,3 +282,24 @@ def test_0046_on_postgresql(monkeypatch):
         assert sorted(left) == ["mail_server"]
     finally:
         stop()
+
+
+def test_0047_compliance_check_state(monkeypatch):
+    """0047: コンプライアンスのルールに再検査の予約・進み具合の列を足す（既存のルールは idle・0 件）。downgrade で外す"""
+    from alembic import command
+
+    path = f"{TMP}/m0047.db"
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{path}")
+    cfg = migrate._alembic_config()
+    command.upgrade(cfg, "0046_mail_verify")
+    con = sqlite3.connect(path)
+    con.execute("insert into compliance_rules (id, name, platforms, match_type, expect, pattern, scope, severity,"
+                " enabled, created_at, updated_at) values ('r1', 'n', '[]', 'contains', 'present', 'x', 'config', 'low',"
+                " 1, '2026-01-01', '2026-01-01')")
+    con.commit()
+    command.upgrade(cfg, "0047_compliance_check_state")
+    assert con.execute("select check_state, check_done, check_total, check_token from compliance_rules").fetchall() == [
+        ("idle", 0, 0, None)]
+    command.downgrade(cfg, "0046_mail_verify")
+    assert not [c for (_, c, *_) in con.execute("pragma table_info(compliance_rules)") if c.startswith("check_")]
+    con.close()

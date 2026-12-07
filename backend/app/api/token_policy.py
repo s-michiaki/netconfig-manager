@@ -28,6 +28,8 @@ TOKEN_ALLOWED: frozenset[str] = frozenset({
     "GET /api/devices/collect-status",
     "GET /api/devices/platforms",
     "GET /api/devices/tags",
+    "POST /api/devices/tags/bulk",
+    "PATCH /api/devices/tags/{tag_id}",
     "GET /api/devices/{device_id}",
     "GET /api/devices/{device_id}/startup-diff",
     "DELETE /api/devices/{device_id}",

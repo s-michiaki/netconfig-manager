@@ -3,6 +3,7 @@ import uuid
 
 import pytest
 import regex_cases
+from compliance_wait import settle, wait_checks
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -96,8 +97,17 @@ def ctx():
             if cfg:
                 cs.save_config(d["id"], cfg, "test")
             devs[name] = d
-        yield {"c": c, "admin": admin, "op": login(c, "cmp-op", "password-1234"),
-               "view": login(c, "cmp-view", "password-1234"), "devs": devs}
+        before = {x["id"] for x in c.get("/api/compliance/rules", headers=admin).json()}
+        try:
+            yield {"c": c, "admin": admin, "op": login(c, "cmp-op", "password-1234"),
+                   "view": login(c, "cmp-view", "password-1234"), "devs": devs}
+        finally:
+            # 途中で失敗したテストが残したルールも消す（DB はテストのファイル間で共有される）。閉じる前に検査の終わりを待つ
+            settle(c)
+            for x in c.get("/api/compliance/rules", headers=admin).json():
+                if x["id"] not in before:
+                    c.delete(f"/api/compliance/rules/{x['id']}", headers=admin)
+            settle(c)
 
 
 def test_rule_crud_and_results(ctx):
@@ -108,7 +118,11 @@ def test_rule_crud_and_results(ctx):
     r = c.post("/api/compliance/rules", json=rule, headers=op)
     assert r.status_code == 201, r.text
     out = r.json()
-    # 作成と同時に全機器を検査: r1 違反 / r2 合格 / fw 対象外 / 未収集は結果なし
+    # 作成すると全機器の検査を予約して応答する（検査は応答のあと）
+    assert out["check"]["state"] in ("pending", "running") and out["check"]["requested_at"]
+    out = wait_checks(c, view, [out["id"]])[out["id"]]
+    assert out["check"]["state"] == "idle" and out["check"]["finished_at"] and out["check"]["error"] is None
+    # 全機器を検査: r1 違反 / r2 合格 / fw 対象外 / 未収集は結果なし
     # （他のテストで作った機器も検査されるため、件数は「以上」で確認する）
     assert out["fail_count"] >= 1 and out["pass_count"] >= 1
     res = c.get("/api/compliance/results", params={"rule_id": out["id"]}, headers=view).json()
@@ -119,10 +133,12 @@ def test_rule_crud_and_results(ctx):
     assert by[devs["cmp-r1"]["id"]]["commit_hash"]
     assert c.post("/api/compliance/rules", json=rule, headers=op).status_code == 409  # 同名
 
-    # 無効にすると結果が消える
+    # 無効にすると結果が消える（全機器の照合は要らないので、応答の時点で消えている）
     r = c.put(f"/api/compliance/rules/{out['id']}", json={**rule, "enabled": False}, headers=op).json()
-    assert r["fail_count"] == 0 and r["pass_count"] == 0
+    assert r["fail_count"] == 0 and r["pass_count"] == 0 and r["check"]["state"] == "idle"
+    assert c.get("/api/compliance/results", params={"rule_id": out["id"]}, headers=view).json() == []
     c.put(f"/api/compliance/rules/{out['id']}", json=rule, headers=op)
+    assert wait_checks(c, view, [out["id"]])[out["id"]]["fail_count"] >= 1
 
     # 不正な正規表現・セクション指定漏れ
     assert c.post("/api/compliance/rules", json={**rule, "name": "x", "pattern": "([bad"}, headers=op).status_code == 422
@@ -146,6 +162,7 @@ def test_section_rule_summary_and_topology(ctx):
             "pattern": r"^\s+description ", "scope": "section", "section_pattern": r"^interface GigabitEthernet",
             "severity": "low", "platforms": []}
     out = c.post("/api/compliance/rules", json=rule, headers=op).json()
+    wait_checks(c, op, [out["id"]])
     # PAN-OS（字下げなしの set 形式）は対象のセクションが無いので合格
     res = {x["device_id"]: x for x in c.get("/api/compliance/results", params={"rule_id": out["id"]},
                                              headers=op).json()}
@@ -163,9 +180,17 @@ def test_section_rule_summary_and_topology(ctx):
     st = c.post("/api/topology/device-status", json=[devs["cmp-r1"]["id"]], headers=ctx["view"]).json()
     assert st[devs["cmp-r1"]["id"]]["violations"] >= 1
 
-    # 再検査（全機器）と監査ログ
+    # 再検査（全機器）: 全ルールを予約してすぐ応答する。wait=true なら以前と同じく、終わってから件数を返す
     r = c.post("/api/compliance/run", headers=op)
-    assert r.status_code == 200 and r.json()["checked"] >= 3
+    assert r.status_code == 200 and r.json()["scheduled"] is True and r.json()["rules"] >= 1 and r.json()["devices"] >= 3
+    # 以前の応答のキーは残す（検査が終わっていないので件数は null）
+    assert r.json()["finished"] is False
+    assert {k: r.json()[k] for k in ("checked", "new_violations", "resolved")} == dict.fromkeys(
+        ("checked", "new_violations", "resolved"))
+    assert wait_checks(c, op, [out["id"]])[out["id"]]["check"]["state"] == "idle"
+    r = c.post("/api/compliance/run", params={"wait": "true"}, headers=op)
+    assert r.status_code == 200 and r.json()["finished"] is True and r.json()["checked"] >= 3
+    assert r.json()["new_violations"] == 0 and r.json()["resolved"] == 0 and r.json()["error"] is None
     acts = [x["action"] for x in c.get("/api/audit/logs", params={"action": "compliance."}, headers=admin).json()["items"]]
     assert "compliance.run" in acts and "compliance.rule_create" in acts
 
@@ -238,6 +263,7 @@ def test_rule_remediation_fields(ctx):
     # 項目を持たない（以前の）ルールの作り方も受け付ける
     legacy = {k: v for k, v in rule.items() if k not in ("remediation", "reference", "category")}
     assert c.put(f"/api/compliance/rules/{out['id']}", json=legacy, headers=op).json()["remediation"] is None
+    wait_checks(c, op, [out["id"]])
     assert c.delete(f"/api/compliance/rules/{out['id']}", headers=op).status_code == 204
 
 
@@ -296,16 +322,20 @@ def test_regex_timeout_does_not_block_api(ctx, monkeypatch):
 
 
 def test_recheck_does_not_block_api(ctx, monkeypatch):
-    """全機器の再検査（POST /run）の照合は別スレッドで行い、その間もほかのリクエストに応答する"""
+    """全機器の再検査（POST /run）は予約してすぐ応答し、照合は応答のあとに別スレッドで行う。その間もほかのリクエストに応答する
+
+    照合は止めておき（release を待つ）、時間を決め打ちせずに順番を確かめる（遅い環境でも不安定にならないように）
+    """
     import asyncio
     import threading
     import time
 
     import app.services.compliance as svc
     c, admin = ctx["c"], ctx["admin"]
-    c.post("/api/compliance/rules", json={"name": "slow-run", "match_type": "contains", "expect": "present",
-                                          "pattern": "hostname"}, headers=admin)
-    started, outside_loop = threading.Event(), []
+    rule = c.post("/api/compliance/rules", json={"name": "slow-run", "match_type": "contains", "expect": "present",
+                                                 "pattern": "hostname"}, headers=admin).json()
+    wait_checks(c, admin, [rule["id"]])
+    started, release, outside_loop = threading.Event(), threading.Event(), []
     orig = svc.evaluate
 
     def slow(*a, **kw):
@@ -315,20 +345,25 @@ def test_recheck_does_not_block_api(ctx, monkeypatch):
         except RuntimeError:
             outside_loop.append(True)
         started.set()
-        time.sleep(1.5)  # 照合に時間がかかる場合の代わり（ループ上で動くなら health も止まる）
+        release.wait(20)  # 照合に時間がかかる場合の代わり（ループ上で動くなら health も止まる）
         return orig(*a, **kw)
     monkeypatch.setattr(svc, "evaluate", slow)
-    out = {}
-    th = threading.Thread(target=lambda: out.setdefault("r", c.post("/api/compliance/run", headers=admin)))
-    th.start()
-    assert started.wait(10)
-    t0 = time.monotonic()
-    assert c.get("/api/health").status_code == 200
-    assert time.monotonic() - t0 < 1.0  # 照合の最中でも応答する
-    th.join(30)
-    assert "r" in out and out["r"].status_code == 200, out
-    assert out["r"].json()["checked"] >= 1
+    try:
+        r = c.post("/api/compliance/run", headers=admin)  # 照合が止まっていても応答が返る
+        assert r.status_code == 200 and r.json()["scheduled"] is True, r.text
+        assert started.wait(10)  # 応答のあとに照合が始まる
+        t0 = time.monotonic()
+        assert c.get("/api/health").status_code == 200
+        assert c.get("/api/devices/", headers=admin).status_code == 200
+        assert time.monotonic() - t0 < 1.0  # 照合の最中でも応答する
+        got = {x["id"]: x for x in c.get("/api/compliance/rules", headers=admin).json()}[rule["id"]]
+        assert got["check"]["state"] == "running" and got["check"]["total"] >= 1  # 検査中の印と全台数
+    finally:
+        release.set()
+    after = wait_checks(c, admin, [rule["id"]])[rule["id"]]
+    assert after["check"]["error"] is None and after["pass_count"] >= 1
     assert outside_loop and all(outside_loop)  # 照合はループのスレッドの外で動く
+    c.delete(f"/api/compliance/rules/{rule['id']}", headers=admin)
 
 
 def test_recheck_concurrency_limit(monkeypatch):
@@ -374,6 +409,7 @@ def test_concurrent_run_checks_keeps_results_unique(ctx):
     c, admin, devs = ctx["c"], ctx["admin"], ctx["devs"]
     rule = c.post("/api/compliance/rules", json={"name": f"conc-{uuid.uuid4().hex[:4]}", "match_type": "contains",
                                                  "expect": "present", "pattern": "hostname"}, headers=admin).json()
+    wait_checks(c, admin, [rule["id"]])
     dev_id = devs["cmp-r1"]["id"]
 
     async def one():
@@ -405,6 +441,7 @@ def test_run_checks_failure_keeps_previous_results(ctx, monkeypatch):
     c, admin, devs = ctx["c"], ctx["admin"], ctx["devs"]
     rule = c.post("/api/compliance/rules", json={"name": f"keep-{uuid.uuid4().hex[:4]}", "match_type": "contains",
                                                  "expect": "present", "pattern": "hostname"}, headers=admin).json()
+    wait_checks(c, admin, [rule["id"]])
     dev_id = devs["cmp-r1"]["id"]
 
     async def rows():
@@ -452,6 +489,7 @@ def mid_setup(ctx, monkeypatch):
         rule = {"name": f"mid-{tag}", "match_type": "contains", "expect": "present", "pattern": "hostname",
                 "platforms": ["cisco_ios"]}
         created = c.post("/api/compliance/rules", json=rule, headers=admin).json()
+        wait_checks(c, admin, [created["id"]])
         made.append((devs, created))
         return devs, rule, created
     yield setup
@@ -523,7 +561,10 @@ def test_run_checks_skips_rule_updated_during_check(ctx, mid_setup, monkeypatch)
         lambda: c.put(f"/api/compliance/rules/{rule['id']}", json={**body, "pattern": "no-such-line"}, headers=admin),
         monkeypatch)
     assert r["checked"] == 0
-    # 更新した側の再検査の結果（新しいパターンでの結果）が残っている
+    # 更新した側の再検査（応答のあとに走る）の結果（新しいパターンでの結果）が残っている
+    wait_checks(c, admin, [rule["id"]])
+    got = c.get("/api/compliance/results", params={"rule_id": rule["id"]}, headers=admin).json()
+    rows = {(x["device_id"], x["rule_id"]) for x in got if x["device_id"] in {d["id"] for d in devs}}
     assert rows == {(d["id"], rule["id"]) for d in devs}
     got = c.get("/api/compliance/results", params={"device_id": devs[0]["id"]}, headers=admin).json()
     assert [x["status"] for x in got if x["rule_id"] == rule["id"]] == ["fail"]
@@ -787,6 +828,7 @@ def test_exception_api(ctx):
     r1 = devs["cmp-r1"]["id"]
 
     def status_of(device_id):
+        wait_checks(c, view, [rule["id"]])  # 例外の登録・削除の再検査は応答のあとに走る
         res = c.get("/api/compliance/results", params={"rule_id": rule["id"], "device_id": device_id}, headers=view).json()
         return res[0]["status"] if res else None
 

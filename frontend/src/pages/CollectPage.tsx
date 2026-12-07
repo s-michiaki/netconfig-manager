@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { api, errorMessage } from "../api/client";
 import { usePlatforms } from "../platforms";
 import HelpLink from "../components/HelpLink";
+import TagSelector from "../components/TagSelector";
 
-interface Device { id: string; name: string; hostname: string; platform: string; is_active: boolean; group_id: string | null; group_name: string | null; }
+interface Device { id: string; name: string; hostname: string; platform: string; is_active: boolean; group_id: string | null; group_name: string | null; tags?: string[]; }
 interface Group { id: string; name: string; }
 const UNGROUPED = "__none__";
 
@@ -189,6 +190,7 @@ export default function CollectPage() {
               </select>
               <span className="topo-muted topo-small">{shown.filter((d) => selected.has(d.id)).length}台を選択中</span>
             </div>
+            <TagSelector devices={devices} selected={selected} disabled={running} onPick={(ids) => { setGroupFilter(""); setSelected(new Set(ids)); }} />
             <table className="data-table">
               <thead>
                 <tr>

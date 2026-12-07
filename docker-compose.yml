@@ -176,7 +176,9 @@ services:
       # 3 つのコンテナで共有するので :z（小文字。大文字の Z は 1 つのコンテナ専用のラベルになり、ほかから読めなくなる）
       - ./certs-outbound:/etc/netconfig/outbound:ro,z
     depends_on: *backend-depends
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    # 停止（podman は 10 秒で SIGKILL）: 処理中のリクエストを待つのは 3 秒まで（コンプライアンスの wait=true は最長 50 秒
+    # 待つため）。そのあとの後片付け（再検査の予約を戻す。最長 4 秒）が 10 秒以内に終わるように
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --timeout-graceful-shutdown 3 --reload
 
   worker:
     build:

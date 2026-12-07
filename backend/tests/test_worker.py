@@ -11,6 +11,7 @@ import fake_sshd
 import fakeredis
 import git
 import pytest
+from compliance_wait import wait_checks
 from conftest import TMP
 from fastapi.testclient import TestClient
 
@@ -112,6 +113,7 @@ def test_compliance_schedule(r):
     rule = c.post("/api/compliance/rules", json={"name": f"cs-rule-{uuid.uuid4().hex[:4]}", "match_type": "contains",
                                                  "expect": "absent", "pattern": "ip http server",
                                                  "platforms": ["cisco_ios"]}, headers=h).json()
+    wait_checks(c, h, [rule["id"]])  # ルールの作成の検査（応答のあとに走る）で違反にしておく
     # 種類の指定（不正な値は 422）と一覧への表示
     assert c.post("/api/schedules/", json={"name": "x", "cron_expression": "0 1 * * *", "kind": "bad"},
                   headers=h).status_code == 422

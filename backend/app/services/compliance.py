@@ -10,7 +10,9 @@
 検査のタイミング
 - 収集に成功したとき（その機器だけ）
 - ルールを作成・変更したとき、画面から「再検査」したとき（全機器）
+  API の応答は待たせない。予約だけして、応答のあとに検査する（app/services/compliance_jobs.py）
 結果は機器 × ルールごとに最新の1件だけを保存する
+（結果の検査の時刻 checked_at は、その検査を始めた時刻。後から始めた検査の結果を、先に始めた検査の結果で上書きしない）
 
 例外（承認済みの逸脱。ComplianceException）
 - 機器単位: その機器ではルールの違反を「除外（exempt）」として扱う（違反の件数に数えない）
@@ -34,13 +36,13 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import git
 import regex
-from sqlalchemy import delete, event, select
+from sqlalchemy import delete, event, select, tuple_
 from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
@@ -395,7 +397,7 @@ async def lock_result_writes(db: AsyncSession) -> None:
 
     同じ（機器, ルール）の再検査が同時に走ると、READ COMMITTED では互いの DELETE が見えず、
     2 本目の INSERT が一意制約（uq_compliance_results_device_rule）に当たるため。
-    直列にしても、照合した時点より新しい結果を古い結果で上書きすることはありうるが、次の再検査で直るので許容する。
+    この検査より後に始めた検査の結果は、run_checks が checked_at（検査を始めた時刻）を見て書き換えない。
     機器・ルールの削除（結果を消してから機器・ルールの行を消す）も、ほかの書き込みより前にこのロックを取る。
     run_checks は「機器・ルールの行に KEY SHARE → 結果を DELETE / INSERT」の順なので、
     同じロックで直列にしないと、ロックの順序が逆になってデッドロックや外部キー違反になるため。
@@ -417,6 +419,7 @@ async def run_checks(
     load_config: Callable[[str], tuple[str, str | None] | None] = latest_config,
     actor: str | None = None,
     ref: str | None = None,
+    progress: Callable[[int, int], Awaitable[None]] | None = None,
 ) -> dict:
     """指定した機器（省略時は全機器）× ルール（省略時は全ルール）を検査し、結果を置き換える
 
@@ -424,7 +427,20 @@ async def run_checks(
     照合を先に全部済ませてから、結果の書き換えを最後に短く行う（途中で例外・キャンセルになっても以前の結果が残る）。
     違反の発生（pass → fail、または初めての fail）と解消（fail → pass）はアクティビティログに記録する。
     違反の通知は commit が成功したあとに投入される（_enqueue_violation_notice。呼び出し側は commit するだけでよい）
+    progress: 機器を 1 台照合するごとに (済んだ台数, 全台数) で呼ぶ（再検査の進み具合の表示・生存の印。commit はしないこと）
+
+    同じ（機器, ルール）に、この検査より後に始めた検査の結果がすでに書かれていたら、その組は書き換えない。
+    結果の checked_at は「検査を始めた時刻」（ルール・例外・コンフィグを読むより前）。これで次の 2 つが成り立つ:
+    - 後から始めた検査は、始めた時刻までに保存された変更（コンフィグ・例外・ルール）をすべて見ている
+      （ルール・例外・コンフィグは、どれも始めた時刻より後に読む）
+    - コンフィグ・例外・ルールの変更のあとには、必ずその変更の後に始まる検査が走る（収集のあとの検査・例外や
+      ルールの保存の再検査・期限切れの例外の再検査）。その結果は、それより先に始めた検査（古いコンフィグや
+      古い例外を見ているかもしれない）に上書きされない
+    - 時刻はアプリの時計（utcnow）。API と worker が同じホストの時計を使う（同じホストのコンテナ）ことが前提
+    書き込みの前（ロックのあと）に例外を読み直し、照合に使った例外（有効なものの id と期限）から変わった組は
+    書かない・記録しない・通知しない（その組は例外を変えた側・期限切れの再検査が書く）
     """
+    now = utcnow()  # 検査を始めた時刻（結果の checked_at。ここより後にルール・例外・コンフィグを読む）
     dq = select(Device)
     if device_ids is not None:
         dq = dq.where(Device.id.in_(list(device_ids)))
@@ -439,33 +455,41 @@ async def run_checks(
     dev_ids = [d.id for d in devices]
     rule_id_list = [r.id for r in rules]
     specs = {r.id: spec_of(r) for r in rules if r.enabled}
-    now = utcnow()
     started_versions = {r.id: r.updated_at for r in rules}  # 照合を始めた時点のルールの版（途中の変更の検知用）
     # 有効な例外: (rule_id, device_id or None) → [ExceptionSpec]
+    # 照合に使う例外と、書き込みの前に比べるための (id, 期限) の集合は、同じ 1 回の SELECT から作る
+    # （別々に読むと、その間に登録・削除された例外を「照合に使った」と見なして、変化を見落とすため）
     exceptions: dict[tuple[str, str | None], list[ExceptionSpec]] = {}
+    started_sets: dict[tuple[str, str | None], set] = {}
     for e in (await db.execute(select(ComplianceException).where(
             ComplianceException.rule_id.in_(rule_id_list)))).scalars():
         if active_exception(e, now):
             exceptions.setdefault((e.rule_id, e.device_id), []).append(ExceptionSpec(e.reason, e.ignore_pattern))
+            started_sets.setdefault((e.rule_id, e.device_id), set()).add((e.id, e.expires_at))
+    exc_started = {k: frozenset(v) for k, v in started_sets.items()}  # 照合に使った例外（書き込みの前に比べる）
     # 1. コンフィグの読み込みと照合（この間は DB に書かない。以前の結果もそのまま残る）
     new_rows: list[tuple[Device, str, Evaluation, str | None]] = []
-    for d in devices:
+    if progress is not None:
+        await progress(0, len(devices))
+    for done, d in enumerate(devices, 1):
         targets = [(rid, s) for rid, s in specs.items() if applies_to(s, d.platform)]
-        if not targets:
-            continue
-        loaded = await asyncio.to_thread(load_config, d.id)  # Git の読み込みはスレッドで
-        if loaded is None:
-            continue  # 未収集の機器は結果を持たない
-        text_, commit = loaded
-        # 照合（正規表現の compile と全文への照合）は CPU を使うので、専用のスレッドで行う。渡すのは素の値だけ
-        jobs = [(s, exceptions.get((rid, None), []) + exceptions.get((rid, d.id), [])) for rid, s in targets]
-        evals = await _evaluate_in_thread(text_, jobs)
-        new_rows.extend((d, rid, ev, commit) for (rid, _), ev in zip(targets, evals, strict=True))
+        if targets:
+            loaded = await asyncio.to_thread(load_config, d.id)  # Git の読み込みはスレッドで
+            if loaded is not None:  # 未収集の機器は結果を持たない
+                text_, commit = loaded
+                # 照合（正規表現の compile と全文への照合）は CPU を使うので、専用のスレッドで行う。渡すのは素の値だけ
+                jobs = [(s, exceptions.get((rid, None), []) + exceptions.get((rid, d.id), [])) for rid, s in targets]
+                evals = await _evaluate_in_thread(text_, jobs)
+                new_rows.extend((d, rid, ev, commit) for (rid, _), ev in zip(targets, evals, strict=True))
+        if progress is not None:
+            await progress(done, len(devices))
     # 2. 書き込みは最後にまとめて短く行う（直列化 → 以前の結果を読む → DELETE → INSERT）
     await lock_result_writes(db)
     # 照合の間に消された機器・ルール、変更されたルールの分は書かない（外部キー違反と、古い内容での上書きを避ける）。
     # PostgreSQL では FOR KEY SHARE で行をロックし、このあと commit までの間に消されないようにする。
-    # 例外（ComplianceException）の変更は検知しない。その変更を保存した側の再検査が、新しい内容で書き直す
+    # 例外の追加・削除・期限切れで、照合に使った例外と変わった（ルール, 機器）の組も書かない・通知しない
+    # （その組は、例外を変えた側の再検査・期限切れの再検査が書く。書かないと、例外を登録した直後に、古い例外の内容で
+    # 「違反」と記録・通知してしまう）。例外の登録・削除もこのロックを先に取るので、ここで読んだあとに例外は変わらない
     dev_q = select(Device.id).where(Device.id.in_(dev_ids))
     rule_q = select(ComplianceRule.id, ComplianceRule.updated_at).where(ComplianceRule.id.in_(rule_id_list))
     if _is_postgres(db):
@@ -474,21 +498,35 @@ async def run_checks(
     live_rules = {rid for rid, ver in (await db.execute(rule_q)).all() if ver == started_versions.get(rid)}
     dev_ids = [i for i in dev_ids if i in live_devs]
     rule_id_list = [i for i in rule_id_list if i in live_rules]
-    new_rows = [x for x in new_rows if x[0].id in live_devs and x[1] in live_rules]
-    previous = {
-        (r.device_id, r.rule_id): r.status
-        for r in (await db.execute(select(ComplianceResult).where(
-            ComplianceResult.device_id.in_(dev_ids), ComplianceResult.rule_id.in_(rule_id_list)
-        ))).scalars()
-    }
-    await db.execute(
-        delete(ComplianceResult).where(
-            ComplianceResult.device_id.in_(dev_ids), ComplianceResult.rule_id.in_(rule_id_list)
-        )
+    exc_now = await _exception_versions(db, rule_id_list, utcnow())
+    exc_changed = {k for k in exc_started.keys() | exc_now.keys() if exc_started.get(k) != exc_now.get(k)}
+    new_rows = [x for x in new_rows if x[0].id in live_devs and x[1] in live_rules
+                and (x[1], None) not in exc_changed and (x[1], x[0].id) not in exc_changed]
+    previous: dict[tuple[str, str], str] = {}
+    newer: set[tuple[str, str]] = set()  # この検査より後に始めた検査の結果がある組（書き換えない）
+    for dev_id, rid, st, at in (await db.execute(
+            select(ComplianceResult.device_id, ComplianceResult.rule_id, ComplianceResult.status,
+                   ComplianceResult.checked_at).where(
+                ComplianceResult.device_id.in_(dev_ids), ComplianceResult.rule_id.in_(rule_id_list)))).all():
+        previous[(dev_id, rid)] = st
+        if at is not None and at > now:
+            newer.add((dev_id, rid))
+    # 例外が変わった組は、以前の結果も消さない（例外を変えた側の再検査が置き換える）
+    whole = {rid for rid, dev in exc_changed if dev is None}  # 全機器の例外が変わったルール
+    newer |= {(dev, rid) for rid, dev in exc_changed if dev is not None and dev in live_devs}
+    del_rules = [rid for rid in rule_id_list if rid not in whole]
+    dq = delete(ComplianceResult).where(
+        ComplianceResult.device_id.in_(dev_ids), ComplianceResult.rule_id.in_(del_rules)
     )
+    if newer:
+        dq = dq.where(tuple_(ComplianceResult.device_id, ComplianceResult.rule_id).not_in(sorted(newer)))
+    await db.execute(dq)
     checked = 0
     transitions: list[tuple] = []
     for d, rid, ev, commit in new_rows:
+        checked += 1
+        if (d.id, rid) in newer:
+            continue
         before = previous.get((d.id, rid))
         if ev.status == "fail" and before != "fail":
             transitions.append(("violation", d, rid, ev.details))
@@ -501,13 +539,24 @@ async def run_checks(
             detail=json.dumps(ev.details, ensure_ascii=False) if ev.details else None,
             commit_hash=commit, checked_at=now,
         ))
-        checked += 1
     rule_map = {r.id: r for r in rules if r.id in live_rules}
     _record_transitions(db, transitions, rule_map, actor, ref)
     await _enqueue_violation_notice(db, transitions, rule_map, ref)
     return {"devices": len(devices), "rules": len(rules), "checked": checked,
             "new_violations": sum(1 for t in transitions if t[0] == "violation"),
             "resolved": sum(1 for t in transitions if t[0] == "resolved")}
+
+
+async def _exception_versions(db: AsyncSession, rule_ids: list[str], at) -> dict[tuple[str, str | None], frozenset]:
+    """（ルール, 機器 or None）→ その時刻に有効な例外の (id, 期限) の集合。照合の始めと書き込みの前で比べる
+    （追加・削除・期限の変更に加えて、期限切れ（時刻が過ぎただけで行は変わらない）も「変わった」になる）"""
+    out: dict[tuple[str, str | None], set] = {}
+    for eid, rid, dev, exp in (await db.execute(
+            select(ComplianceException.id, ComplianceException.rule_id, ComplianceException.device_id,
+                   ComplianceException.expires_at).where(ComplianceException.rule_id.in_(rule_ids)))).all():
+        if exp is None or exp > at:
+            out.setdefault((rid, dev), set()).add((eid, exp))
+    return {k: frozenset(v) for k, v in out.items()}
 
 
 _PENDING_NOTICES = "compliance_pending_notices"  # Session.info のキー。commit が成功したあとに投入する通知

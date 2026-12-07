@@ -198,3 +198,109 @@ test("タグの入力: 確定できない入力が残っていると保存を止
     await cleanup(page);
   }
 });
+
+test("選んだ機器にタグをまとめて付ける・外す。上限を超えるときは何も変えずに機器名を出す", async ({ page }) => {
+  await login(page);
+  await cleanup(page);
+  try {
+    await seed(page, "a", { tags: [`${PREFIX}old`] });
+    await seed(page, "b", { tags: [`${PREFIX}old`] });
+    await seed(page, "full", { tags: Array.from({ length: 10 }, (_, i) => `${PREFIX}f${i}`) });
+    await page.reload();
+    await page.getByRole("tab", { name: "一覧" }).click();
+    await page.getByLabel("名前・IP・モデル・S/N・設置場所・担当").fill(PREFIX);
+    await page.getByRole("button", { name: "選択してグループ・タグを変更" }).click();
+    const bar = page.locator(".dev-selectbar");
+    // 選んでいないあいだは「付ける」を押せない
+    await bar.getByLabel("選んだ機器にタグを付ける").fill(`${PREFIX}new`);
+    await bar.getByLabel("選んだ機器にタグを付ける").press("Enter");
+    await expect(bar.getByRole("button", { name: "付ける" })).toBeDisabled();
+    // 候補の一覧は入力欄の下に開いたままで、下のカードに重なる。Esc で閉じてから機器を選ぶ
+    await bar.getByLabel("選んだ機器にタグを付ける").press("Escape");
+    // a・b・full を選んで付ける → full は 11 個になるので、何も変えずに機器名を出す
+    await page.locator(".device-card", { hasText: `${PREFIX}a` }).getByLabel(`${PREFIX}a を選択`).check();
+    await page.locator(".device-card", { hasText: `${PREFIX}b` }).getByLabel(`${PREFIX}b を選択`).check();
+    await page.locator(".device-card", { hasText: `${PREFIX}full` }).getByLabel(`${PREFIX}full を選択`).check();
+    await bar.getByRole("button", { name: "付ける" }).click();
+    await expect(bar.getByRole("alert")).toContainText(`${PREFIX}full`);
+    await expect(bar.getByRole("alert")).toContainText("何も変更していません");
+    // full を外して付ける
+    await page.locator(".device-card", { hasText: `${PREFIX}full` }).getByLabel(`${PREFIX}full を選択`).uncheck();
+    await bar.getByRole("button", { name: "付ける" }).click();
+    await expect(page.getByText(`2台にタグ「${PREFIX}new」を付けました`)).toBeVisible();
+    const cards = page.locator(".device-card", { hasText: PREFIX });
+    await expect(cards.filter({ hasText: `${PREFIX}a` }).locator(".tag-chip", { hasText: `${PREFIX}new` })).toBeVisible();
+    await expect(cards.filter({ hasText: `${PREFIX}full` }).locator(".tag-chip", { hasText: `${PREFIX}new` })).toHaveCount(0);
+    // 外す
+    await page.getByRole("button", { name: "選択してグループ・タグを変更" }).click();
+    await page.locator(".device-card", { hasText: `${PREFIX}a` }).getByLabel(`${PREFIX}a を選択`).check();
+    await bar.getByLabel("選んだ機器からタグを外す").fill(`${PREFIX}old`);
+    await bar.getByLabel("選んだ機器からタグを外す").press("Enter");
+    await bar.getByRole("button", { name: "外す", exact: true }).click();
+    await expect(page.getByText(`1台にタグ「${PREFIX}old」を外しました`)).toBeVisible();
+    await expect(cards.filter({ hasText: `${PREFIX}a` }).locator(".tag-chip", { hasText: `${PREFIX}old` })).toHaveCount(0);
+    await expect(cards.filter({ hasText: `${PREFIX}b` }).locator(".tag-chip", { hasText: `${PREFIX}old` })).toBeVisible();
+  } finally {
+    await cleanup(page);
+  }
+});
+
+test("タグの管理: 名前の変更と、同じとみなされるタグとの統合。閲覧者には出ない", async ({ page, browser }) => {
+  await login(page);
+  await cleanup(page);
+  try {
+    await seed(page, "a", { tags: [`${PREFIX}旧`, `${PREFIX}共通`] });
+    await seed(page, "b", { tags: [`${PREFIX}旧`] });
+    await page.reload();
+    await page.getByRole("button", { name: "タグの管理" }).click();
+    const dialog = page.getByRole("dialog", { name: "タグの管理" });
+    await expect(dialog.locator(".grp-row", { hasText: `${PREFIX}旧` })).toContainText("2台");
+    // 表記の変更
+    await dialog.getByRole("button", { name: `タグ「${PREFIX}旧」の名前を変更` }).click();
+    await dialog.getByLabel(`タグ「${PREFIX}旧」の新しい名前`).fill(`${PREFIX}新`);
+    await dialog.getByRole("button", { name: "変更", exact: true }).click();
+    await expect(dialog.getByRole("status")).toContainText(`「${PREFIX}旧」を「${PREFIX}新」に変更しました`);
+    // 統合（大文字小文字だけの違いで、既にあるタグとぶつかる）
+    await dialog.getByRole("button", { name: `タグ「${PREFIX}新」の名前を変更` }).click();
+    await dialog.getByLabel(`タグ「${PREFIX}新」の新しい名前`).fill(`${PREFIX}共通`.toUpperCase());
+    await dialog.getByRole("button", { name: "変更", exact: true }).click();
+    await expect(dialog.getByRole("status")).toContainText("統合しました");
+    await expect(dialog.locator(".grp-row", { hasText: `${PREFIX}共通` })).toContainText("2台");
+    await expect(dialog.locator(".grp-row", { hasText: `${PREFIX}新` })).toHaveCount(0);
+    await dialog.getByRole("button", { name: "閉じる" }).click();
+  } finally {
+    await cleanup(page);
+  }
+  // 閲覧者
+  const ctx = await browser.newContext();
+  const vp = await ctx.newPage();
+  await login(vp, USERS.viewer);
+  await expect(vp.getByRole("button", { name: "タグの管理" })).toHaveCount(0);
+  await expect(vp.getByRole("button", { name: "選択してグループ・タグを変更" })).toHaveCount(0);
+  await ctx.close();
+});
+
+test("コンフィグ収集・コマンド実行でタグで選ぶ（AND・OR）。選んだ台数が出る", async ({ page }) => {
+  await login(page);
+  await cleanup(page);
+  try {
+    await seed(page, "a", { tags: [`${PREFIX}x`, `${PREFIX}y`] });
+    await seed(page, "b", { tags: [`${PREFIX}x`] });
+    await seed(page, "c", { tags: [`${PREFIX}y`], is_active: false }); // 無効な機器は選ばない
+    for (const path of ["/collect", "/commands"]) {
+      await page.goto(path);
+      const pick = page.getByLabel("タグで選ぶ", { exact: true });
+      await pick.selectOption(`${PREFIX}x`);
+      await expect(page.getByRole("status").filter({ hasText: "該当 2 台" })).toBeVisible();
+      await pick.selectOption(`${PREFIX}y`);
+      await expect(page.getByRole("status").filter({ hasText: "該当 1 台" })).toBeVisible(); // 既定は AND
+      await page.getByLabel("タグの組み合わせ").selectOption("any");
+      await expect(page.getByRole("status").filter({ hasText: "該当 2 台" })).toBeVisible(); // OR（c は無効）
+      await expect(page.getByText("あとでタグを付けた機器は自動では入りません")).toBeVisible();
+      await expect(page.getByRole("row", { name: new RegExp(`${PREFIX}c`) }).getByRole("checkbox")).not.toBeChecked();
+      await expect(page.getByRole("row", { name: new RegExp(`${PREFIX}b`) }).getByRole("checkbox")).toBeChecked();
+    }
+  } finally {
+    await cleanup(page);
+  }
+});

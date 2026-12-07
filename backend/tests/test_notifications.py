@@ -8,6 +8,7 @@ from unittest import mock
 import fake_sshd
 import fakeredis
 import pytest
+from compliance_wait import settle, wait_checks
 from fastapi.testclient import TestClient
 
 from app import worker
@@ -293,6 +294,7 @@ def test_violation_and_failure_notifications(ctx, sent):
         rule = c.post("/api/compliance/rules", json={"name": f"HTTP禁止-{uid()}", "match_type": "contains",
                                                      "expect": "absent", "pattern": "ip http server", "severity": "high",
                                                      "platforms": ["cisco_ios"]}, headers=admin).json()
+        wait_checks(c, admin, [rule["id"]])  # 検査は応答のあとに走る（終わるまで、通知の投入を差し替えたまま待つ）
         assert v.call_count == 1
         flush(v)
     mine = [p for k, u, p in sent if u == hook]
@@ -307,9 +309,11 @@ def test_violation_and_failure_notifications(ctx, sent):
     cs.save_config(devs[0]["id"], "hostname X\n", "test")
     with mock.patch.object(worker.send_violation_notification, "delay") as v:
         c.post("/api/compliance/run", headers=admin)
+        wait_checks(c, admin, [rule["id"]])
         assert not v.called  # 解消は通知しない
         cs.save_config(devs[0]["id"], "hostname X\nip http server\n", "test")
         c.post("/api/compliance/run", headers=admin)
+        wait_checks(c, admin, [rule["id"]])
         flush(v)
     one = [p for k, u, p in sent if u == hook]
     assert len(one) == 1 and one[0]["embeds"][0]["title"] == f"コンプライアンス違反: {devs[0]['name']}"
@@ -1064,13 +1068,19 @@ def viol(ctx):
         rule = c.post("/api/compliance/rules", json={"name": f"HTTP禁止-{uid()}", "match_type": "contains", "expect": "absent",
                                                      "pattern": "ip http server", "severity": "high",
                                                      "platforms": ["arista_eos"]}, headers=admin).json()
+        wait_checks(c, admin, [rule["id"]])
         # 全台が合格 → 通知しない（共有の DB に、ほかのテストの機器・ルールが残っていても、このルールの通知は出ない）
         assert not [1 for c in dl.call_args_list for i in c.args[0] if any(r[0] == rule["name"] for r in i[1])]
         dl.reset_mock()
-        yield {"c": c, "admin": admin, "devs": devs, "rule": rule, "delay": dl, "user": u}
-    c.delete(f"/api/compliance/rules/{rule['id']}", headers=admin)
-    for d in devs:
-        c.delete(f"/api/devices/{d['id']}", headers=admin)
+        try:
+            yield {"c": c, "admin": admin, "devs": devs, "rule": rule, "delay": dl, "user": u}
+        finally:
+            # テストの中で予約した再検査が、差し替えを外したあとに通知を投入しないように（失敗しても後片付けはする）
+            settle(c)
+            c.delete(f"/api/compliance/rules/{rule['id']}", headers=admin)
+            for d in devs:
+                c.delete(f"/api/devices/{d['id']}", headers=admin)
+            settle(c)
     _drop_user(c, admin, u)
     c.put("/api/notifications/me", json={"mode": "inherit", "discord_webhook": ""}, headers=u["h"])
 
@@ -1263,7 +1273,9 @@ def _fail_commit_with_notice(monkeypatch):
 
 
 def test_api_paths_enqueue_after_commit_and_not_when_commit_fails(viol, monkeypatch):
-    """API の呼び出し元（全機器の再検査・ルールの変更・例外の登録と削除）: commit のあとに投入し、commit に失敗したら投入しない"""
+    """API の呼び出し元（全機器の再検査・ルールの変更・例外の登録と削除）を wait=true（検査の完了を待つ互換の動き）で呼ぶ場合:
+    commit のあとに投入し、commit に失敗したら投入しない。失敗は応答の error・check.error で分かる
+    （既定の、待たずに応答する動きは次のテスト）"""
     c, admin, dl = viol["c"], viol["admin"], viol["delay"]
     d1, d2 = viol["devs"]
     rule = viol["rule"]
@@ -1273,20 +1285,21 @@ def test_api_paths_enqueue_after_commit_and_not_when_commit_fails(viol, monkeypa
     # 1) POST /compliance/run が commit に失敗 → 通知なし（結果も保存されない）
     with monkeypatch.context() as m:
         _fail_commit_with_notice(m)
-        with pytest.raises(RuntimeError):
-            c.post("/api/compliance/run", headers=admin)
+        r = c.post("/api/compliance/run", params={"wait": "true"}, headers=admin)
+    assert r.status_code == 200 and r.json()["finished"] is True and "検査に失敗しました" in r.json()["error"]
+    assert r.json()["checked"] is None and r.json()["new_violations"] is None  # 保存されなかったので件数は無い
     assert not _mine(viol)
     res = c.get("/api/compliance/results", params={"rule_id": rule["id"]}, headers=admin).json()
     assert {x["status"] for x in res} == {"pass"}
 
     # 2) 成功すれば、リクエストの中の commit のあとに 1 件
-    assert c.post("/api/compliance/run", headers=admin).status_code == 200
+    assert c.post("/api/compliance/run", params={"wait": "true"}, headers=admin).status_code == 200
     assert _mine(viol) == _ids(d1, d2)  # 2 台とも、1 回ずつ
 
     # 3) ルールの変更（PUT）: 一度合格に戻してから、パターンを変えて再び違反にする
     for d in (d1, d2):
         cs.save_config(d["id"], HTTP_OFF, "test")
-    assert c.post("/api/compliance/run", headers=admin).status_code == 200
+    assert c.post("/api/compliance/run", params={"wait": "true"}, headers=admin).status_code == 200
     dl.reset_mock()
     for d in (d1, d2):
         cs.save_config(d["id"], HTTP_ON, "test")
@@ -1294,35 +1307,109 @@ def test_api_paths_enqueue_after_commit_and_not_when_commit_fails(viol, monkeypa
             "severity": "high", "platforms": ["arista_eos"], "description": "変更", "enabled": True}
     with monkeypatch.context() as m:
         _fail_commit_with_notice(m)
-        with pytest.raises(RuntimeError):
-            c.put(f"/api/compliance/rules/{rule['id']}", json=body, headers=admin)
+        r = c.put(f"/api/compliance/rules/{rule['id']}", json=body, params={"wait": "true"}, headers=admin)
+    assert r.status_code == 200 and "検査に失敗しました" in r.json()["check"]["error"]
     assert not _mine(viol)
-    r = c.put(f"/api/compliance/rules/{rule['id']}", json=body, headers=admin)
+    r = c.put(f"/api/compliance/rules/{rule['id']}", json=body, params={"wait": "true"}, headers=admin)
     assert r.status_code == 200, r.text
     assert _mine(viol) == _ids(d1, d2)
 
     # 4) 例外の削除: 除外が外れて違反に戻る → commit のあとに通知
-    ex = c.post("/api/compliance/exceptions", json={"rule_id": rule["id"], "device_id": d1["id"], "reason": "更改予定"},
+    ex = c.post("/api/compliance/exceptions", params={"wait": "true"}, json={"rule_id": rule["id"], "device_id": d1["id"], "reason": "更改予定"},
                 headers=admin)
     assert ex.status_code == 201, ex.text
     dl.reset_mock()
     with monkeypatch.context() as m:
         _fail_commit_with_notice(m)
-        with pytest.raises(RuntimeError):
-            c.delete(f"/api/compliance/exceptions/{ex.json()['id']}", headers=admin)
+        assert c.delete(f"/api/compliance/exceptions/{ex.json()['id']}", params={"wait": "true"},
+                        headers=admin).status_code == 204
     assert not _mine(viol)  # 例外の削除そのものは先に保存済み。再検査の保存に失敗したので、結果は「除外」のまま・通知なし
     res = c.get("/api/compliance/results", params={"rule_id": rule["id"], "device_id": d1["id"]}, headers=admin).json()
     assert [x["status"] for x in res] == ["exempt"]
     # 次の再検査で違反に戻り、そのとき初めて通知される（通知が失われたままにならない）
-    assert c.post("/api/compliance/run", headers=admin).status_code == 200
+    assert c.post("/api/compliance/run", params={"wait": "true"}, headers=admin).status_code == 200
     assert _mine(viol) == _ids(d1)
     dl.reset_mock()
     # 例外の登録（POST）は、除外になる → 通知なし
-    ex2 = c.post("/api/compliance/exceptions", json={"rule_id": rule["id"], "device_id": d1["id"], "reason": "更改予定"},
+    ex2 = c.post("/api/compliance/exceptions", params={"wait": "true"}, json={"rule_id": rule["id"], "device_id": d1["id"], "reason": "更改予定"},
                  headers=admin)
     assert ex2.status_code == 201 and not _mine(viol)
-    assert c.delete(f"/api/compliance/exceptions/{ex2.json()['id']}", headers=admin).status_code == 204
+    assert c.delete(f"/api/compliance/exceptions/{ex2.json()['id']}", params={"wait": "true"}, headers=admin).status_code == 204
     assert _mine(viol) == _ids(d1)  # 削除の再検査 → 違反に戻る → commit のあとに通知
+
+
+def test_background_recheck_enqueues_after_commit_and_not_when_commit_fails(viol, monkeypatch):
+    """既定（予約して応答し、応答のあとに検査する）の API の呼び出し元も、検査の commit のあとに 1 回だけ投入し、
+    commit に失敗したら投入しない。失敗しても応答は成功（予約は保存済み）で、理由がルールの check.error に残る"""
+    c, admin, dl = viol["c"], viol["admin"], viol["delay"]
+    d1, d2 = viol["devs"]
+    rule = viol["rule"]
+
+    def done():
+        return wait_checks(c, admin, [rule["id"]])[rule["id"]]["check"]
+
+    cs.save_config(d1["id"], HTTP_ON, "test")
+    cs.save_config(d2["id"], HTTP_ON, "test")
+    # 1) 全機器の再検査の commit に失敗 → 通知なし・結果は以前のまま・理由が残って idle に戻る
+    with monkeypatch.context() as m:
+        _fail_commit_with_notice(m)
+        assert c.post("/api/compliance/run", headers=admin).status_code == 200
+        chk = done()
+    assert chk["state"] == "idle" and "検査に失敗しました" in chk["error"]
+    assert not _mine(viol)
+    res = c.get("/api/compliance/results", params={"rule_id": rule["id"]}, headers=admin).json()
+    assert {x["status"] for x in res} == {"pass"}
+    # 2) 成功すれば 2 台とも 1 回ずつ。理由は消える
+    assert c.post("/api/compliance/run", headers=admin).status_code == 200
+    assert done()["error"] is None
+    assert _mine(viol) == _ids(d1, d2)
+
+    # 3) ルールの変更（PUT）: 一度合格に戻してから、パターンを変えて再び違反にする
+    for d in (d1, d2):
+        cs.save_config(d["id"], HTTP_OFF, "test")
+    assert c.post("/api/compliance/run", headers=admin).status_code == 200
+    done()
+    dl.reset_mock()
+    for d in (d1, d2):
+        cs.save_config(d["id"], HTTP_ON, "test")
+    body = {"name": rule["name"], "match_type": "contains", "expect": "absent", "pattern": "ip http server",
+            "severity": "high", "platforms": ["arista_eos"], "description": "変更-bg", "enabled": True}
+    with monkeypatch.context() as m:
+        _fail_commit_with_notice(m)
+        assert c.put(f"/api/compliance/rules/{rule['id']}", json=body, headers=admin).status_code == 200
+        assert done()["error"]
+    assert not _mine(viol)
+    r = c.put(f"/api/compliance/rules/{rule['id']}", json={**body, "description": "変更-bg2"}, headers=admin)
+    assert r.status_code == 200, r.text
+    assert done()["error"] is None
+    assert _mine(viol) == _ids(d1, d2)
+
+    # 4) 例外の削除: 検査の commit に失敗 → 結果は「除外」のまま・通知なし。次の再検査で違反に戻り、そのとき通知される
+    ex = c.post("/api/compliance/exceptions", json={"rule_id": rule["id"], "device_id": d1["id"], "reason": "更改予定"},
+                headers=admin)
+    assert ex.status_code == 201, ex.text
+    done()
+    dl.reset_mock()
+    with monkeypatch.context() as m:
+        _fail_commit_with_notice(m)
+        assert c.delete(f"/api/compliance/exceptions/{ex.json()['id']}", headers=admin).status_code == 204
+        done()
+    assert not _mine(viol)
+    res = c.get("/api/compliance/results", params={"rule_id": rule["id"], "device_id": d1["id"]}, headers=admin).json()
+    assert [x["status"] for x in res] == ["exempt"]
+    assert c.post("/api/compliance/run", headers=admin).status_code == 200
+    done()
+    assert _mine(viol) == _ids(d1)
+    dl.reset_mock()
+    # 例外の登録 → 除外になる → 通知なし。削除 → 違反に戻る → 1 回
+    ex2 = c.post("/api/compliance/exceptions", json={"rule_id": rule["id"], "device_id": d1["id"], "reason": "更改予定"},
+                 headers=admin)
+    assert ex2.status_code == 201
+    done()
+    assert not _mine(viol)
+    assert c.delete(f"/api/compliance/exceptions/{ex2.json()['id']}", headers=admin).status_code == 204
+    done()
+    assert _mine(viol) == _ids(d1)
 
 
 def test_worker_paths_enqueue_after_commit_and_recheck_expired(viol, monkeypatch):
@@ -1363,6 +1450,7 @@ def test_worker_paths_enqueue_after_commit_and_recheck_expired(viol, monkeypatch
     cs.save_config(d1["id"], HTTP_ON, "test")
     ex = c.post("/api/compliance/exceptions", json={"rule_id": rule["id"], "device_id": d1["id"], "reason": "更改予定"},
                 headers=admin).json()
+    wait_checks(c, admin, [rule["id"]])  # 登録の再検査（応答のあとに走る）を、下の直接の検査と重ねない
     assert not _mine(viol)  # 例外で除外 → 違反として通知しない
 
     async def expire():
@@ -1381,18 +1469,21 @@ def test_worker_paths_enqueue_after_commit_and_recheck_expired(viol, monkeypatch
             asyncio.run(recheck())
     assert not _mine(viol)  # 再検査の commit に失敗 → 通知なし
     c.delete(f"/api/compliance/exceptions/{ex['id']}", headers=admin)
+    wait_checks(c, admin, [rule["id"]])
 
     # 成功する場合（別の例外で）: ルールごとの commit のあとに 1 件
     _make_pass(viol)
     cs.save_config(d2["id"], HTTP_ON, "test")
     ex2 = c.post("/api/compliance/exceptions", json={"rule_id": rule["id"], "device_id": d2["id"], "reason": "更改予定"},
                  headers=admin).json()
+    wait_checks(c, admin, [rule["id"]])
     assert not _mine(viol)
     ex = ex2
     asyncio.run(expire())
     assert asyncio.run(recheck()) == 1
     assert _mine(viol) == _ids(d2)
     c.delete(f"/api/compliance/exceptions/{ex2['id']}", headers=admin)
+    wait_checks(c, admin, [rule["id"]])
 
 
 def test_on_vuln_setting_roundtrip_and_counts_as_content(ctx):

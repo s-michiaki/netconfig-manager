@@ -1,9 +1,10 @@
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Response, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import (
     AfterValidator,
@@ -353,18 +354,50 @@ async def _commit_or_409(db: AsyncSession) -> None:
         raise HTTPException(status_code=404, detail="Device not found") from e
 
 
+@dataclass
+class DeviceFilter:
+    """一覧・台帳 CSV の絞り込みの引数（すべて任意。無ければ全件）"""
+
+    tag: list[str]
+    tag_mode: str
+    location: str | None
+    owner: str | None
+
+
+def device_filter(
+    tag: list[str] = Query([], max_length=device_tags.MAX_TAGS_PER_INPUT,
+                           description="タグ（複数可。全角半角・大文字小文字は同一視）"),
+    tag_mode: Literal["all", "any"] = Query("all", description="all: すべてのタグを持つ（AND）、any: どれかを持つ（OR）"),
+    location: str | None = Query(None, max_length=200, description="設置場所の部分一致"),
+    owner: str | None = Query(None, max_length=200, description="担当の部分一致"),
+) -> DeviceFilter:
+    return DeviceFilter(tag, tag_mode, location, owner)
+
+
+def _filter_devices(devices: list[Device], refs: _Refs, f: DeviceFilter) -> list[Device]:
+    keys = list(dict.fromkeys(k for k in (device_tags.query_key(t) for t in f.tag) if k))
+    if not (keys or f.location or f.owner):
+        return devices
+    return [d for d in devices
+            if device_tags.match_tags(refs.tags.get(d.id, []), keys, f.tag_mode)
+            and device_tags.contains_text(d.location, f.location or "")
+            and device_tags.contains_text(d.owner, f.owner or "")]
+
+
 @router.get("/", response_model=list[DeviceResponse], dependencies=[Depends(require(Perm.DEVICE_READ))])
-async def list_devices(db: AsyncSession = Depends(get_db)):
+async def list_devices(f: DeviceFilter = Depends(device_filter), db: AsyncSession = Depends(get_db)):
+    """機器の一覧。tag（複数・既定は AND、tag_mode=any で OR）・location・owner（部分一致）で絞り込める"""
     result = await db.execute(select(Device).order_by(Device.name))
     refs = await _refs(db)
-    return [_to_response(d, refs) for d in result.scalars().all()]
+    return [_to_response(d, refs) for d in _filter_devices(list(result.scalars().all()), refs, f)]
 
 
 @router.get("/export", dependencies=[Depends(require(Perm.DEVICE_READ))])
-async def export_devices(db: AsyncSession = Depends(get_db), audit: Audit = Depends(get_audit)):
-    """機器台帳を CSV で出力する（認証情報は含めない。認証情報プロファイルは名前だけ出す）"""
-    devices = (await db.execute(select(Device).order_by(Device.name))).scalars().all()
+async def export_devices(f: DeviceFilter = Depends(device_filter), db: AsyncSession = Depends(get_db),
+                         audit: Audit = Depends(get_audit)):
+    """機器台帳を CSV で出力する（認証情報は含めない。認証情報プロファイルは名前だけ出す）。一覧と同じ絞り込みができる"""
     refs = await _refs(db)
+    devices = _filter_devices(list((await db.execute(select(Device).order_by(Device.name))).scalars().all()), refs, f)
     names, tag_map = refs.names, refs.tags
     audit("device.export", detail={"rows": len(devices)})
     await db.commit()
@@ -572,14 +605,89 @@ async def collect_status(db: AsyncSession = Depends(get_db)):
 
 
 class TagCount(BaseModel):
+    id: str
     name: str
     device_count: int
 
 
 @router.get("/tags", response_model=list[TagCount], dependencies=[Depends(require(Perm.DEVICE_READ))])
 async def list_tags(db: AsyncSession = Depends(get_db)):
-    """使われているタグと機器数（入力の候補用。名前順）"""
+    """使われているタグと機器数（入力の候補・タグの管理用。名前順）"""
     return await device_tags.tag_counts(db)
+
+
+class TagBulkRequest(BaseModel):
+    """複数の機器へのタグの付け外し（add を付け、remove を外す。どちらかは必須）"""
+
+    model_config = ConfigDict(extra="forbid")
+    device_ids: Annotated[list[str], Field(min_length=1, max_length=1000)]
+    add: Annotated[list[str], Field(max_length=device_tags.MAX_TAGS_PER_INPUT)] = []
+    remove: Annotated[list[Annotated[str, Field(max_length=100)]], Field(max_length=device_tags.MAX_TAGS_PER_INPUT)] = []
+
+    @model_validator(mode="after")
+    def _check(self):
+        self.add = device_tags.normalize_tags(self.add)
+        # 外すほうは、使えない文字などの検査をしない（今ある名前を指定できればよい）。1 つ 100 文字まで（上の型）
+        self.remove = list(dict.fromkeys(r for r in (re.sub(r"\s+", " ", t.strip()) for t in self.remove) if r))
+        if not self.add and not self.remove:
+            raise ValueError("付けるタグか外すタグを指定してください")
+        if {device_tags.tag_key(t) for t in self.add} & {device_tags.tag_key(t) for t in self.remove}:
+            raise ValueError("同じタグを付けると同時に外すことはできません")
+        return self
+
+
+@router.post("/tags/bulk", dependencies=[Depends(require(Perm.DEVICE_WRITE))])
+async def bulk_tags(payload: TagBulkRequest, db: AsyncSession = Depends(get_db), audit: Audit = Depends(get_audit)):
+    """選んだ機器にタグをまとめて付け外しする。上限を超える機器があれば、何も変えずに 422（どの機器かを返す）"""
+    await device_tags.lock_tag_writes(db)
+    try:
+        result = await device_tags.bulk_change_tags(db, payload.device_ids, payload.add, payload.remove)
+    except device_tags.BulkTagNotFound as e:
+        await db.rollback()
+        raise HTTPException(status_code=404, detail=f"存在しない機器があります（{len(e.missing)} 台）") from e
+    except device_tags.BulkTagLimitError as e:
+        await db.rollback()
+        raise HTTPException(status_code=422, detail={"message": str(e), "over_limit": e.over}) from e
+    except device_tags.TagLimitError as e:
+        await db.rollback()
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    names = result["device_names"]
+    audit("device.tags_bulk", target_type="device",
+          detail={"devices": result["devices"], "changed": result["changed"],
+                  "device_names": names[:10], **({"device_more": len(names) - 10} if len(names) > 10 else {}),
+                  **{k: v for k, v in (("add", payload.add), ("remove", result["removed"])) if v}})
+    await db.commit()
+    return {"devices": result["devices"], "changed": result["changed"]}
+
+
+class TagRename(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str
+
+    @field_validator("name", mode="after")
+    @classmethod
+    def _norm(cls, v: str) -> str:
+        tags = device_tags.normalize_tags([v])
+        if not tags:
+            raise ValueError("タグの名前を入力してください")
+        return tags[0]
+
+
+@router.patch("/tags/{tag_id}", dependencies=[Depends(require(Perm.DEVICE_WRITE))])
+async def rename_tag(tag_id: str, payload: TagRename, db: AsyncSession = Depends(get_db),
+                     audit: Audit = Depends(get_audit)):
+    """タグの名前（表記）を変える。同じとみなされる別のタグがあれば統合する（その表記が残る）"""
+    await device_tags.lock_tag_writes(db)
+    try:
+        result = await device_tags.rename_tag(db, tag_id, payload.name)
+    except device_tags.TagNotFound as e:
+        await db.rollback()
+        raise HTTPException(status_code=404, detail="タグが見つかりません") from e
+    audit("device.tag_rename", target_type="tag", target_id=result["id"], target_name=result["name"],
+          detail={"from": result["from"], "to": payload.name, "merged": result["merged"],
+                  "devices": result["device_count"]})
+    await db.commit()
+    return result
 
 
 @router.get("/platforms", response_model=list[PlatformInfo], dependencies=[Depends(require(Perm.DEVICE_READ))])

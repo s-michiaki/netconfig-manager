@@ -46,7 +46,7 @@ from app.core.database import AsyncSessionLocal, engine
 from app.core.migrate import run_migrations
 from app.core.permissions import Perm
 from app.models import Device
-from app.services import idle
+from app.services import compliance_jobs, idle
 from app.services import metrics as metrics_service
 from app.services import system as system_service
 from app.services.config_service import migrate_legacy_repo
@@ -130,16 +130,22 @@ async def lifespan(app: FastAPI):
         await auth.ensure_initial_admin(db)
     # worker・スケジューラーの停止などを検出して通知する（API のプロセスで動かす）
     watchdog = asyncio.create_task(system_service.watchdog_loop()) if settings.SYSTEM_WATCHDOG_ENABLED else None
+    # コンプライアンスの再検査: 前のプロセスが残した予約（停止のときに戻したもの・止まったもの）を拾う
+    compliance_jobs.kick()
     yield
     if watchdog:
         watchdog.cancel()
+    # 検査の途中なら止めて、取っていた予約を pending に戻す（次の起動・worker がすぐ拾える。DB を閉じる前に）。
+    # あわせて、ターミナルの切断後の後片付け（記録の終了時刻・監査ログ）を待つ。どちらも最長 SHUTDOWN_WAIT 秒で並べて待つ
+    # （uvicorn の --timeout-graceful-shutdown 3 秒と合わせて、podman の停止の猶予 10 秒に収める）
+    await asyncio.gather(compliance_jobs.shutdown(), terminal.wait_cleanup(compliance_jobs.SHUTDOWN_WAIT))
     await engine.dispose()
 
 
 app = FastAPI(
     title="NetConfig Manager API",
     description="ネットワーク機器のコンフィグ収集・世代管理システム",
-    version="1.74.0",
+    version="1.75.0",
     lifespan=lifespan,
     # Swagger UI・ReDoc（CDN のスクリプトを読む）は使わない。API の一覧は DOCS_ENABLED のときだけ、外部のスクリプトを
     # 使わない /docs と /openapi.json を出す（下の install_api_docs）。本番では python -m app.tools.api_list で見る

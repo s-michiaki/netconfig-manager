@@ -3,6 +3,8 @@
 - 規則の単体テスト: 機種ごとに伏せる例・伏せない例（SNMP コミュニティ・事前共有鍵・RADIUS / TACACS+ の鍵・
   BGP のパスワード・password を含むが値ではない行・コメント・説明）
 - 差分の行頭（+ / - / 空白）と @@ が保たれること、パスワードだけが変わった差分も伏せた形で残ること
+- 差分の行を、本文と同じ伏せ方（redact_diff_texts）にすること。行の対応が取れないときは行ごとに伏せる（安全側）こと
+- MikroTik の見出しの追跡（省略形・v7 の /a/b の形・行の中のコマンド・折り返しの続きの行）
 - API: 閲覧者・オペレーター・管理者・それぞれの閲覧だけの API トークンで、各経路の応答に元の値が含まれない／含まれること
 - 伏せる処理が失敗したときに本文が返らないこと、処理時間が暴走しないこと
 """
@@ -14,6 +16,7 @@ import zipfile
 from unittest import mock
 
 import pytest
+from compliance_wait import wait_checks
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, select
 
@@ -24,7 +27,15 @@ from app.models.activity import ActivityLog
 from app.models.device import Device
 from app.services import config_redact as cr
 from app.services import config_service as cs
-from app.services.config_redact import REDACTED, redact_detail, redact_diff, redact_line, redact_text, rules_for
+from app.services.config_redact import (
+    REDACTED,
+    redact_detail,
+    redact_diff,
+    redact_diff_texts,
+    redact_line,
+    redact_text,
+    rules_for,
+)
 
 SECRET = "ExamplePass123"
 
@@ -189,6 +200,24 @@ def test_keeps_other_secrets_and_non_values(platform, line):
     assert redact_line(line, platform) == line
 
 
+def test_rule_shortcuts_do_not_skip_matches():
+    """速さのための絞り込み（value の needs・rest の最初の語）が、規則の一致を落とさないこと"""
+    lines = [line for _, line, _ in REDACT_CASES] + [line.upper() for _, line, _ in REDACT_CASES]
+    for r in cr.RULES:
+        if r.kind == "value":
+            for line in lines:
+                if r.pattern.search(line):
+                    assert r.needs_re is not None and r.needs_re.search(line.lower()), (r.name, line)
+        else:
+            assert r.first, r.name  # 最初の語を読めない規則は常に当てる（遅くなるだけ）が、いまはすべて読める
+            for line in lines:
+                if r.pattern.match(line):
+                    assert cr._FIRST_TOKEN.match(line.lower()).group(1) in r.first, (r.name, line)
+    # 大文字の行も伏せる
+    for platform, line, _ in REDACT_CASES:
+        assert SECRET.upper() not in redact_line(line.upper(), platform), line
+
+
 def test_rules_per_platform():
     names = lambda p: {r.name for r in rules_for(p)}  # noqa: E731
     assert "secret" in names("cisco_xr") and "secret" not in names("juniper_junos") and "secret" not in names("cisco_ios")
@@ -297,6 +326,283 @@ def test_mikrotik_continuation_lines():
     out = redact_diff(diff, "mikrotik_routeros")
     assert SECRET[4:] not in out and SECRET[:4] not in out
     assert out.split("\n")[-2:] == ["+add name=z", "+    group=full"]
+
+
+MK = "mikrotik_routeros"
+
+
+@pytest.mark.parametrize(("text", "hidden", "shown"), [
+    # 省略形の見出し（/us は /user）・v7 の「/user/…」の形・/user group の下
+    (f"/us\nadd name=a password=U{SECRET}\n", [f"U{SECRET}"], []),
+    (f"/user/add name=a password=U{SECRET}\n", [f"U{SECRET}"], []),
+    (f"/ppp/secret\nadd name=a password=P{SECRET}\n/user/group\nadd name=g\n/user\nadd name=b password=U{SECRET}\n",
+     [f"U{SECRET}"], [f"P{SECRET}"]),
+    # set [ find … ] の形・コメントの行は直前の見出しの下
+    (f"/user\nset [ find name=admin ] password=U{SECRET}\n# password=C{SECRET}\n", [f"U{SECRET}", f"C{SECRET}"], []),
+    (f"/ppp secret\nset [ find name=a ] password=P{SECRET}\n# x\nadd name=b password=Q{SECRET}\n",
+     [], [f"P{SECRET}", f"Q{SECRET}"]),
+    # 見出しにコマンドが続く行のあとは、見出しが分からない（伏せる側）
+    (f"/ppp secret add name=a password=P{SECRET}\nadd name=b password=Q{SECRET}\n", [f"Q{SECRET}"], [f"P{SECRET}"]),
+    # スクリプトの中の /user … password= は、見出しが /user 以外でも伏せる
+    (f'/system script\nadd name=s source="/user set admin password=U{SECRET}"\n', [f"U{SECRET}"], []),
+    # 折り返しの続きの行が「/」で始まっても見出しにしない（/user の下のまま）
+    (f'/user\nadd comment="see \\\n    /ppp secret" name=a password=U{SECRET}\nadd name=b password=V{SECRET}\n',
+     [f"U{SECRET}", f"V{SECRET}"], []),
+    # 字下げした「/」の行（スクリプトの { } の中など）は見出しにしない。次の行からは分からない扱い（伏せる側）
+    (f"/ppp secret\n{{\n    /user\n    add name=a password=U{SECRET}\n}}\n", [f"U{SECRET}"], []),
+    # 値が折り返しの続きの行にだけある（/user の下は伏せ、/ppp secret の下は伏せない）
+    (f"/user\nadd name=a \\\n    password=U{SECRET}\n/ppp secret\nadd name=b \\\n    password=P{SECRET}\n",
+     [f"U{SECRET}"], [f"P{SECRET}"]),
+])
+def test_mikrotik_section_tracking(text, hidden, shown):
+    out = redact_text(text, MK)
+    assert out.count("\n") == text.count("\n")
+    for x in hidden:
+        assert x not in out, x
+    for x in shown:
+        assert x in out, x
+    # 1 行ずつ（文脈なし: コンプライアンスの違反箇所など）では、どの値も伏せる（行頭が「/」で、行そのものが
+    # /user 以外の見出しを含む行（/ppp secret add …）だけは別。字下げした折り返しの続きの行は伏せる）
+    for line in text.split("\n"):
+        if line.startswith("/"):
+            continue
+        for x in hidden + shown:
+            assert x not in redact_line(line, MK), line
+            assert x not in redact_detail(f"3行目: /ppp secret → {line}", MK), line
+
+
+def test_mikrotik_header_after_backslash_line():
+    """伏せていない行が「\\」で終わっても、次の字下げなしの「/」の行のあとを見出しの下として伏せない（分からない扱い）"""
+    text = "/ppp secret\nadd name=a comment=x\\\n/user\nadd name=admin password=ExamplePass18\n"
+    out = redact_text(text, MK)
+    assert "ExamplePass18" not in out and out.count("\n") == text.count("\n")
+    # 差分（本文と同じ伏せ方）でも同じ
+    new = text.replace("ExamplePass18", "ExamplePass19")
+    diff = cs.compare_texts(text, new, "a", "b")[0]
+    assert "ExamplePass1" not in redact_diff_texts(diff, text, new, MK)
+
+
+@pytest.mark.parametrize("text", [
+    f'/system script\nadd name=s source="/us set admin password=U{SECRET}"\n',
+    f'/system script\nadd name=s source=":log info x; \\\n    :put y; /user set admin password=U{SECRET}"\n',
+    f'/system script\nadd name=s source=":log info x; \\\n    password=U{SECRET}"\n',
+    f'/system scheduler\nadd name=t on-event="/us set admin password=U{SECRET}"\n',
+    f'/system/scheduler\nadd name=t on-event="/us/set admin password=U{SECRET}"\n',
+    f'/sys sch\nadd name=t on-event=":do {{ \\\n    /us set admin password=U{SECRET} }}"\n',
+    f'/tool netwatch\nadd host=192.0.2.1 down-script="/us set admin password=U{SECRET}"\n',
+    f'/ppp profile\nadd name=p on-up="/us set admin password=U{SECRET}"\n',
+    f'/ip dhcp-server\nadd name=d lease-script="/us set admin password=U{SECRET}"\n',
+    f'/ip dhcp-client\nadd interface=ether1 script="/us set admin password=U{SECRET}"\n',
+    f'/interface vrrp\nadd name=v on-master="/us set admin password=U{SECRET}"\n',
+    f'/ip hotspot user profile\nadd name=h on-login="/us set admin password=U{SECRET}"\n',
+    f'/ppp secret\nadd name=a password=P{SECRET} comment="/us"\n',  # 行の中の /us（省略形）
+])
+def test_mikrotik_script_sections_always_redact(text):
+    """値の中にコマンドを書ける見出し（/system script・/system scheduler など）の下は、password= を常に伏せる"""
+    out = redact_text(text, MK)
+    assert SECRET not in out and out.count("\n") == text.count("\n")
+    # 同じ本文の /ppp secret の下は今までどおり伏せない
+    keep = text + f"/ppp secret\nadd name=k password=K{SECRET[:5]}\n"
+    assert f"password=K{SECRET[:5]}" in redact_text(keep, MK)
+
+
+def _apply_all(line: str, rules) -> str:
+    """速さのための絞り込み（needs・first）を使わずに、規則の正規表現をすべて当てる（比べる基準）"""
+    for r in rules:
+        if r.kind == "value":
+            line = r.pattern.sub(lambda m: m.group(1) + REDACTED, line)
+    for r in rules:
+        if r.kind == "rest":
+            m = r.pattern.match(line)
+            if m:
+                return m.group(1) + REDACTED
+    return line
+
+
+@pytest.mark.parametrize(("platform", "line", "expected"), REDACT_CASES)
+def test_unicode_case_does_not_skip_rules(platform, line, expected):
+    """正規表現の大文字小文字の一致で英字と一致する文字（ſ・ı・İ・K）に変えた行でも、絞り込みあり・なしの結果が同じ"""
+    rules = rules_for(platform)
+    for v in (line.replace("s", "\u017f"), line.replace("i", "\u0131"), line.replace("I", "\u0130"),
+              line.replace("S", "\u017f").replace("k", "\u212a"), "uſername admin paſſword 7 X"):
+        ref = _apply_all(v, rules)
+        assert cr._apply(v, rules) == ref, v
+        if ref != v and not v.lstrip().startswith("/"):
+            assert redact_line(v, platform) != v, v  # 行の絞り込み（TRIGGERS）でも外れない
+    assert redact_line("uſername admin paſſword 7 X", "cisco_ios") == f"uſername admin paſſword {REDACTED}"
+
+
+def test_section_tracking_only_for_mikrotik():
+    """MikroTik 以外（機種が分からないときも）は見出しを追わず、password= をどこでも伏せる"""
+    text = f"/ppp secret\nadd name=a password=P{SECRET}\n"
+    for platform in (None, "unknown_os", "cisco_ios"):
+        assert f"P{SECRET}" not in redact_text(text, platform)
+    assert f"P{SECRET}" in redact_text(text, MK)
+
+
+# ---------------------------------------------------------------- 差分を本文と同じ伏せ方にする（redact_diff_texts）
+
+def _same_as_body(diff_out: str, old_red: str, new_red: str):
+    """差分の各行が、伏せた本文の対応する行と同じこと（@@ の範囲で行番号を追う）"""
+    old_l, new_l = old_red.splitlines(), new_red.splitlines()
+    o = n = 0
+    for line in diff_out.split("\n"):
+        if line.startswith("@@"):
+            m = cr._HUNK_RANGE.match(line)
+            a, b, c, d = int(m.group(2)), int(m.group(3) or 1), int(m.group(4)), int(m.group(5) or 1)
+            o, n = (a - 1 if b else a), (c - 1 if d else c)
+            assert line == m.group(1)  # 後ろの文脈は残さない
+        elif line[:1] == "-" and not line.startswith("--- "):
+            assert line[1:] == old_l[o], line
+            o += 1
+        elif line[:1] == "+" and not line.startswith("+++ "):
+            assert line[1:] == new_l[n], line
+            n += 1
+        elif line[:1] == " ":
+            assert line[1:] in (old_l[o], new_l[n]), line
+            o, n = o + 1, n + 1
+
+
+MK_OLD = (f"# 2026-01-01 by RouterOS 7.15\n/interface pppoe-client\nadd name=wan password=I{SECRET} user=isp\n"
+          f"/ppp secret\nadd name=ppp1 password=P{SECRET}1 service=pppoe\n"
+          f"/user\nadd group=full name=netops password=\"U{SECRET[:4]}\\\n    {SECRET[4:]}U\" comment=ops\n"
+          + "".join(f"add name=u{i} group=read\n" for i in range(8))
+          + "/system identity\nset name=rd-mk1\n")
+MK_NEW = MK_OLD.replace(f"P{SECRET}1", f"P{SECRET}2").replace(f"{SECRET[4:]}U\" comment=ops", f"{SECRET[4:]}U\" comment=ops2") \
+    .replace("set name=rd-mk1", "set name=rd-mk2")
+
+
+def test_diff_texts_same_as_body(tmp_path):
+    old_red, new_red = redact_text(MK_OLD, MK), redact_text(MK_NEW, MK)
+    for diff in (cs.compare_texts(MK_OLD, MK_NEW, "a", "b")[0], _git_diff(tmp_path, MK_OLD, MK_NEW)):
+        out = redact_diff_texts(diff, MK_OLD, MK_NEW, MK)
+        _same_as_body(out, old_red, new_red)
+        lines = out.split("\n")
+        # /ppp secret の下の password= は、本文と同じく伏せない（今までは差分では伏せていた）
+        assert f"-add name=ppp1 password=P{SECRET}1 service=pppoe" in lines
+        assert f"+add name=ppp1 password=P{SECRET}2 service=pppoe" in lines
+        # /user の下は伏せる。折り返しの続きの行がハンクの先頭（ハンクの中で最初の本文の行）に来ても伏せる
+        assert f"U{SECRET[:4]}" not in out and f"{SECRET[4:]}U" not in out
+        assert f"-    {REDACTED}" in lines and f"+    {REDACTED}" in lines
+
+
+def test_diff_texts_continuation_at_hunk_start():
+    """折り返しの続きの行だけが変わり、ハンクがその行から始まる（今までの行ごとの方法では伏せられなかった形）"""
+    head = "/user\n" + f'add name=a password="U{SECRET[:4]}\\\n'
+    old, new = head + f'    {SECRET[4:]}A"\n', head + f'    {SECRET[4:]}B"\n'
+    diff = "--- a\n+++ b\n@@ -3 +3 @@\n" + f'-    {SECRET[4:]}A"\n+    {SECRET[4:]}B"'
+    out = redact_diff_texts(diff, old, new, MK)
+    assert SECRET[4:] not in out
+    assert out.split("\n")[3:] == [f"-    {REDACTED}", f"+    {REDACTED}"]  # 変わったことは見える
+
+
+def test_diff_texts_password_only_change_and_hunk_context(tmp_path):
+    old = f"hostname x\nusername admin privilege 15 secret 9 $9${SECRET}A\n!\n!\n!\ninterface Gi1\n description a\n"
+    new = old.replace(f"{SECRET}A", f"{SECRET}B").replace(" description a", " description b")
+    diff = _git_diff(tmp_path, old, new)
+    out = redact_diff_texts(diff, old, new, "cisco_ios")
+    assert SECRET not in out
+    lines = out.split("\n")
+    assert f"-username admin privilege 15 secret {REDACTED}" in lines and f"+username admin privilege 15 secret {REDACTED}" in lines
+    assert all(x == cr._HUNK_RANGE.match(x).group(1) for x in lines if x.startswith("@@"))
+    # パスワードだけが変わった差分（伏せた行は同じでも、変更の行は残る）
+    only = old.replace(f"{SECRET}A", f"{SECRET}B")
+    out = redact_diff_texts(cs.compare_texts(old, only, "a", "b")[0], old, only, "cisco_ios")
+    assert f"-username admin privilege 15 secret {REDACTED}" in out.split("\n") and SECRET not in out
+
+
+@pytest.mark.parametrize("case", ["shifted", "other_text", "broken_range", "garbage", "extra_lines", "multi_file"])
+def test_diff_texts_mismatch_falls_back_to_line_by_line(case):
+    """行の対応が取れない入力でも、伏せていない行を返さない（行ごとの方法に戻る。/ppp secret の下も伏せる側）"""
+    old = f"/ppp secret\nadd name=a password=P{SECRET}A\n/user\nadd name=u password=U{SECRET}A\n"
+    new = old.replace("A\n", "B\n")
+    diff = cs.compare_texts(old, new, "a", "b")[0]
+    if case == "shifted":
+        diff = diff.replace("@@ -1,4 +1,4 @@", "@@ -2,4 +2,4 @@")
+    elif case == "other_text":
+        old = "x\n" + old
+    elif case == "broken_range":
+        diff = diff.replace("@@ -1,4 +1,4 @@", "@@ -1,x +1,4 @@")
+    elif case == "garbage":
+        diff += f"\nadd name=z password=Z{SECRET}"
+    elif case == "extra_lines":
+        diff += f"\n-add name=z password=Z{SECRET}"
+    elif case == "multi_file":
+        diff += f"\ndiff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-add password=Z{SECRET}\n+y"
+    out = redact_diff_texts(diff, old, new, MK)
+    assert SECRET not in out
+    assert out == redact_diff(diff, MK)
+
+
+def test_diff_texts_without_body_falls_back():
+    diff = f"--- a\n+++ b\n@@ -1 +1 @@\n-add name=a password=P{SECRET}\n+x"
+    for old, new in ((None, "x\n"), (f"add name=a password=P{SECRET}\n", None)):
+        assert redact_diff_texts(diff, old, new, MK) == redact_diff(diff, MK)
+    # 改行以外の区切り（\x0c・単独の \r など）を含む本文も、行ごとの方法に戻る
+    odd = f"/ppp secret\x0cadd name=a password=P{SECRET}\n"
+    assert redact_diff_texts(diff, odd, "x\n", MK) == redact_diff(diff, MK)
+
+
+def test_diff_texts_no_newline_first_generation_empty_crlf(tmp_path):
+    # 末尾に改行の無い本文（「\ No newline at end of file」）
+    old = f"hostname a\nenable secret 5 {SECRET}A"
+    new = f"hostname a\nenable secret 5 {SECRET}B\n"
+    diff = _git_diff(tmp_path / "1", old, new)
+    assert "\\ No newline at end of file" in diff
+    out = redact_diff_texts(diff, old, new, "cisco_ios")
+    assert SECRET not in out and "\\ No newline at end of file" in out
+    _same_as_body(out, redact_text(old, "cisco_ios"), redact_text(new, "cisco_ios"))
+    # 最初の世代（空の本文から）・空のファイルへ
+    for a, b in (("", new), (new, ""), ("", f"/user\nadd name=a password={SECRET}\n")):
+        for diff in (cs.compare_texts(a, b, "a", "b")[0], _git_diff(tmp_path / str(len(a) + len(b)), a, b)):
+            out = redact_diff_texts(diff, a, b, MK if "/user" in b else "cisco_ios")
+            assert SECRET not in out
+            assert "@@ -0,0 +1," in out or "@@ -1,2 +0,0 @@" in out
+    # CRLF の本文（git の差分の行末の \r）
+    crlf_old = f"/ppp secret\r\nadd name=a password=P{SECRET}\r\n/user\r\nadd name=u password=U{SECRET}A\r\n"
+    crlf_new = crlf_old.replace("A\r\n", "B\r\n")
+    import git  # noqa: F401 - _git_diff が使う
+    (tmp_path / "c").mkdir()
+    diff = _git_diff(tmp_path / "c", crlf_old, crlf_new)
+    out = redact_diff_texts(diff, crlf_old, crlf_new, MK)
+    assert f"U{SECRET}" not in out and f" add name=a password=P{SECRET}\r" in out.split("\n")  # 本文と同じ（伏せない）
+    assert out != redact_diff(diff, MK)  # 行の対応が取れている（行ごとの方法に戻っていない）
+
+
+def test_diff_texts_two_platforms():
+    """2 台の比較（機種が違う）。- は元の機種、+ は先の機種、共通の行はどちらかで伏せれば伏せる"""
+    a = f"/ppp secret\nadd name=a password=P{SECRET}\nhostname x\n"
+    b = f"add name=a password=P{SECRET}\nhostname y\nenable secret 5 {SECRET}\n"
+    for pa, pb in ((MK, "cisco_ios"), ("cisco_ios", MK)):
+        diff = cs.compare_texts(a, b, "A", "B")[0]
+        out = redact_diff_texts(diff, a, b, pa, pb)
+        # 共通の行「add name=a password=…」: MikroTik の /ppp secret の下では伏せないが、Cisco 側（または見出しの無い側）で伏せる
+        assert f" add name=a password={REDACTED}" in out.split("\n") and f"+enable secret {REDACTED}" in out.split("\n")
+        assert SECRET not in out
+    # 同じ機種でも、共通の行の文脈が古い側と新しい側で違うとき（/ppp secret → /user）は、伏せた側に倒す
+    a, b = f"/ppp secret\nadd name=a password=P{SECRET}\n", f"/user\nadd name=a password=P{SECRET}\n"
+    out = redact_diff_texts(cs.compare_texts(a, b, "A", "B")[0], a, b, MK)
+    assert f" add name=a password={REDACTED}" in out.split("\n") and SECRET not in out
+
+
+def test_diff_texts_failure_raises(monkeypatch):
+    monkeypatch.setattr(cr, "_apply", mock.Mock(side_effect=RuntimeError("boom")))
+    with pytest.raises(cr.RedactionError):
+        redact_diff_texts(f"@@ -1 +1 @@\n-enable secret 5 {SECRET}\n+x", f"enable secret 5 {SECRET}\n", "x\n", "cisco_ios")
+
+
+def test_diff_texts_50k_lines_is_fast():
+    """5 万行のコンフィグの差分（古い本文・新しい本文の全体を伏せる）が 1 秒以内"""
+    cisco = "\n".join(f"interface Gi1/0/{i}\n description user port {i}\n username u{i} password 7 {SECRET}"
+                       for i in range(17000)) + "\n"
+    mk = "/user\n" + "".join(f'add name=u{i} password={SECRET} group=full comment="user {i}"\n' for i in range(50000))
+    for platform, old in (("cisco_ios", cisco), (MK, mk)):
+        new = old.replace("u5 ", "u5x ", 1).replace("u49990 ", "u49990x ", 1)
+        diff = cs.compare_texts(old, new, "a", "b")[0]
+        t0 = time.monotonic()
+        out = redact_diff_texts(diff, old, new, platform)
+        assert time.monotonic() - t0 < 1.0, platform
+        assert SECRET not in out and out.count("\n") == diff.count("\n")
 
 
 def test_redact_diff_two_platforms():
@@ -490,6 +796,48 @@ def test_diff_and_compare(env, who):
         assert f"{SECRET}J" in cmp.json()["diff"] and "redacted" not in cmp.json()
 
 
+PPP_VAL = "PppShared77"  # /ppp secret の値（伏せない仕様。SECRET とは別の文字列にする）
+MK_API_V1 = (f"/ppp secret\nadd name=ppp1 password={PPP_VAL}A service=pppoe\n/user\n"
+             f'add group=full name=netops password="{SECRET[:4]}\\\n    {SECRET[4:]}" comment=ops\n'
+             + "".join(f"add name=u{i} group=read\n" for i in range(6)) + "/system identity\nset name=rd-mk1\n")
+MK_API_V2 = MK_API_V1.replace(f"{PPP_VAL}A", f"{PPP_VAL}B").replace(f'{SECRET[4:]}" comment=ops', f'{SECRET[4:]}" comment=ops2')
+
+
+@pytest.mark.parametrize("who", ["viewer", "viewer_tok", "operator"])
+def test_diff_and_compare_same_as_body_mikrotik(env, who):
+    """/diff・/compare の差分を、本文の表示と同じ伏せ方にする（MikroTik の /ppp secret は伏せず、/user は伏せる）"""
+    c = env["c"]
+    did = c.post("/api/devices/", json=dict(name="rd-mk1", hostname="192.0.2.64", platform="mikrotik_routeros", username="u",
+                                            password="p"), headers=env["admin0"]).json()["id"]
+    try:
+        h1 = cs.save_config(did, MK_API_V1, "test").commit_hash
+        h2 = cs.save_config(did, MK_API_V2, "test").commit_hash
+        r = c.get(f"/api/configs/{did}/diff", params={"from_hash": h1, "to_hash": h2}, headers=env[who])
+        assert r.status_code == 200, r.text
+        body = c.get(f"/api/configs/{did}/content/{h2}", headers=env[who]).text
+        cmp = c.get("/api/configs/compare", params={"device_a": did, "device_b": env["sw"], "hash_a": h1},
+                    headers=env[who])
+        assert cmp.status_code == 200, cmp.text
+        diff, cdiff = r.json()["diff"], cmp.json()["diff"]
+        if who == "operator":
+            assert SECRET[4:] in diff and f"{PPP_VAL}B" in diff and "redacted" not in r.json()
+            assert SECRET[4:] in cdiff and f"{SECRET}B" in cdiff
+            return
+        assert r.json()["redacted"] is True and cmp.json()["redacted"] is True
+        for text in (diff, cdiff, body):
+            assert SECRET not in text and SECRET[4:] not in text and SECRET[:4] not in text
+        lines = diff.split("\n")
+        # 本文と同じ: /ppp secret の値は見え、/user の折り返しの続きの行（ハンクの先頭）は伏せる
+        assert f"-add name=ppp1 password={PPP_VAL}A service=pppoe" in lines and f"+add name=ppp1 password={PPP_VAL}B service=pppoe" in lines
+        assert f"add name=ppp1 password={PPP_VAL}B service=pppoe" in body.split("\n")
+        assert f'-    {REDACTED}' in lines and f'+    {REDACTED}' in lines
+        assert all(not x.startswith("@@") or x.endswith("@@") for x in lines)  # @@ の後ろの文脈は返さない
+        assert f"-add name=ppp1 password={PPP_VAL}A service=pppoe" in cdiff.split("\n")
+        assert f"+enable secret {REDACTED}" in cdiff.split("\n")
+    finally:
+        c.delete(f"/api/devices/{did}", headers=env["admin0"])
+
+
 @pytest.mark.parametrize("who", ["viewer", "viewer_tok", "operator"])
 def test_diff_hunk_header_context(env, who):
     """git の差分の @@ の行に付く「ハンクより前の近い行」も伏せる"""
@@ -592,6 +940,7 @@ def violation(env):
                                               "expect": "absent", "pattern": r"^enable secret", "severity": "low"},
                headers=env["operator"])
     assert r.status_code == 201, r.text
+    wait_checks(c, env["operator"], [r.json()["id"]])  # 検査は応答のあとに走る
     yield r.json()["id"]
     c.delete(f"/api/compliance/rules/{r.json()['id']}", headers=env["operator"])
 

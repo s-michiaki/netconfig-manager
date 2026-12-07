@@ -27,7 +27,7 @@ from app.models.device import ConfigBaseline, Device, DeviceGroup
 from app.models.user import User
 from app.services import config_export, config_search
 from app.services.audit import Audit, get_audit
-from app.services.config_redact import REDACTED_HEADER, RedactionError, redact_diff, redact_text
+from app.services.config_redact import REDACTED_HEADER, RedactionError, redact_diff_texts, redact_text
 from app.services.config_service import (
     MAX_COMPARE_LINES,
     PLATFORMS,
@@ -96,7 +96,8 @@ async def compare_configs(
 ):
     """2 台の機器（または同じ機器）の世代どうしの差分を返す。世代を省略すると最新を使う
 
-    閲覧者には、本物の本文で作った差分の行を、それぞれの機器の機種の規則で伏せて返す（redacted: true）
+    閲覧者には、本物の本文で作った差分の行を、それぞれの本文を（機器の機種の規則で）伏せた行に差し替えて返す
+    （本文の表示と同じ伏せ方。redacted: true）
     """
     dev_a, ver_a = await _load_version(db, device_a, hash_a, "元")
     dev_b, ver_b = await _load_version(db, device_b, hash_b, "先")
@@ -106,7 +107,8 @@ async def compare_configs(
     )
     redact = not can_read_secrets(user)
     if redact:
-        diff = await redact_or_fail(redact_diff, diff, dev_a.platform, dev_b.platform)
+        diff = await redact_or_fail(redact_diff_texts, diff, ver_a["content"], ver_b["content"],
+                                    dev_a.platform, dev_b.platform)
     _mark(response, redact)
     res = {"diff": diff, "a": _side(dev_a, ver_a), "b": _side(dev_b, ver_b), "truncated": truncated}
     if not diff:
@@ -146,7 +148,10 @@ async def get_diff(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """2つのコミット間の差分をUnified Diff形式で返す（閲覧者には、本物の差分の行を伏せて返す。redacted: true）"""
+    """2つのコミット間の差分をUnified Diff形式で返す
+
+    閲覧者には、本物の差分の行を、2 つの世代の本文を伏せた行に差し替えて返す（本文の表示と同じ伏せ方。redacted: true）
+    """
     device = await _ensure_device(db, device_id)
     diff = await run_in_threadpool(get_config_diff, device_id, from_hash, to_hash)
     if diff is None:
@@ -157,7 +162,9 @@ async def get_diff(
     if not diff:
         return {"diff": "", "message": "変更なし", **extra}
     if redact:
-        diff = await redact_or_fail(redact_diff, diff, device.platform)
+        old, new = await run_in_threadpool(
+            lambda: (get_config_content(device_id, from_hash), get_config_content(device_id, to_hash)))
+        diff = await redact_or_fail(redact_diff_texts, diff, old, new, device.platform)
     return {"diff": diff, **extra}
 
 

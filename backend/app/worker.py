@@ -49,6 +49,7 @@ from app.services import api_tokens as api_tokens_svc
 from app.services import baseline as baseline_svc
 from app.services import (
     collect_state,
+    compliance_jobs,
     config_service,
     device_lock,
     failure_batch,
@@ -165,6 +166,11 @@ celery_app.conf.update(
         "recheck-expired-exceptions": {
             "task": "app.worker.recheck_expired_exceptions",
             "schedule": 300.0,
+        },
+        # コンプライアンスの再検査の予約のうち、backend・worker の停止で止まったものを拾い直す（services/compliance_jobs.py）
+        "resume-compliance-checks": {
+            "task": "app.worker.resume_compliance_checks",
+            "schedule": 60.0,
         },
         # モニタリング（無効のときはタスク側で何もしない）
         "monitor-poll-snmp": {
@@ -1074,6 +1080,20 @@ def recheck_expired_exceptions() -> int:
     n = _run_async(_recheck_expired_exceptions())
     if n:
         logger.info("期限切れの例外 %d 件を反映して再検査しました", n)
+    return n
+
+
+async def _resume_compliance_checks() -> int:
+    return await compliance_jobs.process(_sessionmaker(), stale_only=True)
+
+
+@celery_app.task
+def resume_compliance_checks() -> int:
+    """予約・実行中のまま生存の印が古くなった（backend・worker が途中で止まった）コンプライアンスの再検査を、
+    ここで検査し直す（1 分ごと。動いている検査・API がすぐ取る予約には手を出さない）"""
+    n = _run_async(_resume_compliance_checks())
+    if n:
+        logger.info("止まっていたコンプライアンスの再検査 %d 件を検査し直しました", n)
     return n
 
 

@@ -175,7 +175,9 @@ def test_tags_endpoint_and_permissions(ctx, px):
     d = make(ctx, f"{px}-p", tags=[f"{px}-t"])
     for role in ("viewer", "op", "admin"):  # 閲覧は機器の閲覧と同じ権限
         r = c.get("/api/devices/tags", headers=ctx[role])
-        assert r.status_code == 200 and {"name": f"{px}-t", "device_count": 1} in r.json()
+        assert r.status_code == 200
+        assert [(t["name"], t["device_count"]) for t in r.json() if t["name"] == f"{px}-t"] == [(f"{px}-t", 1)]
+        assert all(t["id"] for t in r.json())  # タグの管理（名前の変更）に使う id
     assert c.get("/api/devices/tags").status_code == 401
     # 作成・更新は今の機器の作成・更新と同じ（管理者のみ）。閲覧者・オペレーターは見るだけ
     for role in ("viewer", "op"):
