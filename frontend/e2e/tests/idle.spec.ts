@@ -169,7 +169,8 @@ test("サーバーが無操作で切ったとき（401）も、ログイン画�
 test("ほかの理由の 401 では、理由を出さない", async ({ page }) => {
   await login(page, USERS.op);
   await page.route("**/api/devices/", (route) => route.fulfill({ status: 401, json: { detail: "認証情報が無効です" } }));
-  await page.reload();
+  // 上のテストと同じ理由（読み込みの途中でログイン画面へ移るので、load 待ちは中断されうる）
+  await page.reload({ waitUntil: "commit" }).catch(() => undefined);
   await expect(page).toHaveURL(/\/login/);
   await expect(page.getByTestId("login-reason")).toHaveCount(0);
 });
