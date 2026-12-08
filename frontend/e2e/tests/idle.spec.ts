@@ -159,7 +159,9 @@ test("サーバーが無操作で切ったとき（401）も、ログイン画�
     headers: { "X-Logout-Reason": "idle_timeout", "WWW-Authenticate": "Bearer" },
     json: { detail: "操作が無い時間が続いたため、ログアウトしました" },
   }));
-  await page.reload();
+  // 読み込みの途中で 401 を受けてログイン画面へ移るので、reload の「load」待ちは中断されることがある
+  // （net::ERR_ABORTED。CI でまれに失敗していた）。応答が始まるところまでだけ待ち、中断は無視して URL で確かめる
+  await page.reload({ waitUntil: "commit" }).catch(() => undefined);
   await expect(page).toHaveURL(/\/login\?.*reason=idle/);
   await expect(page.getByTestId("login-reason")).toHaveText(REASON);
 });
