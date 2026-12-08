@@ -97,6 +97,7 @@ case "$name" in
         elif [[ "$*" == *State.Running* ]]; then
           if [ "$ct" = oldbackendct ] || [[ " ${FAKE_STOPPED_SERVICES:-} " == *" ${ct%ct} "* ]]; then echo false; else echo true; fi
         else echo "${FAKE_PODMAN_MOUNTS:-}"; fi ;;
+      network) [ "$2" = reload ] && echo "0123456789ab" ;;   # 失敗は FAKE_FAIL_ON="podman network reload"
       port) echo "${FAKE_PODMAN_PORT:-}" ;;
       image) [ "$2" = inspect ] && echo "2026-11-20T00:00:00Z" ;;
       exec) [[ "$*" == *selfcheck* ]] && exit "${FAKE_SELFCHECK_RC:-0}"
@@ -109,6 +110,13 @@ case "$name" in
       for v in config_repo ssh_data terminal_logs; do mkdir -p "$FAKE_VOLUME_ROOT/netconfig-manager_$v/_data"; done
     fi ;;
   curl) [ -n "${FAKE_CURL_FAIL:-}" ] && exit 22; echo '{"status":"ok"}' ;;
+  firewall-cmd)
+    # FAKE_FW_ALLOWED: 許可済みの印を空白区切りで（run|perm:service|port:値）。既定は未許可
+    mode=run; [ "$1" = --permanent ] && { mode=perm; shift; }
+    case "$1" in
+      --query-service=*) [[ " ${FAKE_FW_ALLOWED:-} " == *" $mode:service:${1#*=} "* ]]; exit $? ;;
+      --query-port=*) [[ " ${FAKE_FW_ALLOWED:-} " == *" $mode:port:${1#*=} "* ]]; exit $? ;;
+    esac ;;
   ufw) [ "$1" = status ] && cat "${FAKE_UFW_STATUS:-/dev/null}" ;;
   systemctl)
     case "$1" in
@@ -485,6 +493,38 @@ def test_first_install_firewall_and_autostart_by_os(box):
         assert "unless-stopped" in (box.dropin / "10-netconfig-manager.conf").read_text()
         assert box.index("systemctl daemon-reload") < box.index("systemctl enable --now podman-restart.service")
     assert "systemctl enable --now podman-restart.service" in calls
+
+
+def test_first_install_reloads_podman_network_after_firewalld_reload_before_recreate(alma):
+    """firewalld を再読み込みしたら、podman network reload --all を呼び、そのあとにコンテナを作り直す"""
+    alma.preinstall(*BASE_PKGS)
+    r = alma.run(stdin="\n" * 8, FAKE_FIREWALLD_RC="0")
+    assert r.returncode == 0, r.stdout + r.stderr
+    reload_fw = alma.index("sudo firewall-cmd --reload")
+    net = alma.index("sudo podman network reload --all")
+    up = alma.index("podman-compose -f docker-compose.prod.yml up -d --force-recreate")
+    assert 0 <= reload_fw < net < up
+    assert_safe(alma)
+
+
+def test_update_with_ports_already_open_does_not_reload_firewalld(alma):
+    """更新で、80・443 がすでに開いていれば、再読み込みも podman network reload もしない（同じサーバーのコンテナを止めない）"""
+    all_installed(alma)
+    alma.env_file()
+    allowed = "run:service:http perm:service:http run:service:https perm:service:https"
+    r = alma.run(FAKE_FIREWALLD_RC="0", FAKE_FW_ALLOWED=allowed)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "already open in firewalld (not reloaded)" in r.stdout
+    assert not [c for c in alma.calls() if "--reload" in c or "firewall-cmd --permanent --add" in c or "network reload" in c]
+    assert alma.index("podman-compose -f docker-compose.prod.yml up -d --force-recreate") >= 0
+
+
+def test_setup_continues_when_podman_network_reload_fails(alma):
+    alma.preinstall(*BASE_PKGS)
+    r = alma.run(stdin="\n" * 8, FAKE_FIREWALLD_RC="0", FAKE_FAIL_ON="podman network reload")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "[WARN] コンテナのネットワークの設定を入れ直せませんでした" in r.stdout
+    assert alma.index("podman-compose -f docker-compose.prod.yml up -d --force-recreate") > alma.index("sudo podman network reload --all")
 
 
 def test_first_install_custom_ports_and_answers(box):
@@ -1050,6 +1090,27 @@ def test_import_cert_normal_run_commands_are_only_the_backup_beyond_before(alma_
     backup_calls = [c for c in calls if "netconfig-manager-backup" in c or "rootbackup" in c]
     # 控え（mkdir・chmod・install）と、古い控えの一覧（find。10 個以下なので消すものは無い）だけ
     assert [c.split()[1] for c in backup_calls if c.startswith("sudo")] == ["mkdir", "chmod", "install", "find"]
+
+
+def test_import_cert_reloads_podman_network_after_firewalld_reload_before_restart(alma_import):
+    """HTTPS ポートが未許可なら、firewalld の再読み込みのあとに podman network reload --all を呼び、そのあとで frontend を作り直す。
+    すでに開いていれば、どちらもしない"""
+    b = alma_import
+    b.env_file(HTTPS_ENV)
+    r = run_import(b, FAKE_FIREWALLD_RC="0", FAKE_PODMAN_MOUNTS="/etc/nginx/certs ", FAKE_PODMAN_PORT="443/tcp -> 0.0.0.0:443")
+    assert r.returncode == 0, r.stdout + r.stderr
+    calls = b.calls()
+    fw = calls.index("sudo firewall-cmd --reload")
+    net = calls.index("sudo podman network reload --all")
+    restart = calls.index("sudo podman restart ncm_frontend_1")
+    assert fw < net < restart
+    b.log.write_text("")
+    r = run_import(b, FAKE_FIREWALLD_RC="0", FAKE_FW_ALLOWED="run:service:https perm:service:https",
+                   FAKE_PODMAN_MOUNTS="/etc/nginx/certs ", FAKE_PODMAN_PORT="443/tcp -> 0.0.0.0:443")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "already open in firewalld (not reloaded)" in r.stdout
+    assert not [c for c in b.calls() if "--reload" in c or "network reload" in c]
+    assert "sudo podman restart ncm_frontend_1" in b.calls()
 
 
 @pytest.mark.parametrize("name", ["HTTP_PORT", "HTTPS_PORT", "PUBLIC_URL"])

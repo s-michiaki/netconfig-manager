@@ -30,6 +30,14 @@ case "$name" in
   curl) echo 200 ;;
   ufw) [ "$1" = status ] && cat "${FAKE_UFW_STATUS:-/dev/null}" ;;
   aa-status) echo "apparmor module is loaded." ;;
+  firewall-cmd)
+    # FAKE_FW_ALLOWED: 許可済みの印を空白区切りで（run|perm:service|port:値。例 run:service:http perm:port:8080/tcp）。既定は未許可
+    mode=run; [ "$1" = --permanent ] && { mode=perm; shift; }
+    case "$1" in
+      --query-service=*) [[ " ${FAKE_FW_ALLOWED:-} " == *" $mode:service:${1#*=} "* ]]; exit $? ;;
+      --query-port=*) [[ " ${FAKE_FW_ALLOWED:-} " == *" $mode:port:${1#*=} "* ]]; exit $? ;;
+    esac ;;
+  podman) [ "$1 $2" = "network reload" ] && { echo "0123456789ab"; exit "${FAKE_PODMAN_RELOAD_RC:-0}"; } ;;
   systemctl)
     case "$1" in
       is-active) exit "${FAKE_FIREWALLD_RC:-3}" ;;  # 0 = firewalld が動いている
@@ -44,7 +52,7 @@ SUDO_STUB = r"""#!/bin/bash
 while [[ "${1:-}" == -* ]]; do case "$1" in -u) shift 2 ;; *) shift ;; esac; done
 exec "$@"
 """
-COMMANDS = ["dnf", "apt-get", "apt", "rpm", "dpkg", "ufw", "firewall-cmd", "systemctl", "curl", "aa-status"]
+COMMANDS = ["dnf", "apt-get", "apt", "rpm", "dpkg", "ufw", "firewall-cmd", "systemctl", "curl", "aa-status", "podman"]
 PROXY_ENV = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY",
              "GIT_SSL_CAINFO", "OUTBOUND_CA_FILE", "NCM_OS_CA_BUNDLE")
 
@@ -227,6 +235,98 @@ def test_firewall_on_almalinux_non_default_ports_and_stopped(box):
     r = sh(box, box.release(ALMA), "ncm_firewall_open 80 443", FAKE_FIREWALLD_RC="3")
     assert "firewalld is not running, skipping" in r.stdout
     assert not [c for c in box.calls() if "firewall-cmd" in c]
+
+
+ALL_OPEN = "run:service:http perm:service:http run:service:https perm:service:https"
+RELOAD = "podman network reload --all"
+
+
+def test_firewall_not_open_adds_reloads_then_reloads_podman_network(box):
+    """未許可: 追加 → firewalld の再読み込み → podman network reload --all の順（再読み込みで消える規則を入れ直す）"""
+    r = sh(box, box.release(ALMA), "ncm_firewall_open 80 443", FAKE_FIREWALLD_RC="0")
+    assert r.returncode == 0, r.stderr
+    calls = box.calls()
+    assert calls.index("firewall-cmd --permanent --add-service=https") < calls.index("firewall-cmd --reload") < calls.index(RELOAD)
+    assert calls.count(RELOAD) == 1
+    assert "コンテナのネットワークの設定を入れ直しました" in r.stdout
+    assert "0123456789ab" not in r.stdout  # コンテナの ID の列は出さない
+
+
+def test_firewall_all_open_does_nothing_and_does_not_reload(box):
+    r = sh(box, box.release(ALMA), "ncm_firewall_open 80 443", FAKE_FIREWALLD_RC="0", FAKE_FW_ALLOWED=ALL_OPEN)
+    assert r.returncode == 0, r.stderr
+    assert "Port 80/tcp, 443/tcp already open in firewalld (not reloaded)" in r.stdout
+    calls = box.calls()
+    assert not [c for c in calls if c.startswith("firewall-cmd --permanent --add") or "--reload" in c or c.startswith("podman")]
+    # 実行中と永続の両方を、追加のときと同じ単位で確かめる
+    for q in ("firewall-cmd --query-service=http", "firewall-cmd --permanent --query-service=http",
+              "firewall-cmd --query-service=https", "firewall-cmd --permanent --query-service=https"):
+        assert q in calls
+
+
+def test_firewall_all_open_with_non_default_ports(box):
+    allowed = "run:port:8080/tcp perm:port:8080/tcp run:port:8443/tcp perm:port:8443/tcp"
+    r = sh(box, box.release(ALMA), "ncm_firewall_open 8080 8443", FAKE_FIREWALLD_RC="0", FAKE_FW_ALLOWED=allowed)
+    assert "already open in firewalld (not reloaded)" in r.stdout
+    assert not [c for c in box.calls() if "--add" in c or "--reload" in c or c.startswith("podman")]
+
+
+@pytest.mark.parametrize("allowed", [
+    "perm:service:http perm:service:https",                                  # 永続だけ
+    "run:service:http run:service:https",                                    # 実行中だけ
+    "run:service:http perm:service:http run:service:https",                  # 一部のポートの永続が無い
+    "run:service:http perm:service:http",                                    # 443 が無い
+])
+def test_firewall_partly_open_adds_and_reloads(box, allowed):
+    r = sh(box, box.release(ALMA), "ncm_firewall_open 80 443", FAKE_FIREWALLD_RC="0", FAKE_FW_ALLOWED=allowed)
+    assert r.returncode == 0, r.stderr
+    calls = box.calls()
+    assert "firewall-cmd --permanent --add-service=http" in calls and "firewall-cmd --reload" in calls
+    assert calls.index("firewall-cmd --reload") < calls.index(RELOAD)
+    assert "opened in firewalld" in r.stdout and "already open" not in r.stdout
+
+
+def test_firewall_80_443_open_as_ports_counts_as_open(box):
+    allowed = "run:port:80/tcp perm:port:80/tcp run:port:443/tcp perm:port:443/tcp"
+    r = sh(box, box.release(ALMA), "ncm_firewall_open 80 443", FAKE_FIREWALLD_RC="0", FAKE_FW_ALLOWED=allowed)
+    assert "already open in firewalld (not reloaded)" in r.stdout
+    assert not [c for c in box.calls() if "--add" in c or "--reload" in c or c.startswith("podman")]
+
+
+def test_firewall_mixed_service_and_port_counts_as_open(box):
+    """実行中は service・永続は port のように、混ざっていても、各設定で service か port のどちらかで許可されていればよい"""
+    allowed = "run:service:http perm:port:80/tcp run:port:443/tcp perm:service:https"
+    r = sh(box, box.release(ALMA), "ncm_firewall_open 80 443", FAKE_FIREWALLD_RC="0", FAKE_FW_ALLOWED=allowed)
+    assert "already open in firewalld (not reloaded)" in r.stdout
+
+
+def test_firewall_podman_reload_failure_warns_and_continues(box):
+    r = sh(box, box.release(ALMA), "ncm_firewall_open 80 443; echo AFTER", FAKE_FIREWALLD_RC="0", FAKE_PODMAN_RELOAD_RC="1")
+    assert r.returncode == 0, r.stderr
+    assert RELOAD in box.calls()
+    assert "[WARN] コンテナのネットワークの設定を入れ直せませんでした" in r.stdout
+    assert "sudo podman network reload --all" in r.stdout  # 手で実行するコマンドを案内する
+    assert r.stdout.rstrip().endswith("AFTER")
+
+
+def test_firewall_without_podman_skips_network_reload(box):
+    (box.dir / "stubs" / "podman").unlink()
+    e = box.env(box.release(ALMA), FAKE_FIREWALLD_RC="0")
+    e["PATH"] = f"{box.dir / 'stubs'}:{_isolated_path(box, 'basename', 'sed')}"  # 偽のコマンド以外に podman は無い
+    r = subprocess.run(["bash", "-c", f'set -euo pipefail; . "{LIB}"; ncm_firewall_open 80 443'], env=e,
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "firewall-cmd --reload" in box.calls()
+    assert not [c for c in box.calls() if c.startswith("podman")]
+    assert "[WARN]" not in r.stdout
+
+
+def test_firewall_stopped_or_ubuntu_never_reloads_podman_network(box):
+    sh(box, box.release(ALMA), "ncm_firewall_open 80 443", FAKE_FIREWALLD_RC="3")
+    status = box.dir / "ufw_active"
+    status.write_text("Status: active\n")
+    sh(box, box.release(UBUNTU), "ncm_firewall_open 80 443", FAKE_UFW_STATUS=str(status), FAKE_FIREWALLD_RC="0")
+    assert not [c for c in box.calls() if c.startswith("podman")]
 
 
 def test_firewall_on_ubuntu_uses_ufw_only_when_active(box):

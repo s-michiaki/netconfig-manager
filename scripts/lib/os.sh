@@ -235,8 +235,35 @@ ncm_prune_env_backups() {
   echo "[INFO] .env の古い控えを $((n - keep)) 個消しました（新しい $keep 個を残します。.env の ENV_BACKUP_KEEP で変えられます）"
 }
 
+# ポートが firewalld で許可されているか（引数: ポート番号 [--permanent]）。許可されていれば 0
+#   追加のときと同じ単位で確かめる。80・443 は service（http・https）か port のどちらかで許可されていればよい。
+#   --permanent を付けると永続の設定、付けなければ実行中の設定を見る
+_ncm_firewalld_allows() {
+  local p="$1" mode="${2:-}" svc=""
+  case "$p" in 80) svc=http ;; 443) svc=https ;; esac
+  if [ -n "$svc" ] && sudo firewall-cmd ${mode:+"$mode"} --query-service="$svc" >/dev/null 2>&1; then return 0; fi
+  sudo firewall-cmd ${mode:+"$mode"} --query-port="${p}/tcp" >/dev/null 2>&1
+}
+
+# 動いているコンテナのネットワークの設定（ファイアウォールの規則）を入れ直す。コンテナは再起動しない
+#   firewalld を再読み込みすると、rootful の Podman（netavark）がコンテナ用に入れた規則（ポートの公開・マスカレード）が消え、
+#   動いているコンテナ（このアプリだけでなく、同じサーバーのほかのコンテナ・別の compose も）が通信できなくなる。
+#   podman network reload（Podman 3.1 以降）で規則を入れ直せる。動いているコンテナが無くても問題ない。
+#   podman が無い・失敗したときは警告だけで続ける（呼び出し側のスクリプトを止めない）
+ncm_podman_network_reload() {
+  command -v podman >/dev/null || return 0
+  if sudo podman network reload --all >/dev/null; then
+    echo "[INFO] コンテナのネットワークの設定を入れ直しました（firewalld の再読み込みで消えた規則。sudo podman network reload --all）"
+  else
+    echo "[WARN] コンテナのネットワークの設定を入れ直せませんでした。動いているコンテナが通信できないときは、次を手で実行してください: sudo podman network reload --all"
+  fi
+  return 0
+}
+
 # ポートを開ける（引数: ポート番号...）。ファイアウォールが動いていなければ何もしない
 #   RHEL 系: firewalld が動いているとき（80・443 は service、それ以外は port で許可）
+#     すべてのポートが実行中・永続の両方で許可済みなら何もしない（再読み込みもしない。更新のたびに規則が消えるのを避ける）。
+#     足りないポートがあるときだけ、永続の設定に足し、firewalld を再読み込みして、コンテナのネットワークの設定を入れ直す
 #   Ubuntu : ufw が有効（ufw status が active）のときだけ ufw allow
 ncm_firewall_open() {
   local p list=""
@@ -255,6 +282,14 @@ ncm_firewall_open() {
     return 0
   fi
   if systemctl is-active --quiet firewalld; then
+    local missing=0
+    for p in "$@"; do
+      if ! { _ncm_firewalld_allows "$p" && _ncm_firewalld_allows "$p" --permanent; }; then missing=1; break; fi
+    done
+    if [ "$missing" = 0 ]; then
+      echo "[INFO] Port ${list} already open in firewalld (not reloaded)"
+      return 0
+    fi
     for p in "$@"; do
       case "$p" in
         80) sudo firewall-cmd --permanent --add-service=http ;;
@@ -264,6 +299,7 @@ ncm_firewall_open() {
     done
     sudo firewall-cmd --reload
     echo "[INFO] Port ${list} opened in firewalld"
+    ncm_podman_network_reload
   else
     echo "[INFO] firewalld is not running, skipping"
   fi

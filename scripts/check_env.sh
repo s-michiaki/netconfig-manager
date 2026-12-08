@@ -344,7 +344,7 @@ if have firewall-cmd && $SUDO firewall-cmd --state >/dev/null 2>&1; then
        || { [ "$p" = 443 ] && echo "$ZONE_LIST" | grep -qE 'services:.*\bhttps\b'; }; then
       ok "firewalld: $p/tcp は許可済み"
     else
-      warn "firewalld: $p/tcp が未許可（sudo firewall-cmd --permanent --add-port=$p/tcp && sudo firewall-cmd --reload）"
+      warn "firewalld: $p/tcp が未許可（sudo firewall-cmd --permanent --add-port=$p/tcp && sudo firewall-cmd --reload && sudo podman network reload --all）"
     fi
   done
 elif have firewall-cmd; then

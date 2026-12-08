@@ -75,7 +75,7 @@ bash setup.sh
 | 項目 | AlmaLinux / RHEL 10 系 | Ubuntu 24.04 LTS（実機未確認） |
 |---|---|---|
 | パッケージ | `dnf install -y git podman podman-compose curl`（podman-compose のときは先に `epel-release`） | `apt-get update` のあと `DEBIAN_FRONTEND=noninteractive apt-get install -y git podman podman-compose curl`。コンテナ同士が名前（`db`・`redis`）で引けるよう、`netavark`・`aardvark-dns`・rootless 用の `uidmap` も未導入なら入れます |
-| ファイアウォール | firewalld が動いているときだけ（80・443 は service、それ以外は port） | ufw が有効（`ufw status` が `active`）のときだけ `ufw allow <ポート>/tcp`。無効なら何もしません |
+| ファイアウォール | firewalld が動いているときだけ（80・443 は service、それ以外は port）。すべてのポートが実行中・永続の両方で許可済みなら何もしません（再読み込みもしない）。足りないときだけ追加して `firewall-cmd --reload` し、そのあと `podman network reload --all` で動いているコンテナの規則を入れ直します | ufw が有効（`ufw status` が `active`）のときだけ `ufw allow <ポート>/tcp`。無効なら何もしません |
 | SELinux / AppArmor | SELinux（`getenforce` があるときだけ確認。compose の `:Z` はそのまま） | AppArmor（`aa-status` があれば `collect_logs.sh` に状態と拒否の記録を出します。compose の `:Z` は SELinux が無くても無視されるのでそのまま） |
 | 時刻同期 | chronyd | systemd-timesyncd または chrony（`timedatectl` の同期状態で判定） |
 | 再起動後の自動起動 | `podman-restart.service` を有効にする（失敗したら止まる） | 同じ。ただし Ubuntu 24.04 のユニットは `restart-policy=always` のコンテナしか起動しないため、`unless-stopped` も起動するドロップインを置きます（下記）。ユニットが無い・有効にできないときは**警告して続けます** |
@@ -289,4 +289,8 @@ sudo systemctl enable --now netconfig-manager
 sudo firewall-cmd --permanent --add-service=http
 sudo firewall-cmd --permanent --add-service=https
 sudo firewall-cmd --reload
+# firewalld の再読み込みで、rootful の Podman がコンテナ用に入れた規則（ポートの公開・マスカレード）が消えるため入れ直す
+sudo podman network reload --all
 ```
+
+`setup.sh`・`import_cert.sh` は、80・443（変えていればその番号）がすでに実行中・永続の両方で許可されていれば何も変えず、再読み込みもしません。足りないポートがあって再読み込みしたときだけ、続けて `podman network reload --all` を実行します（コンテナは再起動しません。失敗しても警告を出して続けます）。これを行わないと、firewalld の再読み込みのあと、同じサーバーで動いているほかのコンテナ（別の compose の監視用コンテナなど）も通信できなくなります。
