@@ -54,6 +54,18 @@ def _mark(response: Response, redacted: bool) -> None:
         response.headers[REDACTED_HEADER] = "true"
 
 
+TRUNCATED_DIFF_NOTE = "\\ （差分が長いため、ここで打ち切りました）"  # unified の差分では「\」で始まる行は注記として読まれる
+
+
+def _diff_file(text: str, filename: str, redact: bool) -> Response:
+    """差分を .diff ファイルの応答にする（ファイル名は日本語の機器名もそのまま。ヘッダー・キャッシュは本文の表示と同じ）"""
+    body = text if text.endswith("\n") or not text else text + "\n"
+    resp = Response(content=body.encode("utf-8"), media_type="text/plain; charset=utf-8",
+                    headers={"Content-Disposition": content_disposition(filename)})
+    _mark(resp, redact)
+    return resp
+
+
 async def _ensure_device(db: AsyncSession, device_id: str) -> Device:
     device = await db.get(Device, device_id)
     if not device:
@@ -91,13 +103,17 @@ async def compare_configs(
     device_b: str = Query(..., max_length=36),
     hash_a: str | None = Query(None, pattern=HASH_PATTERN),
     hash_b: str | None = Query(None, pattern=HASH_PATTERN),
+    download: bool = Query(False),
     db: AsyncSession = Depends(get_db),
+    audit: Audit = Depends(get_audit),
     user: User = Depends(get_current_user),
 ):
     """2 台の機器（または同じ機器）の世代どうしの差分を返す。世代を省略すると最新を使う
 
     閲覧者には、本物の本文で作った差分の行を、それぞれの本文を（機器の機種の規則で）伏せた行に差し替えて返す
     （本文の表示と同じ伏せ方。redacted: true）
+
+    download=true なら、同じ差分を .diff ファイルとして返す（監査ログ config.download に残す。権限・伏せ字・上限は同じ）
     """
     dev_a, ver_a = await _load_version(db, device_a, hash_a, "元")
     dev_b, ver_b = await _load_version(db, device_b, hash_b, "先")
@@ -109,6 +125,14 @@ async def compare_configs(
     if redact:
         diff = await redact_or_fail(redact_diff_texts, diff, ver_a["content"], ver_b["content"],
                                     dev_a.platform, dev_b.platform)
+    if download:
+        out = diff + ("\n" + TRUNCATED_DIFF_NOTE if truncated and diff else "")
+        name = f"{dev_a.name}_{ver_a['hash']}_{dev_b.name}_{ver_b['hash']}{'_truncated' if truncated else ''}.diff"
+        audit("config.download", target_type="device", target_id=dev_a.id, target_name=dev_a.name,
+              detail={"kind": "diff", "from": ver_a["full_hash"], "to": ver_b["full_hash"], "device_b": dev_b.name,
+                      "device_b_id": dev_b.id, "bytes": len(out.encode("utf-8")), "truncated": truncated, "redacted": redact})
+        await db.commit()
+        return _diff_file(out, name, redact)
     _mark(response, redact)
     res = {"diff": diff, "a": _side(dev_a, ver_a), "b": _side(dev_b, ver_b), "truncated": truncated}
     if not diff:
@@ -145,26 +169,35 @@ async def get_diff(
     device_id: str,
     from_hash: str = Query(..., pattern=HASH_PATTERN),
     to_hash: str = Query(..., pattern=HASH_PATTERN),
+    download: bool = Query(False),
     db: AsyncSession = Depends(get_db),
+    audit: Audit = Depends(get_audit),
     user: User = Depends(get_current_user),
 ):
     """2つのコミット間の差分をUnified Diff形式で返す
 
     閲覧者には、本物の差分の行を、2 つの世代の本文を伏せた行に差し替えて返す（本文の表示と同じ伏せ方。redacted: true）
+
+    download=true なら、同じ差分を .diff ファイルとして返す（持ち出すので監査ログ config.download に残す。権限・伏せ字は同じ）
     """
     device = await _ensure_device(db, device_id)
     diff = await run_in_threadpool(get_config_diff, device_id, from_hash, to_hash)
     if diff is None:
         raise HTTPException(status_code=404, detail="Commit not found")
     redact = not can_read_secrets(user)
-    _mark(response, redact)
     extra = {"redacted": True} if redact else {}
-    if not diff:
-        return {"diff": "", "message": "変更なし", **extra}
-    if redact:
+    if diff and redact:
         old, new = await run_in_threadpool(
             lambda: (get_config_content(device_id, from_hash), get_config_content(device_id, to_hash)))
         diff = await redact_or_fail(redact_diff_texts, diff, old, new, device.platform)
+    if download:
+        audit("config.download", target_type="device", target_id=device.id, target_name=device.name,
+              detail={"kind": "diff", "from": from_hash, "to": to_hash, "bytes": len(diff.encode("utf-8")), "redacted": redact})
+        await db.commit()
+        return _diff_file(diff, f"{device.name}_{from_hash[:8]}_{to_hash[:8]}.diff", redact)
+    _mark(response, redact)
+    if not diff:
+        return {"diff": "", "message": "変更なし", **extra}
     return {"diff": diff, **extra}
 
 

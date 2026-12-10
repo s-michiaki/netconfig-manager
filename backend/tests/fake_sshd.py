@@ -184,6 +184,19 @@ def _cisco(ch, pager=None, state=None):
             ch.send(line + "\r\n")
             ch.close()
             return
+        elif line.strip() == "close_then_drop":
+            # ログアウトのあとすぐ接続を閉じる機器のまね: EOF・終了コードを送らずに CLOSE だけを送り、直後に SSH の接続ごと止める
+            from paramiko.common import cMSG_CHANNEL_CLOSE
+            m = paramiko.Message()
+            m.add_byte(cMSG_CHANNEL_CLOSE)
+            m.add_int(ch.remote_chanid)
+            ch.get_transport()._send_user_message(m)
+            ch.get_transport().close()
+            return
+        elif line.strip() == "drop":
+            # 回線の切断のまね: チャネルを閉じる合図（EOF・CLOSE）を送らずに、SSH の接続ごと止める
+            ch.get_transport().close()
+            return
         elif line.strip() == "utf8":
             out = "あいうえお" * 2000
         ch.send(line + "\r\n" + (out + "\r\n" if out else "") + "R1#")

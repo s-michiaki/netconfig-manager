@@ -25,7 +25,7 @@ from app.models.device import CredentialProfile
 from app.models.mail import MailAddressVerification
 from app.models.notification import NotificationSetting, UserGroupMember
 from app.models.user import User
-from app.services import api_tokens, user_activity
+from app.services import api_tokens, terminal_end, user_activity
 from app.services.audit import Audit, get_audit
 
 logger = logging.getLogger(__name__)
@@ -221,14 +221,14 @@ async def update_user(
         revoke_tokens = True
         if lost_terminal:
             # ログインはそのまま（以降の操作は新しいロールで判定される）。開いているターミナルだけ切る
-            revoke = "ロールの変更"
+            revoke = terminal_end.REVOKE_ROLE_CHANGE
     if payload.is_active is not None and payload.is_active != user.is_active:
         changes.append(f"is_active->{payload.is_active}")
         user.is_active = payload.is_active
         if not payload.is_active:
             # 無効化の前に発行したトークンが、有効に戻したときに復活しないようにする
             user.token_version = (user.token_version or 0) + 1
-            revoke = "ユーザーの無効化"
+            revoke = terminal_end.REVOKE_DEACTIVATE
             # API トークンも失効させる（有効に戻したときに、以前のトークンが使えるようにならないように）
             revoke_tokens = True
     if payload.password:
@@ -237,7 +237,7 @@ async def update_user(
         # 管理者が決めたパスワードのまま使わせない: 本人は次のログインで変更を求められる（app/api/deps.py。自分自身は
         # この経路でリセットできない＝上で 400）。変更が済むまで、API トークンの発行・利用もできない
         user.must_change_password = True
-        revoke = revoke or "パスワードのリセット"
+        revoke = revoke or terminal_end.REVOKE_PASSWORD_RESET
         # 管理者によるリセットは、パスワードが漏れたときなどに行うので、API トークンも失効させる
         # （本人の「パスワード変更」では失効させない。docs/security.md の「API トークン」）
         revoke_tokens = True
@@ -252,7 +252,7 @@ async def update_user(
     await db.refresh(user)
     if revoke:
         # ロールの変更だけなら、ターミナルだけ切る（Ping監視はどのロールでも使えるので、ログインと同じく切らない）
-        await close_user_sessions(user.id, revoke, ("terminal",) if revoke == "ロールの変更" else ALL_KINDS)
+        await close_user_sessions(user.id, revoke, ("terminal",) if revoke == terminal_end.REVOKE_ROLE_CHANGE else ALL_KINDS)
     if changes:
         logger.info("ユーザー更新 by=%s user=%s %s", me.username, user.username, ", ".join(changes))
     return _to_response(user, await api_tokens.count_active(db, user.id))
@@ -284,7 +284,7 @@ async def reset_mfa(
     audit("user.mfa_reset", target_type="user", target_id=user.id, target_name=user.username)
     await db.commit()
     await db.refresh(user)
-    await close_user_sessions(user.id, "2 段階認証の強制解除")
+    await close_user_sessions(user.id, terminal_end.REVOKE_MFA_RESET)
     logger.info("2 段階認証の解除 by=%s user=%s", me.username, user.username)
     return _to_response(user, await api_tokens.count_active(db, user.id))
 
@@ -305,7 +305,7 @@ async def force_logout(
     user.token_version = (user.token_version or 0) + 1
     revoked = await api_tokens.revoke_all(db, user.id)
     await db.commit()
-    closed = await close_user_sessions(user.id, "管理者による強制ログアウト")
+    closed = await close_user_sessions(user.id, terminal_end.REVOKE_ADMIN_LOGOUT)
     audit("user.logout", target_type="user", target_id=user.id, target_name=user.username,
           detail={"closed_terminals": closed, "revoked_tokens": revoked})
     await db.commit()
@@ -364,5 +364,5 @@ async def delete_user(
     await db.delete(user)
     audit("user.delete", target_type="user", target_id=user.id, target_name=user.username)
     await db.commit()
-    await close_user_sessions(user.id, "ユーザーの削除")
+    await close_user_sessions(user.id, terminal_end.REVOKE_USER_DELETE)
     logger.info("ユーザー削除 by=%s user=%s", me.username, user.username)

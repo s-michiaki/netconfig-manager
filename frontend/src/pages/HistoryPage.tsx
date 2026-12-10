@@ -1,8 +1,9 @@
-import { Fragment, useEffect, useRef, useState, type CSSProperties } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
 import { downloadFile } from "../components/CsvButton";
+import { buildSplitRows, type SplitCell } from "../diffSplit";
 import BaselineModal, { BaselineBadge, driftOf, isUnknown, type Baseline } from "../components/BaselineModal";
 import ReviewModal, { ReviewBadge, type Review } from "../components/ReviewModal";
 import HelpLink from "../components/HelpLink";
@@ -41,6 +42,82 @@ function parseDiff(diff: string) {
     else if (inHunk && line.startsWith("-")) cls = "diff-del";
     return <div key={i} className={cls}>{line || " "}</div>;
   });
+}
+
+const NO_DIFF = "差分なし"; // 差分が空のときに表示する文言（ダウンロード・左右の表示の対象にしない）
+const SPLIT_ROW_LIMIT = 5000; // 左右の表示で組み立てる行の上限（数万行でも画面が固まらないように。超えた分は 1 列かダウンロードで）
+const NARROW_QUERY = "(max-width: 1100px)"; // これより狭い画面では 1 列に戻す
+
+type DiffLayout = "unified" | "split";
+const layoutKey = (username: string | undefined) => `ncm.history.diffLayout.${username ?? ""}`;
+function readLayout(username: string | undefined): DiffLayout {
+  try {
+    return localStorage.getItem(layoutKey(username)) === "split" ? "split" : "unified";
+  } catch {
+    return "unified";
+  }
+}
+function writeLayout(username: string | undefined, v: DiffLayout) {
+  try {
+    localStorage.setItem(layoutKey(username), v);
+  } catch {
+    /* 保存できなくても動作に影響なし */
+  }
+}
+
+/** 画面が狭いか（matchMedia が無い環境では広いものとして扱う） */
+function useNarrow(): boolean {
+  const get = () => typeof window.matchMedia === "function" && window.matchMedia(NARROW_QUERY).matches;
+  const [narrow, setNarrow] = useState(get);
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia(NARROW_QUERY);
+    const on = () => setNarrow(mq.matches);
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, []);
+  return narrow;
+}
+
+function SplitCellView({ cell }: { cell: SplitCell }) {
+  return (
+    <>
+      <span className="diff-no">{cell.no ?? ""}</span>
+      <span className={`diff-cell diff-cell-${cell.kind}`}>
+        {cell.kind !== "empty" && <span className="diff-mark" aria-hidden="true">{cell.mark}</span>}
+        {cell.kind === "add" && <span className="sr-only">追加: </span>}
+        {cell.kind === "del" && <span className="sr-only">削除: </span>}
+        {cell.text || " "}
+      </span>
+    </>
+  );
+}
+
+/** 左（古い側）・右（新しい側）に並べた差分 */
+function SplitDiff({ diff }: { diff: string }) {
+  const all = useMemo(() => buildSplitRows(diff), [diff]);
+  const rows = useMemo(() => (all.length > SPLIT_ROW_LIMIT ? all.slice(0, SPLIT_ROW_LIMIT) : all), [all]);
+  return (
+    <div className="diff-split" data-testid="diff-split">
+      <div className="diff-split-head">
+        <span /><span>A（古い側）</span><span /><span>B（新しい側）</span>
+      </div>
+      {rows.map((r, i) =>
+        r.type === "meta"
+          ? <div key={i} className="diff-split-meta diff-meta">{r.text || " "}</div>
+          : (
+            <div key={i} className="diff-split-row">
+              <SplitCellView cell={r.left} />
+              <SplitCellView cell={r.right} />
+            </div>
+          ))}
+      {all.length > rows.length && (
+        <div className="diff-split-meta diff-meta">
+          行が多いため、先頭の {SPLIT_ROW_LIMIT} 行までを表示しています。続きは「1 列」の表示か、「差分を保存」で確認してください。
+        </div>
+      )}
+    </div>
+  );
 }
 
 /** グループごとにまとめた機器の選択肢（グループの並び順。未分類は最後） */
@@ -178,6 +255,11 @@ export default function HistoryPage() {
   const [baselining, setBaselining] = useState<{ commit: Commit | null } | null>(null);
   const initialDrift = useRef(searchParams.get("drift") === "1"); // 変更の確認の「基準からのずれ」から開いたとき、基準 → 最新の差分を出す
   const [truncated, setTruncated] = useState(false);
+  // 表示中の差分を保存するときの API（download=true を付けて同じ条件で取り直す。保存は監査ログに残る）
+  const [diffSrc, setDiffSrc] = useState<{ path: string; params: Record<string, string | undefined> } | null>(null);
+  const [savingDiff, setSavingDiff] = useState(false);
+  const [layout, setLayoutState] = useState<DiffLayout>(() => readLayout(me?.username));
+  const narrow = useNarrow();
   const [content, setContent] = useState<string | null>(null);
   const [contentCommit, setContentCommit] = useState<Commit | null>(null);
   const [view, setView] = useState<"diff" | "content">("diff");
@@ -201,6 +283,7 @@ export default function HistoryPage() {
     setSelfHash("");
     setDiff("");
     setDiffTitle("");
+    setDiffSrc(null);
     setDiffComments([]);
     setTruncated(false);
     setContent(null);
@@ -272,8 +355,9 @@ export default function HistoryPage() {
       const r = await api.get(`/configs/${encodeURIComponent(deviceId)}/diff`, {
         params: { from_hash: b.commit_hash, to_hash: b.latest_hash },
       });
-      setDiff(r.data.diff || "差分なし");
+      setDiff(r.data.diff || NO_DIFF);
       setDiffTitle(`基準 ${b.hash} → 最新 ${b.latest}`);
+      setDiffSrc({ path: `/configs/${encodeURIComponent(deviceId)}/diff`, params: { from_hash: b.commit_hash, to_hash: b.latest_hash } });
       setDiffComments([]);
       setTruncated(false);
       setView("diff");
@@ -288,8 +372,9 @@ export default function HistoryPage() {
       const r = await api.get(`/configs/${encodeURIComponent(deviceId)}/diff`, {
         params: { from_hash: a.full_hash, to_hash: b.full_hash },
       });
-      setDiff(r.data.diff || "差分なし");
+      setDiff(r.data.diff || NO_DIFF);
       setDiffTitle(`${a.hash}（${fmt(a.date)}）→ ${b.hash}（${fmt(b.date)}）`);
+      setDiffSrc({ path: `/configs/${encodeURIComponent(deviceId)}/diff`, params: { from_hash: a.full_hash, to_hash: b.full_hash } });
       setDiffComments([{ label: "A", full_hash: a.full_hash, comment: a.comment }, { label: "B", full_hash: b.full_hash, comment: b.comment }]);
       setTruncated(false);
       setView("diff");
@@ -313,7 +398,11 @@ export default function HistoryPage() {
         params: { device_a: selectedDevice, hash_a: selfHash || undefined, device_b: otherDevice, hash_b: otherHash || undefined },
       });
       const { a, b } = r.data;
-      setDiff(r.data.diff || "差分なし");
+      setDiff(r.data.diff || NO_DIFF);
+      setDiffSrc({
+        path: "/configs/compare",
+        params: { device_a: selectedDevice, hash_a: selfHash || undefined, device_b: otherDevice, hash_b: otherHash || undefined },
+      });
       setDiffTitle(`${a.name} ${a.hash}（${fmt(a.date)}）→ ${b.name} ${b.hash}（${fmt(b.date)}）`);
       setDiffComments([
         { label: "A", full_hash: a.full_hash, comment: history.find((c) => c.full_hash === a.full_hash)?.comment ?? null },
@@ -323,6 +412,26 @@ export default function HistoryPage() {
       setView("diff");
     } catch (e) {
       setError(errorMessage(e));
+    }
+  };
+
+  const setLayout = (v: DiffLayout) => {
+    setLayoutState(v);
+    writeLayout(me?.username, v);
+  };
+
+  /** 表示している差分を .diff で保存する（サーバーが同じ条件で作った差分。閲覧者には伏せ字のまま。ファイル名は応答から） */
+  const saveDiff = async () => {
+    if (!diffSrc) return;
+    setError("");
+    setSavingDiff(true);
+    try {
+      await downloadFile(diffSrc.path, { ...diffSrc.params, download: true }, "config.diff");
+    } catch (e) {
+      const status = (e as { response?: { status?: number } }).response?.status;
+      setError(status === 404 ? "差分が見つかりません" : status === 403 ? "権限がありません" : errorMessage(e));
+    } finally {
+      setSavingDiff(false);
     }
   };
 
@@ -549,6 +658,21 @@ export default function HistoryPage() {
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <p className="section-label">{view === "diff" ? "差分ビュー" : "コンフィグ内容"}</p>
             {view === "diff" && diffTitle && <span className="hist-title mono">{diffTitle}</span>}
+            {view === "diff" && diff && diff !== NO_DIFF && diffSrc && (
+              <span className="diff-tools">
+                {!narrow && (
+                  <span className="seg-tabs" role="group" aria-label="差分の表示形式">
+                    <button type="button" aria-pressed={layout === "unified"} className={`seg-tab${layout === "unified" ? " active" : ""}`}
+                      onClick={() => setLayout("unified")}>1 列</button>
+                    <button type="button" aria-pressed={layout === "split"} className={`seg-tab${layout === "split" ? " active" : ""}`}
+                      onClick={() => setLayout("split")}>左右</button>
+                  </span>
+                )}
+                <button className="btn" style={smallBtn} disabled={savingDiff}
+                  title="この差分を、unified 形式のテキスト（.diff）で保存します（監査ログに残ります）"
+                  onClick={() => void saveDiff()}>{savingDiff ? "保存中..." : "差分を保存"}</button>
+              </span>
+            )}
             {view === "content" && contentCommit && (
               <>
                 <span className="hist-title mono">{contentCommit.hash}（{fmt(contentCommit.date)}）</span>
@@ -564,7 +688,7 @@ export default function HistoryPage() {
           )}
           <div className="diff-view" style={{ flex: 1, maxHeight: "none" }}>
             {view === "diff"
-              ? (diff ? parseDiff(diff) : <span style={{ color: "var(--color-muted)" }}>コミットを選択して差分表示</span>)
+              ? (diff ? (layout === "split" && !narrow && diff !== NO_DIFF ? <SplitDiff diff={diff} /> : parseDiff(diff)) : <span style={{ color: "var(--color-muted)" }}>コミットを選択して差分表示</span>)
               : (content !== null
                 ? <pre style={{ whiteSpace: "pre-wrap", color: "#c9d1d9", fontSize: 12 }}>{content || "(空のコンフィグ)"}</pre>
                 : <span style={{ color: "var(--color-muted)" }}>コミットを選択してコンフィグを表示</span>)

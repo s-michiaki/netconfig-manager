@@ -7,7 +7,8 @@ import HelpLink from "../components/HelpLink";
 /**
  * システムの状態: worker・スケジューラー・Redis・DB が動いているか、収集の状況、ディスク、証明書の期限、バックアップ、外部 Git への push、コンテナのイメージの新しさ、
  * 外部への接続（プロキシ・追加の CA。管理者は「接続を確かめる」で固定の宛先へ試せる）、暗号鍵の入れ替えの途中か（DEVICE_ENCRYPTION_KEY_OLD）、
- * コンフィグ履歴の容量（大きさ・世代の数・機器ごとの上位・週 1 回の git gc の結果。worker が測った値を読むだけ）
+ * コンフィグ履歴の容量（大きさ・世代の数・機器ごとの上位・週 1 回の git gc の結果。worker が測った値を読むだけ）、
+ * 監査ログの syslog への転送と改ざん検知（ハッシュの連鎖。未送信の件数・最後の失敗・1 日 1 回の検証の結果）
  * 「止まっていることに気づけない」をなくすための画面。異常は通知設定（システムの異常）の通知先にも送られる
  *
  * 「項目」メニュー（再確認の横）: 全項目の状態を一覧で確認でき、選ぶと詳細を表示する。＋/− で画面に大きく（カードで）
@@ -42,6 +43,11 @@ interface Component {
     old_keys?: number; rotation?: KeyRotationResult | null;
     // コンフィグ履歴の容量
     warn_mb?: number; gc_enabled?: boolean; stats?: HistoryStats | null; gc?: HistoryGc | null;
+    // 監査ログの転送（syslog）
+    destination?: string; facility?: string; sent_at?: string | null; unsent?: number; unsent_oldest?: string | null;
+    last_error?: string | null; last_error_at?: string | null; dropped_unsent?: number;
+    // 監査ログの改ざん検知（ハッシュの連鎖）
+    chained_seq?: number; chained_at?: string | null; anchor_seq?: number; pending?: number; verify?: AuditVerify | null;
   };
 }
 /** 追加で信頼する CA（OUTBOUND_CA_FILE） */
@@ -66,6 +72,11 @@ interface HistoryGc {
 interface KeyRotationResult {
   at: string; at_text: string; // at_text: サーバーが TIMEZONE で作った日時（要約と同じ。ブラウザの時刻に変換しない）
   apply: boolean; old: number; rotated: number; invalid: number; failed: number; skipped?: number; old_keys: number;
+}
+/** 監査ログの連鎖の、1 日 1 回の検証の結果（services/audit_chain.py。問題は最初の 50 件まで） */
+interface AuditVerify {
+  at: string; ok: boolean; mode: "full" | "recent"; checked: number; seq_from: number; seq_to: number; problem_count: number;
+  problems: { kind: string; text: string; seq?: number; at?: string; seq_from?: number; seq_to?: number; count?: number }[];
 }
 /** コンテナのイメージ（名前・作成日時。stale_days より前なら古い） */
 interface ImageInfo { name: string; created: string | null; age_days: number | null; }
@@ -100,6 +111,8 @@ const HELP: Record<string, string> = {
   vuln: "脆弱性・サポート終了日の外部からの取得（.env の VULN_ENABLED=true のときだけ）。3 日以上取得できていないと注意",
   accounts: "有効なアカウントのうち、最後のログイン（一度もなければ作成）から長く経っているものの数（.env の USER_INACTIVE_DAYS。既定 90 日、0 で確認しない）。どのアカウントかは「ユーザー管理」の一覧（「最終ログイン」の列と「未使用 N 日」の印）で確かめ、使っていないものは無効にするか削除してください。画面に出すだけです（通知はしません）",
   key_rotation: "機器の認証情報などを暗号化する鍵（.env の DEVICE_ENCRYPTION_KEY）の入れ替え。古い鍵（DEVICE_ENCRYPTION_KEY_OLD）が設定されている間は注意にします。画面に出すだけです（通知はしません）。手順は docs/operations.md の「暗号鍵の入れ替え」",
+  audit_syslog: "監査ログ（操作履歴）を外部の syslog サーバーへ送ります（.env の AUDIT_SYSLOG_HOST。既定は送らない）。送るのは worker で、30 秒ごとに古い順に送ります。15 分より古い記録を送れていないと注意にして通知します。受け側の設定の例は docs/operations.md の「監査ログの転送と改ざん検知」",
+  audit_chain: "監査ログの各行に付けたハッシュの連鎖で、書き換え・途中の削除を検出します（.env の AUDIT_HASH_CHAIN。syslog の転送を有効にしたときも計算）。1 日 1 回、直近 10 万件を確かめ、問題があれば異常にして通知します。全体はサーバーで python -m app.tools.verify_audit。保持期間の削除は問題にしません",
   outbound: "Webhook の送信・メールの OAuth 2.0 のトークン・脆弱性情報の取り込みで、インターネットへ出るときの経路（.env の OUTBOUND_PROXY・OUTBOUND_CA_FILE）。SMTP・機器への接続はプロキシを通しません",
 };
 
@@ -254,6 +267,34 @@ function Detail({ c }: { c: Component }) {
         最後の rotate_key: {r.at_text}（{r.apply ? "暗号化し直し" : "確認だけ"}。古い鍵のまま {r.old} 件
         {r.skipped ? `・飛ばした ${r.skipped} 件` : ""}{r.failed ? `・失敗 ${r.failed} 件` : ""}・復号できない {r.invalid} 件）
       </p>
+    );
+  }
+  if (c.key === "audit_syslog" && d.destination) {
+    return (
+      <ul className="sys-list">
+        <li className="sys-wrap">送り先: <span className="mono">{d.destination}</span>（facility {d.facility}）</li>
+        <li>最後の送信: {fmt(d.sent_at)}　未送信: {d.unsent ?? 0} 件{d.unsent_oldest ? `（最も古いもの ${fmt(d.unsent_oldest)}）` : ""}</li>
+        {d.last_error && <li className="sys-wrap">最後の失敗（{fmt(d.last_error_at)}）: <span className="form-error">{d.last_error}</span></li>}
+        {!!d.dropped_unsent && <li>送る前に保持期間の削除で消えた記録: 累計 {d.dropped_unsent} 件</li>}
+      </ul>
+    );
+  }
+  if (c.key === "audit_chain" && d.chained_seq !== undefined) {
+    const v = d.verify;
+    return (
+      <ul className="sys-list">
+        <li>連鎖に入れた最後の順番: {d.chained_seq}（{fmt(d.chained_at)}）{d.anchor_seq ? `　保持期間の削除で消えた先頭の直前: ${d.anchor_seq}` : ""}</li>
+        {!!d.pending && <li>まだ連鎖に入っていない記録: {d.pending} 件</li>}
+        <li>
+          最後の検証: {v ? `${fmt(v.at)}（順番 ${v.seq_from}〜${v.seq_to}・${v.checked} 件）${v.ok ? "問題なし" : `問題 ${v.problem_count} 件`}` : "まだ行っていません"}
+        </li>
+        {v && !v.ok && v.problems.slice(0, 10).map((p, i) => (
+          <li key={i} className="sys-wrap form-error">
+            {p.text}{p.seq !== undefined ? `: 順番 ${p.seq}` : p.seq_from !== undefined ? `: 順番 ${p.seq_from}〜${p.seq_to ?? ""}` : ""}
+            {p.count !== undefined ? `（${p.count} 件）` : ""}
+          </li>
+        ))}
+      </ul>
     );
   }
   if (c.key === "images" && d.images) {

@@ -6,6 +6,7 @@ import { Link } from "react-router-dom";
 import { api, errorMessage } from "../api/client";
 import { CsvButton, downloadCsv, downloadFile } from "../components/CsvButton";
 import HelpLink from "../components/HelpLink";
+import { END_KIND_NONE, endKindLabel, isEndKind, TERMINAL_END_LABELS } from "../terminalEnd";
 
 interface AuditLog {
   id: string;
@@ -32,6 +33,7 @@ interface TerminalSessionItem {
   started_at: string;
   ended_at: string | null;
   end_reason: string | null;
+  end_kind?: string | null; // 終了の理由の種類（terminalEnd.ts）。null はこの版より前の記録・終了を記録できなかったもの
   bytes_out: number;
   truncated: boolean;
   has_recording: boolean;
@@ -80,6 +82,7 @@ const FIELD_LABELS: Record<string, string> = {
   include_ungrouped: "未分類を含む", members: "メンバー数", discord: "Discord", slack: "Slack", teams: "Teams",
   credential_profile_id: "認証情報プロファイル(ID)", credential_profile: "認証情報プロファイル",
   group_id: "グループ", group: "グループ", color: "色", old_name: "変更前の名前", moved_to_ungrouped: "未分類に戻した台数",
+  reason_text: "理由の説明", end_kind: "終了の理由",
 };
 
 export function fmtDate(iso: string | null): string {
@@ -90,6 +93,17 @@ export function fmtDate(iso: string | null): string {
 }
 
 const DETAIL_LIST_SHOWN = 5;
+
+/**
+ * 詳細の 1 項目の表示。ターミナルの操作（terminal.close / terminal.open）の reason は種類のコードなので、
+ * 名前とコードにする（ほかの操作の reason は文のまま。この版より前の terminal.close の reason も文のまま）
+ */
+export function fmtDetailValue(action: string, key: string, v: unknown): string {
+  if (action.startsWith("terminal.") && key === "reason" && typeof v === "string" && isEndKind(v)) {
+    return `${TERMINAL_END_LABELS[v]}（${v}）`;
+  }
+  return fmtValue(v, key);
+}
 
 export function fmtValue(v: unknown, key?: string, all = false): string {
   if (v === null || v === undefined || v === "") return "—";
@@ -109,7 +123,7 @@ export function fmtValue(v: unknown, key?: string, all = false): string {
   return String(v);
 }
 
-function DetailText({ id, detail, truncated }: { id: string; detail: string | null; truncated?: boolean }) {
+function DetailText({ id, action, detail, truncated }: { id: string; action: string; detail: string | null; truncated?: boolean }) {
   const [full, setFull] = useState<string | null>(null);
   const [err, setErr] = useState("");
   if (!detail) return <span className="topo-muted">—</span>;
@@ -141,7 +155,7 @@ function DetailText({ id, detail, truncated }: { id: string; detail: string | nu
         <span key={k}><span className="topo-muted">{FIELD_LABELS[k] ?? k}:</span> {k === "exported" && full !== null
             // 全文を出したあとは全件を、高さを限ったスクロールできる枠に入れる
             ? <span style={{ display: "block", maxHeight: 160, overflowY: "auto" }}>{fmtValue(v, k, true)}</span>
-            : fmtValue(v, k)}</span>
+            : fmtDetailValue(action, k, v)}</span>
       ))}
       {typeof taskId === "string" && <Link to={`/activity?ref=${encodeURIComponent(taskId)}`}>収集の結果を見る →</Link>}
     </span>
@@ -268,7 +282,7 @@ function LogsTab({ actions }: { actions: Record<string, string> }) {
                     <td className="nowrap">{x.username ?? "—"}</td>
                     <td className="nowrap">{actions[x.action] ?? x.action}</td>
                     <td>{x.target_name ?? "—"}</td>
-                    <td><DetailText id={x.id} detail={x.detail} truncated={x.detail_truncated} /></td>
+                    <td><DetailText id={x.id} action={x.action} detail={x.detail} truncated={x.detail_truncated} /></td>
                     <td className="nowrap mono topo-small">{x.ip ?? "—"}</td>
                     <td>{x.success ? <span className="badge badge-success">成功</span> : <span className="badge badge-danger">失敗</span>}</td>
                   </tr>
@@ -562,6 +576,7 @@ function TextViewer({ session, line, onClose }: { session: TerminalSessionItem; 
 function SessionsTab() {
   const [username, setUsername] = useState("");
   const [device, setDevice] = useState("");
+  const [endKind, setEndKind] = useState(""); // 終了の理由の種類（"" はすべて）
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<Page<TerminalSessionItem> | null>(null);
   const [error, setError] = useState("");
@@ -579,7 +594,7 @@ function SessionsTab() {
     setError("");
     try {
       const r = await api.post<TextSearchResult>("/audit/terminal-sessions/search", {
-        query, mode, username: username.trim() || null, device: device.trim() || null,
+        query, mode, username: username.trim() || null, device: device.trim() || null, end_kind: endKind || null,
       });
       setFound(r.data);
     } catch (err) {
@@ -594,14 +609,15 @@ function SessionsTab() {
     setError("");
     try {
       const r = await api.get<Page<TerminalSessionItem>>("/audit/terminal-sessions", {
-        params: { username: username.trim() || undefined, device: device.trim() || undefined, limit: PAGE_SIZE, offset: o },
+        params: { username: username.trim() || undefined, device: device.trim() || undefined,
+          end_kind: endKind || undefined, limit: PAGE_SIZE, offset: o },
       });
       setPage(r.data);
       setOffset(o);
     } catch (e) {
       setError(errorMessage(e));
     }
-  }, [username, device]);
+  }, [username, device, endKind]);
 
   useEffect(() => {
     load(0);
@@ -619,6 +635,14 @@ function SessionsTab() {
         <label className="audit-field audit-field-wide">
           <span className="form-label">機器（名前・IP）</span>
           <input value={device} onChange={(e) => setDevice(e.target.value)} />
+        </label>
+        <label className="audit-field">
+          <span className="form-label">終了の理由</span>
+          <select value={endKind} onChange={(e) => setEndKind(e.target.value)}>
+            <option value="">すべて</option>
+            {Object.entries(TERMINAL_END_LABELS).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+            <option value={END_KIND_NONE}>記録なし（この版より前の記録など）</option>
+          </select>
         </label>
         <button className="btn btn-primary" type="submit">検索</button>
       </form>
@@ -645,7 +669,7 @@ function SessionsTab() {
       {found && (
         <section className="audit-found" aria-label="記録の検索結果">
           <p className="srch-summary">
-            <b>{found.items.length}</b> 件のセッションで一致（{found.searched} 件を検索。上のユーザー・機器の絞り込みも使います）
+            <b>{found.items.length}</b> 件のセッションで一致（{found.searched} 件を検索。上のユーザー・機器・終了の理由の絞り込みも使います）
           </p>
           {(found.timed_out || found.more || found.without_text > 0 || found.unreadable > 0) && (
             <p className="topo-muted topo-small" style={{ marginBottom: 8 }}>
@@ -689,7 +713,8 @@ function SessionsTab() {
               setError("");
               try {
                 await downloadCsv("/audit/terminal-sessions/export",
-                  { username: username.trim() || undefined, device: device.trim() || undefined }, "terminal_sessions.csv");
+                  { username: username.trim() || undefined, device: device.trim() || undefined, end_kind: endKind || undefined },
+                  "terminal_sessions.csv");
               } catch (e) {
                 setError(errorMessage(e));
               }
@@ -709,7 +734,13 @@ function SessionsTab() {
                     <td className="nowrap">{s.username}</td>
                     <td>{s.device_name}<div className="topo-muted topo-small mono">{s.device_host}</div></td>
                     <td>{s.via ?? "直接"}</td>
-                    <td className="nowrap">{s.end_reason ?? (s.ended_at ? "—" : "接続中または不明")}</td>
+                    <td className="nowrap">
+                      {endKindLabel(s.end_kind, !!s.ended_at)}
+                      {/* 人が読む説明（強制の切断の操作名など）。名前と同じなら出さない */}
+                      {s.end_reason && s.end_reason !== endKindLabel(s.end_kind, !!s.ended_at) && (
+                        <div className="topo-muted topo-small">{s.end_reason}</div>
+                      )}
+                    </td>
                     <td className="nowrap topo-small">{fmtBytes(s.bytes_out)}{s.truncated ? "（上限）" : ""}</td>
                     <td className="nowrap">
                       <button className="btn" disabled={!s.has_recording} onClick={() => setPlaying(s)}>再生</button>{" "}

@@ -2,7 +2,7 @@
 # （base.py から device.py を import すると循環importになるため、ここに集約）
 from app.models.activity import ActivityLog
 from app.models.api_token import ApiToken
-from app.models.audit import AuditLog, TerminalSession
+from app.models.audit import AuditChainState, AuditLog, TerminalSession
 from app.models.base import Base
 from app.models.command_run import CommandResult, CommandRun
 from app.models.compliance import ComplianceException, ComplianceResult, ComplianceRule
@@ -34,6 +34,7 @@ from app.models.vuln import EolDate, VulnAdvisory, VulnMatch, VulnSource
 __all__ = [
     "ActivityLog",
     "ApiToken",
+    "AuditChainState",
     "AuditLog",
     "Base",
     "CollectLog",

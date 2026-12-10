@@ -6,6 +6,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import { api, getToken, IDLE_REASON, redirectToLogin, wsUrl } from "../api/client";
 import HelpLink from "../components/HelpLink";
+import { closeMessage, isConnectFailure } from "../terminalEnd";
 
 interface Device {
   id: string;
@@ -149,8 +150,9 @@ export default function TerminalPage() {
         setTimeout(() => redirectToLogin(token, idle ? IDLE_REASON : undefined), 1500);
         return;
       }
-      setStatus((s) => (s === "error" ? s : "idle"));
-      term.writeln("\r\n\x1b[31m接続が切断されました\x1b[0m\r\n");
+      // 機器側の終了・接続の失敗は close の reason に種類が入る（文は terminalEnd.ts）
+      setStatus((s) => (s === "error" || isConnectFailure(e.reason) ? "error" : "idle"));
+      term.writeln(`\r\n\x1b[31m${closeMessage(e.code, e.reason)}\x1b[0m\r\n`);
     };
 
     ws.onerror = () => {

@@ -36,6 +36,11 @@
              今の鍵の組み合わせで最後に実行した rotate_key の結果（Redis）だけを出す。画面に出すだけで、通知はしない
   vuln     : 脆弱性・サポート終了日の外部からの取得（VULN_ENABLED のときだけ）。最後の成功・失敗している情報源・
              STALE_DAYS 日以上取得できていなければ warn（画面に注意を出すだけで、通知はしない）
+  audit_syslog : 監査ログの syslog への転送（services/audit_chain.py。AUDIT_SYSLOG_HOST を設定したときだけ）。
+             最後に送った時刻・未送信の件数・最後の失敗。STALE_MIN 分より古い記録を送れていなければ warn（通知する）
+  audit_chain  : 監査ログの改ざん検知（ハッシュの連鎖。AUDIT_HASH_CHAIN か syslog の転送が有効なとき）。
+             1 日 1 回の検証で問題が見つかれば error、連鎖に入れられていない記録が STALE_MIN 分より古ければ warn
+             （どちらも通知する）
   accounts : 長く使われていないアカウント（USER_INACTIVE_DAYS 日を過ぎた有効なアカウントの件数。0 で確認しない）。
              1 件以上で warn（画面に出すだけで、通知はしない）
 
@@ -78,7 +83,8 @@ DISK_WARN_PCT, DISK_ERROR_PCT = 15, 5
 CERT_WARN_DAYS, CERT_ERROR_DAYS = 30, 7
 RANK = {"unknown": 0, "ok": 0, "warn": 1, "error": 2}
 # 通知する項目（db は、止まっていると通知先も読めないため対象外）
-ALERT_KEYS = ("redis", "worker", "beat", "collect", "disk", "config_history", "cert", "backup", "git_export", "images", "mail")
+ALERT_KEYS = ("redis", "worker", "beat", "collect", "disk", "config_history", "cert", "backup", "git_export", "images", "mail",
+              "audit_syslog", "audit_chain")
 GRACE_KEYS = ("redis", "worker", "beat")  # 一時的な停止では通知しない項目
 # 画面に出すだけで通知しない注意（ALERT_KEYS の項目の中でも）。https_down: PUBLIC_URL は https:// なのに HTTPS に届かない
 # （外部の装置で HTTPS を終端している構成・frontend の再起動と重なったときにも出るので、通知はしない。期限の通知は今までどおり）
@@ -764,6 +770,89 @@ async def check_config_history(redis_ok: bool = True) -> Component:
     return Component(key, label, status, "。".join(msg), detail, items=items)
 
 
+def _minutes_since(at: datetime | None, now: datetime) -> int | None:
+    return int((now - at).total_seconds() // 60) if at else None
+
+
+async def check_audit_forwarding(db: AsyncSession, now: datetime) -> list[Component]:
+    """監査ログの syslog への転送（audit_syslog）と改ざん検知（audit_chain）。数は DB の状態の行と件数から作る。
+    エラーの文は worker が残したもの（例外の種類と文だけ。秘密は扱わない）"""
+    from app.services import audit_chain
+
+    s_key, s_label = "audit_syslog", "監査ログの転送（syslog）"
+    c_key, c_label = "audit_chain", "監査ログの改ざん検知"
+    syslog_on, chain_on = audit_chain.syslog_enabled(), audit_chain.chain_active()
+    if not chain_on:
+        return [Component(s_key, s_label, "unknown", "使っていません（.env の AUDIT_SYSLOG_HOST）"),
+                Component(c_key, c_label, "unknown", "使っていません（.env の AUDIT_HASH_CHAIN）")]
+    nums = await audit_chain.status_numbers(db)
+    state = nums["state"]
+    out = []
+    if not syslog_on:
+        out.append(Component(s_key, s_label, "unknown", "使っていません（.env の AUDIT_SYSLOG_HOST）"))
+    elif state is None:
+        out.append(Component(s_key, s_label, "error", "転送の状態（audit_chain_state）の行がありません", items=["no_state"]))
+    else:
+        detail = {"destination": audit_chain.destination(), "facility": settings.AUDIT_SYSLOG_FACILITY,
+                  "sent_at": state.sent_at.isoformat() if state.sent_at else None, "sent_seq": state.sent_seq,
+                  "unsent": nums["unsent"],
+                  "unsent_oldest": nums["unsent_oldest"].isoformat() if nums["unsent_oldest"] else None,
+                  "last_error": state.send_error,
+                  "last_error_at": state.send_error_at.isoformat() if state.send_error_at else None,
+                  "dropped_unsent": state.dropped_unsent or 0}
+        late = _minutes_since(nums["unsent_oldest"], now)
+        dropped = (f"。送る前に保持期間の削除で消えた記録が累計 {detail['dropped_unsent']} 件あります"
+                   if detail["dropped_unsent"] else "")
+        err = f"。最後の失敗: {state.send_error}" if state.send_error else ""
+        if late is not None and late >= audit_chain.STALE_MIN:
+            out.append(Component(s_key, s_label, "warn",
+                                 f"{nums['unsent']} 件を送れていません（最も古いものは {late} 分前）{err}{dropped}", detail,
+                                 items=["stale"]))
+        elif state.sent_at is None:
+            out.append(Component(s_key, s_label, "ok", f"まだ送っていません（{detail['destination']}。未送信 "
+                                 f"{nums['unsent']} 件）{err}{dropped}", detail))
+        else:
+            out.append(Component(s_key, s_label, "ok", f"送れています（{detail['destination']}。最後の送信 "
+                                 f"{_local_time(detail['sent_at'])}・未送信 {nums['unsent']} 件）{err}{dropped}", detail))
+    if state is None:
+        out.append(Component(c_key, c_label, "error", "連鎖の状態（audit_chain_state）の行がありません。"
+                             "python -m app.tools.verify_audit で確かめてください", items=["no_state"]))
+        return out
+    try:
+        verify = json.loads(state.verify_result) if state.verify_result else None
+    except ValueError:
+        verify = None
+    detail = {"chained_seq": state.chained_seq, "chained_at": state.chained_at.isoformat() if state.chained_at else None,
+              "anchor_seq": state.anchor_seq, "pending": nums["pending_chain"], "verify": verify}
+    base = f"連鎖 {state.chained_seq - state.anchor_seq:,} 件"
+    if verify and not verify.get("ok"):
+        problems = verify.get("problems") or []
+        kinds = "、".join(dict.fromkeys(x.get("text", "") for x in problems[:5]))
+        items = sorted({f"{x.get('kind')}:{x.get('seq') or x.get('seq_from') or ''}" for x in problems[:10]})
+        found = f"最後の検証（{_local_time(verify.get('at'))}）で問題が {verify.get('problem_count')} 件見つかりました"
+        out.append(Component(c_key, c_label, "error",
+                             f"{found}（{kinds}）。サーバーで python -m app.tools.verify_audit を実行して確かめてください",
+                             detail, items=items or ["verify"]))
+        return out
+    late = _minutes_since(nums["pending_chain_oldest"], now)
+    if late is not None and late >= audit_chain.STALE_MIN:
+        out.append(Component(c_key, c_label, "warn",
+                             f"{nums['pending_chain']} 件を連鎖に入れられていません（最も古いものは {late} 分前。"
+                             "worker が止まっている可能性があります）", detail, items=["stale"]))
+    elif nums.get("stuck"):
+        detail["stuck"] = nums["stuck"]
+        out.append(Component(c_key, c_label, "warn",
+                             f"{base}。保持期間を過ぎた記録が、時刻の新しい記録の後ろに {nums['stuck']} 件残っています"
+                             "（記録の時刻が戻っていた可能性。保持期間内の記録を消さないため、前の記録が消えるまで残します）",
+                             detail, items=["stuck"]))
+    elif not verify:
+        out.append(Component(c_key, c_label, "ok", f"{base}（まだ検証していません。1 日 1 回検証します）", detail))
+    else:
+        out.append(Component(c_key, c_label, "ok", f"{base}。最後の検証 {_local_time(verify.get('at'))}"
+                             f"（直近 {verify.get('checked', 0):,} 件）で問題はありません", detail))
+    return out
+
+
 async def collect_status(db: AsyncSession, now: datetime | None = None) -> list[Component]:
     now = now or utcnow()
     database = await check_db(db)
@@ -772,7 +861,7 @@ async def collect_status(db: AsyncSession, now: datetime | None = None) -> list[
     out = [database, redis_c, worker, check_beat(heartbeat, worker, now)]
     if database.status == "ok":
         out += [await check_schedules(db), await check_collect(db, now), await check_mail(db, redis_c.status == "ok"),
-                await check_notes(db)]
+                await check_notes(db), *await check_audit_forwarding(db, now)]
     extra = [await check_vuln(db, now)] if database.status == "ok" and settings.VULN_ENABLED else []
     if database.status == "ok":
         extra.append(await check_accounts(db, now))

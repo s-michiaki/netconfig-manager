@@ -1023,3 +1023,50 @@ def test_failure_returns_no_content(env, violation, monkeypatch):
     monkeypatch.undo()
     assert c.post("/api/configs/export", json={"scope": "devices", "device_ids": [sw]},
                   headers=env["viewer"]).status_code == 200
+
+
+@pytest.mark.parametrize("who", FULL + REDACTED_WHO)
+def test_差分の保存は伏せ字と監査ログとファイル名が本文の差分と同じ(env, who):
+    c = env["c"]
+    p = {"from_hash": env["h1"], "to_hash": env["h2"]}
+    shown = c.get(f"/api/configs/{env['sw']}/diff", params=p, headers=env[who]).json()["diff"]
+    d = c.get(f"/api/configs/{env['sw']}/diff", params={**p, "download": "true"}, headers=env[who])
+    assert d.status_code == 200, d.text
+    assert d.text == shown + "\n"  # 画面の差分と同じ内容（末尾の改行だけ足す）
+    assert d.headers["cache-control"] == "no-store"
+    assert d.headers["content-disposition"] == f'attachment; filename="rd-sw1_{env["h1"][:8]}_{env["h2"][:8]}.diff"'
+    cmp = c.get("/api/configs/compare", params={"device_a": env["sw"], "device_b": env["mx"], "download": "true"},
+                headers=env[who])
+    assert cmp.status_code == 200, cmp.text
+    assert cmp.headers["content-disposition"].startswith('attachment; filename="rd-sw1_')
+    assert cmp.headers["content-disposition"].endswith('.diff"')
+    if who in REDACTED_WHO:
+        _assert_hidden(d.text)
+        _assert_hidden(cmp.text)
+        assert d.headers["x-config-redacted"] == "true" and cmp.headers["x-config-redacted"] == "true"
+    else:
+        assert f"{SECRET}A" in d.text and f"{SECRET}J" in cmp.text
+        assert "x-config-redacted" not in d.headers and "x-config-redacted" not in cmp.headers
+
+
+def test_差分の保存は監査ログに残る(env):
+    c = env["c"]
+    c.get(f"/api/configs/{env['sw']}/diff", params={"from_hash": env["h1"], "to_hash": env["h2"], "download": "true"},
+          headers=env["viewer"])
+    c.get("/api/configs/compare", params={"device_a": env["sw"], "device_b": env["mx"], "download": "true"},
+          headers=env["operator"])
+    # 画面での表示（download なし）は残さない
+    c.get(f"/api/configs/{env['sw']}/diff", params={"from_hash": env["h1"], "to_hash": env["h2"]}, headers=env["admin"])
+    logs = c.get("/api/audit/logs", params={"action": "config.download"}, headers=env["admin0"]).json()["items"]
+    items = [(x["username"], json.loads(x["detail"])) for x in logs if json.loads(x["detail"]).get("kind") == "diff"]
+    assert any(u == "rd-view" and d["redacted"] is True and d["to"] == env["h2"] for u, d in items)
+    assert any(u == "rd-op" and d["redacted"] is False and d["device_b"] == "rd-mx1" for u, d in items)
+
+
+def test_差分の保存は権限が無いと使えない(env):
+    c = env["c"]
+    assert c.get(f"/api/configs/{env['sw']}/diff",
+                 params={"from_hash": env["h1"], "to_hash": env["h2"], "download": "true"}).status_code == 401
+    assert c.get(f"/api/configs/{env['sw']}/diff",
+                 params={"from_hash": "0" * 40, "to_hash": env["h2"], "download": "true"},
+                 headers=env["admin"]).status_code == 404

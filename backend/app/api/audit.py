@@ -19,7 +19,7 @@ from app.core.database import get_db
 from app.core.permissions import Perm
 from app.core.safe_regex import PatternUnavailable
 from app.models.audit import AuditLog, TerminalSession
-from app.services import config_search
+from app.services import config_search, terminal_end
 from app.services.audit import ACTIONS, Audit, get_audit, read_recording, read_text_log, recording_path, text_path
 
 router = APIRouter()
@@ -72,6 +72,8 @@ class TerminalSessionItem(BaseModel):
     started_at: datetime
     ended_at: datetime | None
     end_reason: str | None
+    # 終了の理由の種類（services/terminal_end.py）。NULL はこの版より前の記録・終了を記録できなかったもの
+    end_kind: str | None = None
     bytes_out: int
     truncated: bool
     has_recording: bool = False
@@ -91,6 +93,12 @@ def _like(q: str) -> str:
 async def list_actions() -> dict[str, str]:
     """操作の種類と表示名"""
     return ACTIONS
+
+
+@router.get("/terminal-end-kinds", dependencies=[Depends(require(Perm.AUDIT_READ))])
+async def list_terminal_end_kinds() -> dict[str, str]:
+    """ターミナルの終了の理由の種類と表示名（絞り込みの end_kind に使う。"none" は種類の記録が無いもの）"""
+    return terminal_end.LABELS
 
 
 def _log_conditions(username, action, q, failed_only, since, until) -> list:
@@ -176,8 +184,20 @@ async def get_log(log_id: str, db: AsyncSession = Depends(get_db)):
     return AuditLogItem.model_validate(row)
 
 
-def _session_conditions(username, device, since, until) -> list:
+END_KIND_DESC = "終了の理由の種類（GET /terminal-end-kinds）。none は種類の記録が無いもの（この版より前の記録など）"
+
+
+def _check_end_kind(end_kind: str | None) -> None:
+    if end_kind and end_kind != terminal_end.NONE_FILTER and end_kind not in terminal_end.LABELS:
+        raise HTTPException(status_code=422, detail="終了の理由の種類が正しくありません")
+
+
+def _session_conditions(username, device, since, until, end_kind=None) -> list:
     cond = []
+    if end_kind == terminal_end.NONE_FILTER:
+        cond.append(TerminalSession.end_kind.is_(None))
+    elif end_kind:
+        cond.append(TerminalSession.end_kind == end_kind)
     if username:
         cond.append(TerminalSession.username == username)
     if device:
@@ -197,13 +217,15 @@ def _session_conditions(username, device, since, until) -> list:
 async def list_terminal_sessions(
     username: str | None = Query(None, max_length=64),
     device: str | None = Query(None, max_length=128, description="機器名・ホストの部分一致"),
+    end_kind: str | None = Query(None, max_length=32, description=END_KIND_DESC),
     since: datetime | None = None,
     until: datetime | None = None,
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
 ):
-    cond = _session_conditions(username, device, since, until)
+    _check_end_kind(end_kind)
+    cond = _session_conditions(username, device, since, until, end_kind)
     total = (await db.execute(select(func.count()).select_from(TerminalSession).where(*cond))).scalar_one()
     rows = (
         await db.execute(
@@ -225,25 +247,27 @@ async def list_terminal_sessions(
 async def export_terminal_sessions(
     username: str | None = Query(None, max_length=64),
     device: str | None = Query(None, max_length=128),
+    end_kind: str | None = Query(None, max_length=32, description=END_KIND_DESC),
     since: datetime | None = None,
     until: datetime | None = None,
     db: AsyncSession = Depends(get_db),
     audit: Audit = Depends(get_audit),
 ):
     """ターミナルの接続記録（一覧）を CSV で出力する。画面の記録そのものは含めない"""
-    cond = _session_conditions(username, device, since, until)
+    _check_end_kind(end_kind)
+    cond = _session_conditions(username, device, since, until, end_kind)
     rows = (
         await db.execute(select(TerminalSession).where(*cond).order_by(TerminalSession.started_at.desc())
                          .limit(MAX_EXPORT_ROWS))
     ).scalars().all()
     audit("audit.export", detail={"kind": "ターミナルの記録", "rows": len(rows), "username": username,
-                                  "device": device})
+                                  "device": device, "end_kind": end_kind})
     await db.commit()
     header = [f"開始（{settings.TIMEZONE}）", f"終了（{settings.TIMEZONE}）", "接続秒数", "ユーザー", "機器", "ホスト",
-              "経由", "接続元IP", "終了理由", "出力バイト数", "記録の打ち切り"]
+              "経由", "接続元IP", "終了理由", "終了理由の種類", "出力バイト数", "記録の打ち切り"]
     data = [[r.started_at, r.ended_at,
              int((r.ended_at - r.started_at).total_seconds()) if r.ended_at else None,
-             r.username, r.device_name, r.device_host, r.via, r.ip, r.end_reason, r.bytes_out, r.truncated]
+             r.username, r.device_name, r.device_host, r.via, r.ip, r.end_reason, r.end_kind, r.bytes_out, r.truncated]
             for r in rows]
     return csv_response(header, data, export_name("terminal_sessions"))
 
@@ -309,6 +333,7 @@ class TextSearchRequest(BaseModel):
     case_sensitive: bool = False
     username: str | None = Field(default=None, max_length=64)
     device: str | None = Field(default=None, max_length=128)  # 機器名・ホストの部分一致
+    end_kind: str | None = Field(default=None, max_length=32)  # 終了の理由の種類（none は種類の記録が無いもの）
     since: datetime | None = None
     until: datetime | None = None
 
@@ -355,7 +380,8 @@ async def search_texts(body: TextSearchRequest, db: AsyncSession = Depends(get_d
         raise HTTPException(status_code=422, detail=str(e)) from e
     except PatternUnavailable as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
-    cond = _session_conditions(body.username, body.device, body.since, body.until)
+    _check_end_kind(body.end_kind)
+    cond = _session_conditions(body.username, body.device, body.since, body.until, body.end_kind)
     rows = (await db.execute(select(TerminalSession).where(*cond).order_by(TerminalSession.started_at.desc())
                              .limit(SEARCH_MAX_SESSIONS + 1))).scalars().all()
     more = len(rows) > SEARCH_MAX_SESSIONS

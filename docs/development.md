@@ -149,7 +149,7 @@ netconfig-manager/
 ├── docs/                        # 詳しいドキュメント（README から案内）
 │   ├── setup.md                 # 導入と更新（セットアップ・プロキシ環境・Ubuntu・HTTPS・RHEL 10 本番設定）
 │   ├── configuration.md         # 設定（環境変数・外部への接続）
-│   ├── operations.md            # 運用（バックアップ・システム状態・監視・調査用のログ・暗号鍵の入れ替え）
+│   ├── operations.md            # 運用（バックアップ・システム状態・監視・監査ログの転送・調査用のログ・暗号鍵の入れ替え）
 │   ├── features.md              # 機能（機器・収集・通知・ヘルプ・世代管理など）
 │   ├── security.md              # 権限とセキュリティ（監査ログ・RBAC・API トークン）
 │   ├── monitoring/              # 外部の監視システム（Zabbix 7.0・Prometheus）の設定の例と手順（テストで /api/metrics の名前と突き合わせる）
@@ -191,6 +191,7 @@ netconfig-manager/
 │       │   ├── rotate_key.py    # 暗号鍵の入れ替え: 古い鍵（DEVICE_ENCRYPTION_KEY_OLD）のデータを今の鍵で暗号化し直す（podman exec で実行）
 │       │   ├── reset_admin.py   # 管理者がログインできなくなったときの復旧: パスワードの設定し直し・2 段階認証の解除・ログインの制限の解除（podman exec で実行）
 │       │   ├── wait_for_db.py   # worker・beat の起動時に、DB のマイグレーションの完了を待つ（Celery の起動のシグナルから呼ぶ。上限 STARTUP_DB_WAIT_SEC）
+│       │   ├── verify_audit.py  # 監査ログのハッシュの連鎖を確かめる（読むだけ。podman exec で実行）
 │       │   └── selfcheck.py     # 更新後の自己診断（worker・スケジューラーが動くか。setup.sh が実行）
 │       ├── core/
 │       │   ├── api_docs.py      # API の一覧（DOCS_ENABLED のときの /docs・/openapi.json。外部のスクリプトを使わない）
@@ -218,7 +219,7 @@ netconfig-manager/
 │       │   ├── command_run.py   # CommandRun / CommandResult（コマンド実行の実行と、機器ごとの結果。出力は暗号化）
 │       │   ├── api_token.py     # ApiToken（API トークン。値はハッシュだけ保存）
 │       │   ├── activity.py      # ActivityLog（システムで起きたこと）
-│       │   ├── audit.py         # AuditLog（操作履歴）/ TerminalSession（ターミナルの記録）
+│       │   ├── audit.py         # AuditLog（操作履歴。ハッシュの連鎖の列を含む）/ AuditChainState（連鎖・syslog の転送の状態）/ TerminalSession（ターミナルの記録）
 │       │   ├── mail.py          # MailServer（メール通知の送信設定。SMTP・OAuth 2.0）
 │       │   ├── notification.py  # UserGroup / UserGroupMember / NotificationSetting（通知）
 │       │   ├── ping.py          # PingTarget（Ping監視で追加した IP）・PingMonitor / PingResult（常時監視の対象と結果）
@@ -279,7 +280,9 @@ netconfig-manager/
 │           ├── device_tags.py   # 機器のタグ（正規化・付け外し・付いていないタグの掃除・同時に作っても壊れない作り）
 │           ├── activity.py      # アクティビティログの記録とイベントの一覧
 │           ├── audit.py         # 操作履歴の記録・ターミナルの記録（asciicast とテキスト）・保持期間
+│           ├── audit_chain.py   # 監査ログのハッシュの連鎖（改ざん検知）・syslog への転送・連鎖の検証・保持期間の削除とアンカー
 │           ├── terminal_text.py # ターミナルの画面出力を読めるテキストに直す（制御文字・打ち直しの跡を除く）
+│           ├── terminal_end.py  # ターミナルの終了の理由の種類（定数・表示名・例外や切断のコードからの判定）
 │           ├── login_limit.py   # ログインの失敗回数の制限（Redis。不正な API トークンも接続元の回数に数える）
 │           ├── sessions.py      # 本人のログアウトで失効させたトークンの記録（Redis。キーの期限はトークンの残りの有効期間）
 │           ├── idle.py          # 無操作でのログアウト（ログインごとの最後の操作の時刻を Redis に持つ。WebSocket の定期の確認）
@@ -320,6 +323,7 @@ netconfig-manager/
         ├── auth.tsx             # ログインユーザー・権限（useAuth / RequirePerm）
         ├── idle.tsx             # 無操作でのログアウト（操作の検知・切れる 1 分前の予告・タブ間の共有・Ping 監視中の印）
         ├── platforms.ts         # 対応プラットフォーム一覧の取得（usePlatforms）
+        ├── terminalEnd.ts       # ターミナルの終了の理由（種類の表示名・切れたときに画面に出す文）
         ├── api/client.ts        # Axios クライアント・認証
         ├── topology/            # 構成図（React Flow のノード・接続線・保存形式の変換）
         ├── help/                # アプリ内のヘルプの文（types.ts・topics.ts と、大項目ごとの content/。画面を足したら項目も足す）

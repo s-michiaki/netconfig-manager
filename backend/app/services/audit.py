@@ -135,6 +135,7 @@ ACTIONS = {
     "command.view": "コマンド実行結果の閲覧（ほかの人の実行）",
     "ssh.hostkey_added": "SSH ホスト鍵の新規登録（TOFU）",
     "ssh.hostkey_deleted": "SSH ホスト鍵の削除",
+    "audit.chain_accept": "監査ログの連鎖の問題を確認済みにする（サーバー上のコマンド）",
 }
 
 MAX_DETAIL_LENGTH = 4000
@@ -398,9 +399,18 @@ async def purge_old(db: AsyncSession, now: datetime | None = None) -> dict:
     now = now or utcnow()
     result = {"audit_logs": 0, "terminal_sessions": 0, "activity_logs": 0}
     if settings.AUDIT_LOG_RETENTION_DAYS:
+        from app.services import audit_chain  # audit_chain → models の順で読み込む（循環を避ける）
+
         cutoff = now - timedelta(days=settings.AUDIT_LOG_RETENTION_DAYS)
-        r = await db.execute(delete(AuditLog).where(AuditLog.at < cutoff))
-        result["audit_logs"] = r.rowcount or 0
+        # ハッシュの連鎖に入った行は先頭から連続した範囲だけを消し、アンカーを進める（改ざんと区別するため）
+        purged = await audit_chain.purge_before(db, cutoff)
+        result["audit_logs"] = purged["deleted"]
+        if purged["unsent"]:
+            result["audit_unsent"] = purged["unsent"]  # syslog へ送る前に消えた件数
+        if purged["forced"]:
+            result["audit_forced"] = purged["forced"]  # 先頭の側の時刻の先の行のため、保持期間の内側でも一緒に消えた件数
+        if purged.get("stuck"):
+            result["audit_stuck"] = purged["stuck"]  # 時刻の新しい記録の後ろにあるため、保持期間を過ぎても残した件数
     if settings.TERMINAL_LOG_RETENTION_DAYS:
         cutoff = now - timedelta(days=settings.TERMINAL_LOG_RETENTION_DAYS)
         old = (await db.execute(select(TerminalSession).where(TerminalSession.started_at < cutoff))).scalars().all()
@@ -422,7 +432,15 @@ async def purge_old(db: AsyncSession, now: datetime | None = None) -> dict:
         record_activity(
             db, "system.purge",
             f"保持期間を過ぎたログを削除しました（操作履歴 {result['audit_logs']} 件・ターミナル記録 "
-            f"{result['terminal_sessions']} 件・アクティビティ {result['activity_logs']} 件）",
+            f"{result['terminal_sessions']} 件・アクティビティ {result['activity_logs']} 件）"
+            + (f"。うち操作履歴 {result['audit_unsent']} 件は syslog へ送る前に消えました（転送が止まっていた可能性があります）"
+               if result.get("audit_unsent") else "")
+            + (f"。先頭の側に時刻の先の操作履歴があったため、保持期間の内側の {result['audit_forced']} 件も一緒に消しました"
+               if result.get("audit_forced") else "")
+            + (f"。保持期間を過ぎた操作履歴が、時刻の新しい記録の後ろに {result['audit_stuck']} 件残っています"
+               "（時計が戻っていた可能性。保持期間内の記録を消さないため、残しました）" if result.get("audit_stuck") else ""),
+            level="warning" if result.get("audit_unsent") or result.get("audit_forced") or result.get("audit_stuck")
+            else None,
             detail=result,
         )
     await db.commit()

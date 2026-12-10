@@ -114,6 +114,7 @@ TOKEN_ALLOWED: frozenset[str] = frozenset({
     "POST /api/ignore-rules/preview",
     # 監査ログ（操作履歴と、ターミナルの接続の一覧まで。記録の中身・検索はログインが必要）
     "GET /api/audit/actions",
+    "GET /api/audit/terminal-end-kinds",
     "GET /api/audit/logs",
     "GET /api/audit/logs/export",
     "GET /api/audit/logs/{log_id}",

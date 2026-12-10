@@ -186,3 +186,15 @@ def test_content_disposition():
     assert cd.startswith('attachment; filename="download.txt"; filename*=UTF-8\'\'%E6%9D%B1%E4%BA%AC.txt')
     cd = content_disposition('a"b\r\nSet-Cookie: x.txt')
     assert cd.encode("latin-1") and cd.count('"') == 2 and "\n" not in cd and "\r" not in cd
+
+
+def test_打ち切られた比較の保存はファイル名と末尾に印が付く(client, env):
+    with mock.patch("app.services.config_service.MAX_DIFF_LINES", 3):
+        r = _compare(client, env["admin"], device_a=env["a"], device_b=env["b"], download="true")
+    assert r.status_code == 200, r.text
+    assert r.headers["content-disposition"].endswith('_truncated.diff"')
+    assert r.text.endswith("\\ （差分が長いため、ここで打ち切りました）\n")
+    assert len(r.text.rstrip("\n").split("\n")) == 4
+    # 打ち切られていなければ印は付かない
+    r = _compare(client, env["admin"], device_a=env["a"], device_b=env["b"], download="true")
+    assert "truncated" not in r.headers["content-disposition"] and "打ち切" not in r.text

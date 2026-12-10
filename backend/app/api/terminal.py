@@ -16,6 +16,10 @@ WebSocket SSHターミナル
 パスワードのリセット・削除をしたときは、close_user_sessions でそのユーザーのターミナルを切る（API が 1 プロセスのとき）。
 無操作の時間（IDLE_TIMEOUT_MIN。services/idle.py）は、接続中も idle.watch_ws が定期的に確かめ、過ぎたら切る
 （close の reason は "idle_timeout"。記録の終了理由は「無操作による切断」）
+
+終了の理由: 終わった・始まらなかった理由を種類（services/terminal_end.py）で 1 つ記録する
+（terminal.close / terminal.open（失敗）の detail の reason、ターミナルの記録の end_kind）。
+機器側・接続の失敗で切るときは、WebSocket の close の reason にも種類を入れる（画面の表示に使う）
 """
 import asyncio
 import codecs
@@ -39,7 +43,7 @@ from app.core.ssh_keys import PrivateKeyError, load_private_key
 from app.core.timeutil import utcnow
 from app.models.audit import TerminalSession
 from app.models.user import User
-from app.services import idle, sessions
+from app.services import idle, sessions, terminal_end
 from app.services.audit import TerminalRecorder, make_log
 from app.services.config_service import DeviceConnectionInfo
 from app.services.connection import load_connection_info
@@ -84,12 +88,11 @@ class _LiveTerminal:
 # 複数のプロセス（uvicorn --workers など）にすると、ほかのプロセスが受け持つ接続は切れない
 _live: dict[str, set[_LiveTerminal]] = {}
 ALL_KINDS = ("terminal", "ping")
-# 本人の操作で切ったときの理由（記録の終了理由は「本人の○○で切断」。ほかは「管理者が切断（○○）」）
-SELF_REASONS = {"パスワードの変更": "パスワード変更", "2 段階認証の設定": "2 段階認証の設定",
-                "2 段階認証の解除": "2 段階認証の解除", "ログアウト": "ログアウト",
-                "すべての端末からのログアウト": "すべての端末からのログアウト"}
+# 本人の操作で切ったときの理由（記録の終了理由は「本人の○○で切断」。ほかは「管理者が切断（○○）」。
+# 理由の文の定数は services/terminal_end.py の REVOKE_*）
+SELF_REASONS = terminal_end.SELF_REASONS
 # 無操作の時間を過ぎたので切ったときの理由（services/idle.py。記録の終了理由は IDLE_END_REASON）
-IDLE_END_REASON = "無操作による切断"
+IDLE_END_REASON = terminal_end.LABELS[terminal_end.IDLE_TIMEOUT]
 
 
 async def close_user_sessions(user_id: str, reason: str, kinds: tuple[str, ...] = ALL_KINDS,
@@ -300,11 +303,13 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
             reason = f"機器の秘密鍵: {e}"
         else:
             reason = describe_ssh_error(e)
+        # 種類は例外の型だけで決める（説明の文は上の無害化したもの。内部の例外の文は残さない）
+        fail_kind = terminal_end.connect_error_kind(e)
         await _save(make_log("terminal.open", user=user, ip=ip, success=False,
-                             detail={"error": reason, "via": via}, **target))
+                             detail={"error": reason, "via": via, "reason": fail_kind}, **target))
         if live.revoked is None:
             await websocket.send_text(f"\r\nSSH接続に失敗しました: {reason}\r\n")
-            await websocket.close()
+            await websocket.close(reason=fail_kind)
         return
     await _save_hostkeys(device, user, ip)
     # 接続を待つ間に強制ログアウト・ロールの変更などがあった場合（認証の照合と登録の間に起きた場合も含め、ここで確かめ直す）
@@ -336,6 +341,7 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
 
     stop = threading.Event()
     remote_closed = threading.Event()
+    remote_kind: list[str] = []  # 機器・回線側で終わったときの種類（読み取りのスレッドが入れる）
 
     def read_from_ssh() -> None:
         """SSH出力をWebSocketに転送するスレッド"""
@@ -347,8 +353,12 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
                     data = session.channel.recv(4096)
                 except TimeoutError:
                     continue
+                except Exception:  # noqa: BLE001 - SSH の接続が壊れた（こちらから閉じた場合は stop が立っている）
+                    data = None
                 if not data:  # リモート側がシェルを閉じた（こちらから閉じた場合は stop が立っている）
                     if not stop.is_set():
+                        remote_kind.append(terminal_end.CONNECTION_LOST if data is None
+                                           else terminal_end.remote_end_kind(session.channel))
                         remote_closed.set()
                     break
                 text = decoder.decode(data)
@@ -360,12 +370,13 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
             pass
         finally:
             if not stop.is_set():
-                asyncio.run_coroutine_threadsafe(_close_ws(websocket), loop)
+                asyncio.run_coroutine_threadsafe(_close_ws(websocket, remote_kind[0] if remote_kind else None), loop)
 
     reader = threading.Thread(target=read_from_ssh, daemon=True)
     reader.start()
 
     # --- 4. クライアントからの入力
+    end_kind = terminal_end.USER_CLOSED  # ブラウザ側から終わったときの種類（強制の切断・機器側の終了が優先）
     try:
         while True:
             raw = await websocket.receive_text()
@@ -382,8 +393,16 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
                 c, r = _clamp_size(msg.get("cols"), cols), _clamp_size(msg.get("rows"), rows)
                 recorder.resize(c, r)
                 await loop.run_in_executor(None, session.resize, c, r)
-    except (WebSocketDisconnect, RuntimeError):
-        pass
+    except WebSocketDisconnect as e:
+        end_kind = terminal_end.ws_disconnect_kind(e.code)
+    except RuntimeError:
+        pass  # こちらから閉じたあと（機器側の終了・強制の切断）。種類はそちらで決まる
+    except asyncio.CancelledError:
+        end_kind = terminal_end.UNKNOWN
+        raise
+    except Exception:
+        end_kind = terminal_end.INTERNAL_ERROR
+        raise
     finally:
         stop.set()
 
@@ -395,19 +414,20 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
             await loop.run_in_executor(None, recorder.write_text)
             ended = utcnow()
             record.ended_at = ended
-            record.end_reason = (
-                (IDLE_END_REASON if live.revoked == idle.CLOSE_REASON
-                 else f"本人の{SELF_REASONS[live.revoked]}で切断" if live.revoked in SELF_REASONS
-                 else f"管理者が切断（{live.revoked}）")
-                if live.revoked
-                else "機器側で終了" if remote_closed.is_set() else "利用者が切断"
-            )
+            # 理由の優先順: 強制の切断（管理者・本人の操作・無操作）→ 機器・回線側の終了 → ブラウザ側
+            if live.revoked:
+                final_kind = terminal_end.revoke_kind(live.revoked)
+                record.end_reason = terminal_end.describe_revoked(live.revoked)
+            else:
+                final_kind = remote_kind[0] if remote_closed.is_set() and remote_kind else end_kind
+                record.end_reason = terminal_end.describe(final_kind)
+            record.end_kind = final_kind
             record.bytes_out = recorder.bytes
             record.truncated = recorder.truncated
             await _save(record, make_log(
                 "terminal.close", user=user, ip=ip,
                 detail={"session_id": record.id, "seconds": int((ended - started).total_seconds()),
-                        "reason": record.end_reason},
+                        "reason": final_kind, "reason_text": record.end_reason},
                 **target,
             ))
             logger.info("ターミナル終了 user=%s device=%s", user.username, device.name)
@@ -419,9 +439,17 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
         await asyncio.shield(task)
 
 
-async def _close_ws(websocket: WebSocket) -> None:
+# 機器・回線側で終わったときに端末へ出す文（種類 → 文）
+_REMOTE_END_TEXTS = {
+    terminal_end.REMOTE_LOGOUT: "機器側でセッションが終了しました",
+    terminal_end.CONNECTION_LOST: "機器・回線側で SSH の接続が切れました",
+}
+
+
+async def _close_ws(websocket: WebSocket, kind: str | None = None) -> None:
+    """機器からの出力が終わったので WebSocket を閉じる。close の reason に種類を入れる（画面の表示に使う）"""
     try:
-        await websocket.send_text("\r\n[セッションが終了しました]\r\n")
-        await websocket.close()
+        await websocket.send_text(f"\r\n[{_REMOTE_END_TEXTS.get(kind, 'セッションが終了しました')}]\r\n")
+        await websocket.close(reason=kind)
     except Exception:  # noqa: BLE001
         pass

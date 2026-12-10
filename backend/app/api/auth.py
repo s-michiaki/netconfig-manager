@@ -42,7 +42,7 @@ from app.core.security import (
 )
 from app.core.timeutil import utcnow
 from app.models.user import User
-from app.services import api_tokens, idle, login_limit, sessions, user_activity
+from app.services import api_tokens, idle, login_limit, sessions, terminal_end, user_activity
 from app.services.audit import client_ip, make_log, record_now
 
 logger = logging.getLogger(__name__)
@@ -360,7 +360,7 @@ async def mfa_enable(
     _bump_token_version(user)
     db.add(make_log("auth.mfa_enable", user=user, ip=client_ip(request), **_self_target(user)))
     await db.commit()  # 失効（tv の +1）は応答の前に確定させる
-    await _close_sessions_for_self(background, user, "2 段階認証の設定", token)
+    await _close_sessions_for_self(background, user, terminal_end.REVOKE_MFA_ENABLE, token)
     logger.info("2 段階認証を有効にしました user=%s", user.username)
     return RecoveryCodes(recovery_codes=codes, access_token=await _issue(user))
 
@@ -417,7 +417,7 @@ async def mfa_disable(
     _bump_token_version(user)
     db.add(make_log("auth.mfa_disable", user=user, ip=ip, **_self_target(user)))
     await db.commit()
-    await _close_sessions_for_self(background, user, "2 段階認証の解除", token)
+    await _close_sessions_for_self(background, user, terminal_end.REVOKE_MFA_DISABLE, token)
     return {"access_token": await _issue(user), "token_type": "bearer"}
 
 
@@ -465,7 +465,7 @@ async def change_password(
     db.add(make_log("auth.password_change", user=user, ip=client_ip(request), **_self_target(user), detail=detail or None))
     await db.commit()
     # 変更前のパスワードで開いたターミナル（ほかの PC で開いたままのものを含む）も切る（応答を返したあと）
-    await _close_sessions_for_self(background, user, "パスワードの変更", token)
+    await _close_sessions_for_self(background, user, terminal_end.REVOKE_PASSWORD_CHANGE, token)
     logger.info("パスワード変更 user=%s tokens=%s", user.username, detail.get("revoked_tokens", "-"))
     # 変更前のトークンは無効になるため、新しいトークンを返す
     return {"access_token": await _issue(user), "token_type": "bearer"}
@@ -534,14 +534,14 @@ async def logout(
     if payload is not None and payload.reason == "idle" and idle.enabled():
         return LogoutResult(scope="session" if await idle.expire_now(user, token, claims, ip) else "none")
     if await sessions.revoke(token, claims.get("exp")):
-        closed = await close_user_sessions(user.id, "ログアウト", token_key=sessions.token_key(token))
+        closed = await close_user_sessions(user.id, terminal_end.REVOKE_LOGOUT, token_key=sessions.token_key(token))
         db.add(make_log("auth.logout", user=user, ip=ip, detail={"scope": "この端末"}))
         await db.commit()
         return LogoutResult(scope="session", closed_terminals=closed)
     _bump_token_version(user)
     db.add(make_log("auth.logout", user=user, ip=ip, detail={"scope": "すべての端末（失効の記録に失敗したため）"}))
     await db.commit()
-    closed = await close_user_sessions(user.id, "ログアウト")
+    closed = await close_user_sessions(user.id, terminal_end.REVOKE_LOGOUT)
     return LogoutResult(scope="all", closed_terminals=closed)
 
 
@@ -556,7 +556,7 @@ async def logout_all(
     _bump_token_version(user)
     revoked = await api_tokens.revoke_all(db, user.id) if payload.revoke_api_tokens else 0
     await db.commit()
-    closed = await close_user_sessions(user.id, "すべての端末からのログアウト")
+    closed = await close_user_sessions(user.id, terminal_end.REVOKE_LOGOUT_ALL)
     db.add(make_log("auth.logout_all", user=user, ip=client_ip(request), **_self_target(user),
                     detail={"closed_terminals": closed, "revoked_tokens": revoked}))
     await db.commit()

@@ -27,7 +27,7 @@ from redis.exceptions import RedisError, ResponseError
 
 from app.core.config import settings
 from app.core.security import decode_access_token
-from app.services import login_limit, sessions
+from app.services import login_limit, sessions, terminal_end
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ EXPIRED = b"expired"
 REASON_CODE = "idle_timeout"
 DETAIL = "操作が無い時間が続いたため、ログアウトしました"
 # ターミナル・Ping 監視を切るときの理由（api/terminal.py の close_user_sessions に渡す。記録の終了理由は「無操作による切断」）
-CLOSE_REASON = "無操作"
+CLOSE_REASON = terminal_end.REVOKE_IDLE
 # WebSocket の側で時間を過ぎていないかを確かめる間隔（秒）。要求が来なくても切れるように
 WS_CHECK_SEC = 30.0
 # Ping 監視が動いている間に時刻を進める間隔（秒。tick のたびに Redis へ書かないように）

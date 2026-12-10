@@ -44,7 +44,7 @@ def test_legacy_db_is_stamped_and_upgraded(monkeypatch, with_users):
     migrate.run_migrations()  # 2回目は何もしない（冪等）
 
     con = sqlite3.connect(path)
-    assert con.execute("select version_num from alembic_version").fetchone()[0] == "0048_setting_tags"
+    assert con.execute("select version_num from alembic_version").fetchone()[0] == "0050_audit_chain"
     cols = [r[1] for r in con.execute("pragma table_info(devices)")]
     assert "jump_host_id" in cols and "private_key" in cols and "credential_profile_id" in cols
     # 既存の機器はプロファイルなし・ユーザー名はそのまま（今までどおり機器側の認証情報で接続する）
@@ -426,5 +426,79 @@ def test_0048_on_postgresql(monkeypatch):
         left = asyncio.run(run(lambda c: [r[0] for r in c.execute(text(
             "select tablename from pg_tables where tablename like '%\\_tags' order by 1"))]))
         assert left == ["device_tags"]
+    finally:
+        stop()
+
+
+def _seed_0049(con):
+    """0048 の DB に、終わったターミナルの記録と接続中（終了が無い）の記録を入れる"""
+    con.execute("insert into terminal_sessions (id, username, device_name, device_host, started_at, ended_at, end_reason,"
+                " bytes_out, truncated, cols, rows) values ('ts1', 'operator1', 'core-sw1', '192.0.2.1', '2026-01-01',"
+                " '2026-01-01', '利用者が切断', 10, false, 80, 24)")
+    con.execute("insert into terminal_sessions (id, username, device_name, device_host, started_at, bytes_out, truncated,"
+                " cols, rows) values ('ts2', 'operator1', 'core-sw1', '192.0.2.1', '2026-01-02', 0, false, 80, 24)")
+
+
+def _check_0049(q):
+    """既存の行の種類は NULL（「不明（この版より前の記録）」）。終了理由の文はそのまま"""
+    assert q("select id, end_reason, end_kind from terminal_sessions order by id") == [
+        ("ts1", "利用者が切断", None), ("ts2", None, None)]
+
+
+def test_0049_terminal_end_kind_sqlite(monkeypatch):
+    """0049: ターミナルの記録に終了の理由の種類（end_kind）と索引を足す。downgrade で外す"""
+    from alembic import command
+
+    path = f"{TMP}/m0049.db"
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{path}")
+    cfg = migrate._alembic_config()
+    command.upgrade(cfg, "0048_setting_tags")
+    con = sqlite3.connect(path)
+    _seed_0049(con)
+    con.commit()
+    command.upgrade(cfg, "0049_terminal_end_kind")
+    _check_0049(lambda x: con.execute(x).fetchall())
+    assert any(r[1] == "ix_terminal_sessions_end_kind" for r in con.execute("pragma index_list(terminal_sessions)"))
+    command.downgrade(cfg, "0048_setting_tags")
+    cols = {r[1] for r in con.execute("pragma table_info(terminal_sessions)")}
+    assert "end_kind" not in cols and "end_reason" in cols
+    assert con.execute("select count(*) from terminal_sessions").fetchone()[0] == 2  # 行は消えない
+    con.close()
+
+
+def test_0049_on_postgresql(monkeypatch):
+    """0049 を PostgreSQL 16 でも（upgrade・downgrade）。起動できない環境では skip"""
+    import asyncio
+
+    from alembic import command
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from test_metrics import _pg_server
+
+    port, stop = _pg_server()
+    url = f"postgresql+asyncpg://pg@127.0.0.1:{port}/postgres"
+    try:
+        monkeypatch.setattr(settings, "DATABASE_URL", url)
+        cfg = migrate._alembic_config()
+        command.upgrade(cfg, "0048_setting_tags")
+
+        async def run(fn):
+            engine = create_async_engine(url)
+            try:
+                async with engine.begin() as conn:
+                    return await conn.run_sync(fn)
+            finally:
+                await engine.dispose()
+
+        asyncio.run(run(lambda c: _seed_0049(type("C", (), {"execute": lambda self, q: c.execute(text(q))})())))
+        command.upgrade(cfg, "0049_terminal_end_kind")
+        asyncio.run(run(lambda c: _check_0049(lambda q: [tuple(r) for r in c.execute(text(q))])))
+        idx = asyncio.run(run(lambda c: [r[0] for r in c.execute(text(
+            "select indexname from pg_indexes where tablename = 'terminal_sessions'"))]))
+        assert "ix_terminal_sessions_end_kind" in idx
+        command.downgrade(cfg, "0048_setting_tags")
+        cols = asyncio.run(run(lambda c: [r[0] for r in c.execute(text(
+            "select column_name from information_schema.columns where table_name = 'terminal_sessions'"))]))
+        assert "end_kind" not in cols and "end_reason" in cols
     finally:
         stop()

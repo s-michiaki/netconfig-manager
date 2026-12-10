@@ -92,3 +92,54 @@ test("日本語の機器名のファイル名で保存できる", async ({ page 
   const [dl] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "保存", exact: true }).first().click()]);
   expect(dl.suggestedFilename()).toBe("東京-SW_20261115-093000_a1b2c3d4.txt");
 });
+
+test("差分を左右に並べて見られ（選んだ表示は保存される）、.diff で保存できる", async ({ page }) => {
+  await login(page, USERS.viewer);
+  await page.goto("/history");
+  await page.locator(".page-header select").selectOption({ label: "Core-SW01" });
+  await page.getByRole("button", { name: "差分を表示" }).click();
+  await expect(page.locator(".diff-add")).toHaveText(["+logging host 10.0.9.9"]);
+
+  // 左右: 追加の行は右だけに出て、+ の印と行番号が残る
+  await page.getByRole("button", { name: "左右" }).click();
+  const split = page.getByTestId("diff-split");
+  await expect(split).toBeVisible();
+  const add = split.locator(".diff-cell-add");
+  await expect(add).toHaveCount(1);
+  await expect(add).toContainText("logging host 10.0.9.9");
+  await expect(add.locator(".diff-mark")).toHaveText("+");
+  await expect(split.locator(".diff-cell-del")).toHaveCount(0);
+
+  // 再読み込みしても選んだ表示のまま
+  await page.reload();
+  await page.locator(".page-header select").selectOption({ label: "Core-SW01" });
+  await page.getByRole("button", { name: "差分を表示" }).click();
+  await expect(page.getByTestId("diff-split")).toBeVisible();
+
+  // .diff で保存（表示している差分そのもの。ファイル名に機器名と 2 つの世代）
+  const [dl] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "差分を保存" }).click()]);
+  expect(dl.suggestedFilename()).toMatch(/^Core-SW01_[0-9a-f]{8}_[0-9a-f]{8}\.diff$/);
+  const text = readFileSync((await dl.path())!, "utf8");
+  expect(text).toContain("@@");
+  expect(text).toContain("+logging host 10.0.9.9");
+
+  // 保存は監査ログに残る（config.download・種類は diff）
+  await page.getByRole("button", { name: "ログアウト" }).click();
+  await expect(page).toHaveURL(/\/login/);
+  await login(page, USERS.admin);
+  const token = await page.evaluate(() => localStorage.getItem("access_token"));
+  const res = await page.request.get("/api/audit/logs?action=config.download", { headers: { Authorization: `Bearer ${token}` } });
+  const logs = await res.json();
+  expect(logs.items.some((x: { detail: string }) => JSON.parse(x.detail).kind === "diff")).toBe(true);
+  await page.getByRole("button", { name: "ログアウト" }).click();
+  await expect(page).toHaveURL(/\/login/);
+  await login(page, USERS.viewer);
+  await page.goto("/history");
+  await page.locator(".page-header select").selectOption({ label: "Core-SW01" });
+  await page.getByRole("button", { name: "差分を表示" }).click();
+
+  // 1 列に戻せる
+  await page.getByRole("button", { name: "1 列" }).click();
+  await expect(page.getByTestId("diff-split")).toHaveCount(0);
+  await expect(page.locator(".diff-add")).toHaveText(["+logging host 10.0.9.9"]);
+});

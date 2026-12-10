@@ -154,6 +154,7 @@ ROUTES = {
     "POST /api/ignore-rules/preview": T,
     # 監査ログ（ターミナルの記録の中身・検索はセッションだけ）
     "GET /api/audit/actions": T,
+    "GET /api/audit/terminal-end-kinds": T,
     "GET /api/audit/logs": T,
     "GET /api/audit/logs/export": T,
     "GET /api/audit/logs/{log_id}": T,

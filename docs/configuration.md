@@ -33,6 +33,9 @@ cp .env.example .env
 | `USER_INACTIVE_DAYS` | | 有効なアカウントが、最後のログイン（無ければ作成）からこの日数を過ぎたら「未使用」の印を出す（既定 90、`0` で出さない）。[「ユーザーと権限」の「最終ログインと、使われていないアカウント」](security.md#ユーザーと権限rbac)参照 |
 | `CONFIG_HISTORY_WARN_MB` | | コンフィグ履歴（`.git` を含む）の合計がこの MB（1 MB = 1024×1024 バイト）を超えたら、「システム状態」の「コンフィグ履歴の容量」を注意にして通知する（既定 `0` = 確認しない）。[「コンフィグ履歴の容量と整理」](operations.md#コンフィグ履歴の容量と整理git-gc)参照 |
 | `CONFIG_HISTORY_GC_ENABLED` | | `true`（既定）/ `false`。`true` なら毎週日曜 4:30 に、コンフィグ履歴を `git gc` で整理する（履歴は消さない）。`false` で止める |
+| `AUDIT_SYSLOG_HOST` | | 監査ログ（操作履歴）の転送先の syslog サーバー（ホスト名か IP。既定は空 = 転送しない）。worker が 30 秒ごとに、まだ送っていない記録を 1 件 1 行（RFC 5424。本文は JSON）で送る。プロキシは使わない。[「監査ログの転送と改ざん検知」](operations.md#監査ログの転送と改ざん検知)参照 |
+| `AUDIT_SYSLOG_PORT` / `AUDIT_SYSLOG_PROTOCOL` / `AUDIT_SYSLOG_FACILITY` | | 転送先のポート（既定 514）・`udp`（既定）/ `tcp`（TLS には対応していない）・facility（`kern`〜`local7`。既定 `local6`） |
+| `AUDIT_HASH_CHAIN` | | `false`（既定）/ `true`。`true` なら監査ログの各行にハッシュの連鎖を付け、1 日 1 回確かめる（改ざん検知。syslog の転送を有効にしたときは `false` でも計算する）。[「監査ログの外部転送と改ざん検知」](security.md#監査ログの外部転送と改ざん検知)参照 |
 | `MAIL_VERIFY_RECIPIENTS` | | `true`（既定）/ `false`。`true` なら、オペレーター・閲覧者が自分の通知に登録・変更したメールアドレスへ確認のメールを送り、本人が確かめるまで通知・テスト通知・定期レポートを送らない（管理者が登録した宛先・ユーザーグループの宛先は確認なし）。`false` で以前と同じ（確認なしで送る）。[「メールの宛先の確認」](features.md#メールの宛先の確認)参照 |
 
 ## 外部への接続（プロキシ・組織の CA）

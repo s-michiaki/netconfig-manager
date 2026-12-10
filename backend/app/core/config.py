@@ -8,6 +8,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 _WEAK_SECRETS = {"change-me-in-production", "changeme", "secret", "your_jwt_secret_key_here"}
 # REDIS_PASSWORD に使える文字（URL の userinfo にそのまま書ける、予約されていない文字だけ）
 _REDIS_PASSWORD_RE = re.compile(r"[A-Za-z0-9._~-]+")
+# syslog の facility の名前 → 番号（RFC 5424 の表 1）
+_SYSLOG_FACILITIES = {
+    "kern": 0, "user": 1, "mail": 2, "daemon": 3, "auth": 4, "syslog": 5, "lpr": 6, "news": 7, "uucp": 8, "cron": 9,
+    "authpriv": 10, "ftp": 11, **{f"local{i}": 16 + i for i in range(8)},
+}
 
 
 def redis_url_with_password(url: str, password: str) -> str:
@@ -151,6 +156,15 @@ class Settings(BaseSettings):
     # 保持日数（0 なら削除しない）。毎日1回、古いものを削除する
     AUDIT_LOG_RETENTION_DAYS: int = Field(default=365, ge=0)
     TERMINAL_LOG_RETENTION_DAYS: int = Field(default=180, ge=0)
+    # --- 監査ログの外部転送（syslog）と改ざん検知（services/audit_chain.py。既定はどちらも無効） ---
+    # 転送先の syslog サーバー（ホスト名か IP。空なら転送しない）。送るのは worker（API のリクエストの中では送らない）。
+    # プロキシは使わない（直接つなぐ）。TLS には対応していない（UDP・TCP の平文）
+    AUDIT_SYSLOG_HOST: str = ""
+    AUDIT_SYSLOG_PORT: int = Field(default=514, ge=1, le=65535)
+    AUDIT_SYSLOG_PROTOCOL: Literal["udp", "tcp"] = "udp"
+    AUDIT_SYSLOG_FACILITY: str = "local6"  # kern〜local7 の名前（services/audit_chain.py の FACILITIES）
+    # 監査ログのハッシュの連鎖（改ざん検知）。syslog の転送を有効にしたときも、送る順番を決めるために計算する
+    AUDIT_HASH_CHAIN: bool = False
     # アクティビティログ（収集の結果など）の保持日数。スケジュール収集の「変更なし」で件数が増えやすいため短め
     ACTIVITY_LOG_RETENTION_DAYS: int = Field(default=90, ge=0)
     # 収集で変更が無かったときも記録するか（False なら変更あり・失敗などだけ記録）
@@ -261,6 +275,24 @@ class Settings(BaseSettings):
         ログ・画面・エラーの文には出さないこと（パスワードを含む）
         """
         return redis_url_with_password(self.REDIS_URL, self.REDIS_PASSWORD)
+
+    @field_validator("AUDIT_SYSLOG_HOST")
+    @classmethod
+    def _check_syslog_host(cls, v: str) -> str:
+        v = v.strip()
+        # ホスト名・IPv4・IPv6（角かっこなし）だけ。ポートは AUDIT_SYSLOG_PORT に書く
+        if v and not re.fullmatch(r"[A-Za-z0-9._:-]{1,253}", v):
+            raise ValueError("AUDIT_SYSLOG_HOST はホスト名か IP アドレスだけを書いてください（ポートは AUDIT_SYSLOG_PORT）")
+        return v
+
+    @field_validator("AUDIT_SYSLOG_FACILITY")
+    @classmethod
+    def _check_syslog_facility(cls, v: str) -> str:
+        v = v.strip().lower()
+        if v not in _SYSLOG_FACILITIES:
+            raise ValueError("AUDIT_SYSLOG_FACILITY は kern・user・mail・daemon・auth・syslog・lpr・news・uucp・cron・"
+                             "authpriv・ftp・local0〜local7 のどれかにしてください")
+        return v
 
     @field_validator("IDLE_TIMEOUT_MIN")
     @classmethod

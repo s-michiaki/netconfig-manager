@@ -287,6 +287,22 @@ body {
 .diff-meta { color: #8b949e; }
 .diff-view > div { white-space: pre-wrap; } /* 行頭の空白（字下げ）を詰めない */
 
+/* 左右に並べた差分（印の + - も出すので、色だけに頼らない） */
+.diff-tools { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.diff-split { display: block; min-width: 0; }
+.diff-split-head, .diff-split-row {
+  display: grid; grid-template-columns: 5ch minmax(0, 1fr) 5ch minmax(0, 1fr); column-gap: 6px;
+}
+.diff-split-head { color: #8b949e; position: sticky; top: -12px; background: #0d1117; border-bottom: 1px solid #30363d; }
+.diff-split-meta { white-space: pre-wrap; }
+.diff-no { color: #6e7681; text-align: right; user-select: none; }
+.diff-cell { white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-cell-add { color: #3fb950; background: rgba(63, 185, 80, 0.12); }
+.diff-cell-del { color: #f85149; background: rgba(248, 81, 73, 0.12); }
+.diff-cell-empty { background: rgba(139, 148, 158, 0.08); }
+.diff-mark { display: inline-block; width: 1.5ch; font-weight: 700; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
 /* ===== 世代管理（比較・保存） ===== */
 .hist-table td { vertical-align: middle; }
 .hist-picked td { background: rgba(79, 142, 247, 0.08); }

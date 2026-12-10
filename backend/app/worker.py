@@ -5,6 +5,8 @@ Celeryワーカー定義
 - dispatch_due_schedules: beat から毎分起動され、DBのスケジュールに従って収集を投入する
 - purge_audit_logs: beat から毎日起動され、保持期間を過ぎた監査ログ・ターミナル記録・コマンド実行の結果を削除する
   （失効・期限切れから 30 日を過ぎた API トークンも）
+- audit_chain_tick: 監査ログのハッシュの連鎖を埋め、syslog へ転送し、1 日 1 回連鎖を検証する（30 秒ごと。
+  AUDIT_HASH_CHAIN・AUDIT_SYSLOG_HOST が無効なら何もしない。services/audit_chain.py）
 - run_command_device: コマンド実行（表示コマンドの一括実行）の機器 1 台ぶん。実行前にもう一度コマンドを検証する
 - send_change_notification: コンフィグに変更があったときの通知（Discord / Slack / Teams / メール）
 - send_violation_notification / send_failure_notification: 違反の発生・収集の失敗の通知
@@ -61,8 +63,8 @@ from app.models import (
 )
 from app.models.command_run import STATUS_FAILED, STATUS_OK, STATUS_QUEUED, STATUS_RUNNING, STATUS_SKIPPED
 from app.services import api_tokens as api_tokens_svc
-from app.services import baseline as baseline_svc
 from app.services import (
+    audit_chain,
     collect_state,
     compliance_jobs,
     config_history,
@@ -76,6 +78,7 @@ from app.services import (
     monitoring,
     system,
 )
+from app.services import baseline as baseline_svc
 from app.services import command_run as command_run_svc
 from app.services import hostkeys as hostkeys_svc
 from app.services import ping_monitor as ping_monitor_svc
@@ -158,6 +161,9 @@ def check_command_slots(concurrency: int | None) -> bool:
     return True
 
 
+AUDIT_CHAIN_INTERVAL_SEC = 30  # 監査ログの連鎖・転送の間隔（秒）
+AUDIT_CHAIN_LOCK = "netconfig:audit:chain-lock"
+
 celery_app.conf.update(
     task_serializer="json",
     accept_content=["json"],
@@ -236,6 +242,13 @@ celery_app.conf.update(
         "purge-audit-logs": {
             "task": "app.worker.purge_audit_logs",
             "schedule": 24 * 3600.0,
+        },
+        # 監査ログの連鎖・syslog への転送・1 日 1 回の検証（無効のときはタスク側で何もしない）
+        "audit-chain-tick": {
+            "task": "app.worker.audit_chain_tick",
+            "schedule": float(AUDIT_CHAIN_INTERVAL_SEC),
+            # worker が詰まっている間に溜まった分を、あとでまとめて実行しない（次の回が同じことをする）
+            "options": {"expires": AUDIT_CHAIN_INTERVAL_SEC},
         },
     },
 )
@@ -1355,6 +1368,40 @@ def purge_audit_logs():
     if any(result.values()):
         logger.info("古いログを削除しました: %s", result)
     return result
+
+
+async def _audit_chain_tick() -> dict:
+    async with _sessionmaker()() as db:
+        return await audit_chain.tick(db)
+
+
+@celery_app.task
+def audit_chain_tick():
+    """監査ログのハッシュの連鎖を埋め、syslog へ送り、1 日 1 回検証する（beat が 30 秒ごとに呼ぶ）。
+
+    送るのは 1 つの worker だけ（Redis のロック。取れなければ今回は飛ばす）。連鎖を埋める処理は DB の行ロックでも
+    1 つずつにしているので、Redis に届かないときはロックなしで続ける（二重に送ることがあるだけで、連鎖は崩れない）
+    """
+    if not audit_chain.chain_active():
+        return {"disabled": True}
+    lock = _redis().lock(AUDIT_CHAIN_LOCK, timeout=600)
+    try:
+        got = lock.acquire(blocking=False)
+    except redis.exceptions.RedisError:
+        lock, got = None, True
+    if not got:
+        return {"skipped": True}
+    try:
+        return _run_async(_audit_chain_tick())
+    except Exception:  # noqa: BLE001 - 次の回にやり直せる。ほかのタスクに影響させない
+        logger.exception("監査ログの連鎖・転送に失敗しました")
+        return {"error": True}
+    finally:
+        if lock is not None:
+            try:
+                lock.release()
+            except redis.exceptions.RedisError:
+                pass
 
 
 # ---------------------------------------------------------------- コマンド実行（表示コマンドの一括実行）
