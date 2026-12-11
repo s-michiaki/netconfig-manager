@@ -67,6 +67,7 @@ ACTIONS = {
     "credential_profile.update": "認証情報プロファイル変更",
     "credential_profile.delete": "認証情報プロファイル削除",
     "credential_profile.takeover": "認証情報プロファイルの引き継ぎ",
+    "credential_profile.reassign": "認証情報プロファイルの機器のまとめての付け替え",
     "schedule.create": "スケジュール作成",
     "schedule.update": "スケジュール変更",
     "schedule.delete": "スケジュール削除",

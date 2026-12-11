@@ -4,9 +4,10 @@ import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
 import HelpLink from "../components/HelpLink";
 import { SavedTagSelector, type TagCount, type TagRef } from "../components/TagSelector";
+import { fmt, periodText, WEEKDAYS, type MonthMode } from "../maintenancePeriod";
 
 type Scope = "all" | "groups" | "devices" | "tags";
-type Kind = "once" | "weekly";
+type Kind = "once" | "weekly" | "monthly";
 type Status = "active" | "scheduled" | "ended" | "disabled";
 
 interface Win {
@@ -14,7 +15,8 @@ interface Win {
   group_ids: string[]; group_names: string[]; device_ids: string[]; device_names: string[];
   tag_ids: string[]; tag_names: string[];
   kind: Kind; starts_at: string | null; ends_at: string | null; weekdays: number[]; start_time: string | null;
-  duration_min: number | null; until_date: string | null; status: Status; next_start: string | null; current_end: string | null;
+  duration_min: number | null; until_date: string | null;
+  month_mode: MonthMode | null; month_day: number | null; month_nth: number | null; month_weekday: number | null; status: Status; next_start: string | null; current_end: string | null;
   target_count: number; target_empty: boolean; timezone: string; created_by: string | null; updated_by: string | null;
 }
 interface Group { id: string; name: string; color?: string | null; }
@@ -22,18 +24,16 @@ interface DeviceItem { id: string; name: string; hostname: string; }
 interface Form {
   name: string; note: string; enabled: boolean; scope: Scope; group_ids: string[]; device_ids: string[]; tags: TagRef[]; kind: Kind;
   starts_at: string; ends_at: string; weekdays: number[]; start_time: string; duration_min: string; until_date: string;
+  month_mode: MonthMode; month_day: string; month_nth: string; month_weekday: string;
 }
 
-const WEEKDAYS = ["月", "火", "水", "木", "金", "土", "日"];
 const STATUS_LABEL: Record<Status, string> = { active: "実施中", scheduled: "予定", ended: "終了", disabled: "無効" };
 const STATUS_BADGE: Record<Status, string> = { active: "badge-warning", scheduled: "badge-success", ended: "badge-neutral", disabled: "badge-neutral" };
 const EMPTY: Form = {
   name: "", note: "", enabled: true, scope: "devices", group_ids: [], device_ids: [], tags: [], kind: "once",
   starts_at: "", ends_at: "", weekdays: [], start_time: "22:00", duration_min: "120", until_date: "",
+  month_mode: "day", month_day: "1", month_nth: "1", month_weekday: "0",
 };
-
-/** サーバーの時刻（"2026-12-04T22:00"）を読みやすく */
-const fmt = (s: string | null) => (s ? s.replace("T", " ").replace(/-/g, "/") : "—");
 
 function formOf(w: Win): Form {
   return {
@@ -41,6 +41,8 @@ function formOf(w: Win): Form {
     tags: (w.tag_ids ?? []).map((id, i) => ({ id, name: w.tag_names[i] ?? id })),
     kind: w.kind, starts_at: w.starts_at ?? "", ends_at: w.ends_at ?? "", weekdays: w.weekdays, start_time: w.start_time ?? "22:00",
     duration_min: String(w.duration_min ?? 120), until_date: w.until_date ?? "",
+    month_mode: w.month_mode ?? "day", month_day: String(w.month_day ?? 1), month_nth: String(w.month_nth ?? 1),
+    month_weekday: String(w.month_weekday ?? 0),
   };
 }
 
@@ -50,8 +52,12 @@ function bodyOf(f: Form) {
     group_ids: f.scope === "groups" ? f.group_ids : [], device_ids: f.scope === "devices" ? f.device_ids : [],
     tag_ids: f.scope === "tags" ? f.tags.map((t) => t.id) : [], kind: f.kind,
     starts_at: f.kind === "once" ? f.starts_at : null, ends_at: f.kind === "once" ? f.ends_at : null,
-    weekdays: f.kind === "weekly" ? f.weekdays : [], start_time: f.kind === "weekly" ? f.start_time : null,
-    duration_min: f.kind === "weekly" ? Number(f.duration_min) : null, until_date: f.kind === "weekly" && f.until_date ? f.until_date : null,
+    weekdays: f.kind === "weekly" ? f.weekdays : [], start_time: f.kind !== "once" ? f.start_time : null,
+    duration_min: f.kind !== "once" ? Number(f.duration_min) : null, until_date: f.kind !== "once" && f.until_date ? f.until_date : null,
+    month_mode: f.kind === "monthly" ? f.month_mode : null,
+    month_day: f.kind === "monthly" && f.month_mode === "day" ? Number(f.month_day) : null,
+    month_nth: f.kind === "monthly" && f.month_mode === "nth_weekday" ? Number(f.month_nth) : null,
+    month_weekday: f.kind === "monthly" && f.month_mode === "nth_weekday" ? Number(f.month_weekday) : null,
   };
 }
 
@@ -61,14 +67,6 @@ function targetText(w: Win): string {
   if (w.scope === "tags") return `タグ: ${(w.tag_names ?? []).join("・") || "（なし）"}（どれかが付いている機器）`;
   const names = w.device_names;
   return `機器: ${names.slice(0, 3).join("・")}${names.length > 3 ? ` ほか ${names.length - 3} 台` : ""}` + (names.length ? "" : "（なし）");
-}
-
-function periodText(w: Win): string {
-  if (w.kind === "once") return `1 回だけ: ${fmt(w.starts_at)} 〜 ${fmt(w.ends_at)}`;
-  const days = w.weekdays.map((d) => WEEKDAYS[d]).join("");
-  const m = w.duration_min ?? 0;
-  const len = m % 60 === 0 ? `${m / 60} 時間` : m > 60 ? `${Math.floor(m / 60)} 時間 ${m % 60} 分` : `${m} 分`;
-  return `毎週 ${days} ${w.start_time ?? ""} から ${len}${w.until_date ? `（${w.until_date.replace(/-/g, "/")} まで）` : ""}`;
 }
 
 function WindowModal({ win, groups, devices, tags, timezone, onClose, onSaved }: {
@@ -96,8 +94,9 @@ function WindowModal({ win, groups, devices, tags, timezone, onClose, onSaved }:
       : form.kind === "once" && (!form.starts_at || !form.ends_at) ? "開始日時と終了日時を入力してください"
       : form.kind === "once" && form.ends_at <= form.starts_at ? "終了日時は開始日時より後にしてください"
       : form.kind === "weekly" && !form.weekdays.length ? "曜日を 1 つ以上選んでください"
-      : form.kind === "weekly" && !form.start_time ? "開始時刻を入力してください"
-      : form.kind === "weekly" && !(Number(form.duration_min) >= 1 && Number(form.duration_min) <= 1440) ? "長さは 1〜1440 分（24 時間）で入力してください"
+      : form.kind === "monthly" && form.month_mode === "day" && !(Number.isInteger(Number(form.month_day)) && Number(form.month_day) >= 1 && Number(form.month_day) <= 31) ? "毎月の日付は 1〜31 で入力してください"
+      : form.kind !== "once" && !form.start_time ? "開始時刻を入力してください"
+      : form.kind !== "once" && !(Number(form.duration_min) >= 1 && Number(form.duration_min) <= 1440) ? "長さは 1〜1440 分（24 時間）で入力してください"
       : "";
     if (msg) { setError(msg); setBusy(false); return; }
     try {
@@ -164,6 +163,7 @@ function WindowModal({ win, groups, devices, tags, timezone, onClose, onSaved }:
           <select id="mw-kind" value={form.kind} onChange={(e) => set("kind", e.target.value as Kind)}>
             <option value="once">1 回だけ</option>
             <option value="weekly">毎週の繰り返し</option>
+            <option value="monthly">毎月の繰り返し</option>
           </select>
         </div>
         {form.kind === "once" ? (
@@ -179,17 +179,57 @@ function WindowModal({ win, groups, devices, tags, timezone, onClose, onSaved }:
           </div>
         ) : (
           <>
-            <div className="form-group">
-              <span className="form-label">曜日（開始する日）</span>
-              <div className="mw-weekdays">
-                {WEEKDAYS.map((d, i) => (
-                  <label key={d} className="form-check">
-                    <input type="checkbox" checked={form.weekdays.includes(i)} onChange={(e) => toggle("weekdays", i, e.target.checked)} aria-label={`${d}曜日`} />
-                    {d}
-                  </label>
-                ))}
+            {form.kind === "weekly" ? (
+              <div className="form-group">
+                <span className="form-label">曜日（開始する日）</span>
+                <div className="mw-weekdays">
+                  {WEEKDAYS.map((d, i) => (
+                    <label key={d} className="form-check">
+                      <input type="checkbox" checked={form.weekdays.includes(i)} onChange={(e) => toggle("weekdays", i, e.target.checked)} aria-label={`${d}曜日`} />
+                      {d}
+                    </label>
+                  ))}
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="form-group">
+                <label className="form-label" htmlFor="mw-month-mode">毎月の指定</label>
+                <select id="mw-month-mode" value={form.month_mode} onChange={(e) => set("month_mode", e.target.value as MonthMode)}>
+                  <option value="day">日付（毎月 N 日）</option>
+                  <option value="last_day">月末（その月の最終日）</option>
+                  <option value="nth_weekday">第 N 何曜日</option>
+                </select>
+                {form.month_mode === "day" && (
+                  <>
+                    <label className="form-label" htmlFor="mw-month-day" style={{ marginTop: 8 }}>日（1〜31）</label>
+                    <input id="mw-month-day" type="number" min={1} max={31} value={form.month_day} onChange={(e) => set("month_day", e.target.value)} />
+                    <p className="topo-muted topo-small" style={{ marginTop: 4 }}>
+                      その日が無い月（29・30・31 日）は、その月は実施しません（通知を止めません。月末には寄せません）。月末に行うときは「月末」を選んでください。
+                    </p>
+                  </>
+                )}
+                {form.month_mode === "nth_weekday" && (
+                  <div className="cmp-row3" style={{ gridTemplateColumns: "1fr 1fr", marginTop: 8 }}>
+                    <div className="form-group">
+                      <label className="form-label" htmlFor="mw-month-nth">第 N</label>
+                      <select id="mw-month-nth" value={form.month_nth} onChange={(e) => set("month_nth", e.target.value)}>
+                        <option value="1">第 1</option>
+                        <option value="2">第 2</option>
+                        <option value="3">第 3</option>
+                        <option value="4">第 4</option>
+                        <option value="-1">最終</option>
+                      </select>
+                    </div>
+                    <div className="form-group">
+                      <label className="form-label" htmlFor="mw-month-weekday">曜日</label>
+                      <select id="mw-month-weekday" value={form.month_weekday} onChange={(e) => set("month_weekday", e.target.value)}>
+                        {WEEKDAYS.map((d, i) => <option key={d} value={String(i)}>{d}曜日</option>)}
+                      </select>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
             <div className="cmp-row3" style={{ gridTemplateColumns: "1fr 1fr 1fr" }}>
               <div className="form-group">
                 <label className="form-label" htmlFor="mw-time">開始時刻</label>
@@ -290,7 +330,10 @@ export default function MaintenancePage() {
                       {w.target_empty ? <span className="badge badge-warning">対象なし（何も止めません）</span> : `${w.target_count} 台`}
                     </div>
                   </td>
-                  <td className="topo-small">{periodText(w)}</td>
+                  <td className="topo-small">
+                    {periodText(w)}
+                    {w.kind === "monthly" && !w.month_mode && <div><span className="badge badge-warning">働いていません</span></div>}
+                  </td>
                   <td>
                     {canWrite ? (
                       <button className={`badge review-badge-btn ${STATUS_BADGE[w.status]}`} title="クリックで有効・無効を切り替え" onClick={() => toggle(w)}>

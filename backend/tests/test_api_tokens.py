@@ -89,6 +89,8 @@ ROUTES = {
     "POST /api/credential-profiles/": S,
     "PUT /api/credential-profiles/{profile_id}": S,
     "POST /api/credential-profiles/{profile_id}/takeover": S,
+    "GET /api/credential-profiles/{profile_id}/devices": T,
+    "POST /api/credential-profiles/{profile_id}/reassign": S,
     "DELETE /api/credential-profiles/{profile_id}": S,
     # コンフィグ
     "GET /api/configs/compare": T,

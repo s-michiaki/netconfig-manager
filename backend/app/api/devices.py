@@ -386,11 +386,27 @@ def _filter_devices(devices: list[Device], refs: _Refs, f: DeviceFilter) -> list
 
 
 @router.get("/", response_model=list[DeviceResponse], dependencies=[Depends(require(Perm.DEVICE_READ))])
-async def list_devices(f: DeviceFilter = Depends(device_filter), db: AsyncSession = Depends(get_db)):
-    """機器の一覧。tag（複数・既定は AND、tag_mode=any で OR）・location・owner（部分一致）で絞り込める"""
+async def list_devices(
+    response: Response,
+    f: DeviceFilter = Depends(device_filter),
+    limit: int | None = Query(None, ge=1, le=500, description="返す件数（1〜500）。省略すると offset 以降をすべて返す"),
+    offset: int | None = Query(None, ge=0, description="読み飛ばす件数。省略すると先頭から"),
+    db: AsyncSession = Depends(get_db),
+):
+    """機器の一覧（名前順）。tag（複数・既定は AND、tag_mode=any で OR）・location・owner（部分一致）で絞り込める。
+
+    limit・offset を指定すると、絞り込んだあとの並びから切り出す。このときだけ、応答のヘッダー X-Total-Count に
+    絞り込み後の全件数を入れる（本文は今までどおり配列）。どちらも省略すると全件（ヘッダーなし）
+    """
+    # 名前は一意なので、並びは同じ値でぶれない（id を足す必要はない）
     result = await db.execute(select(Device).order_by(Device.name))
     refs = await _refs(db)
-    return [_to_response(d, refs) for d in _filter_devices(list(result.scalars().all()), refs, f)]
+    devices = _filter_devices(list(result.scalars().all()), refs, f)
+    if limit is not None or offset is not None:
+        response.headers["X-Total-Count"] = str(len(devices))
+        start = offset or 0
+        devices = devices[start:start + limit] if limit is not None else devices[start:]
+    return [_to_response(d, refs) for d in devices]
 
 
 @router.get("/export", dependencies=[Depends(require(Perm.DEVICE_READ))])

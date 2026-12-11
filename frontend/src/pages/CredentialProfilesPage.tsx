@@ -2,6 +2,7 @@ import { ChangeEvent, useEffect, useState } from "react";
 import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
 import HelpLink from "../components/HelpLink";
+import ProfileDevicesModal from "../components/ProfileDevicesModal";
 
 export interface CredentialProfile {
   id: string;
@@ -254,6 +255,9 @@ export default function CredentialProfilesPage() {
   const [modal, setModal] = useState<{ profile: CredentialProfile | null } | null>(null);
   const [error, setError] = useState("");
   const [options, setOptions] = useState<ShareOptions | null>(null);
+  // 使っている機器の一覧を開いているプロファイルの ID（表示には、読み直した一覧の新しい値を使う）
+  const [devicesOfId, setDevicesOfId] = useState<string | null>(null);
+  const devicesOf = devicesOfId ? items.find((p) => p.id === devicesOfId) ?? null : null;
 
   const load = () =>
     api.get<CredentialProfile[]>("/credential-profiles/").then((r) => setItems(r.data)).catch((e) => setError(errorMessage(e)));
@@ -291,6 +295,10 @@ export default function CredentialProfilesPage() {
   return (
     <div className="page">
       {modal && <ProfileModal profile={modal.profile} options={options} onClose={() => setModal(null)} onSaved={load} />}
+      {devicesOf && (
+        <ProfileDevicesModal profile={devicesOf} profiles={items} canWrite={canWrite}
+          onClose={() => setDevicesOfId(null)} onChanged={load} />
+      )}
       <div className="page-header">
         <span className="page-title">認証情報プロファイル<HelpLink topic="credential-profiles" /></span>
         {canWrite && <button className="btn btn-primary" onClick={() => setModal({ profile: null })}>＋ 追加</button>}
@@ -301,7 +309,7 @@ export default function CredentialProfilesPage() {
         <p style={{ fontSize: 12, color: "var(--color-muted)", marginBottom: 14 }}>
           同じアカウント（ユーザー名・パスワード・Enable・SSH 鍵）を使う機器が多いときは、ここで 1 つ作り、デバイスの編集で選びます。
           パスワードを変えるときはプロファイルを直すだけで、それを使う全機器の次の接続（収集・ターミナル・FW ヒット数）に反映されます。
-          使用中のプロファイルは削除できません。
+          使用中のプロファイルは削除できません。「使用デバイス」の台数を押すと、使っている機器の一覧を開き、別のプロファイルへまとめて付け替えられます。
           <br />
           編集・削除できるのは所有者と「管理」のユーザーグループ、機器に割り当てられるのは加えて「使用」のユーザーグループのメンバーだけです。
         </p>
@@ -330,7 +338,14 @@ export default function CredentialProfilesPage() {
                   {p.has_private_key && <span className="badge badge-neutral" style={{ marginRight: 4 }} title={p.key_info ?? ""}>秘密鍵</span>}
                   {p.has_enable_secret && <span className="badge badge-neutral">Enable</span>}
                 </td>
-                <td style={{ fontSize: 12 }}>{p.device_count}台</td>
+                <td style={{ fontSize: 12 }}>
+                  {p.device_count > 0 ? (
+                    <button className="btn" style={{ padding: "2px 8px", fontSize: 11 }} onClick={() => setDevicesOfId(p.id)}
+                      title="使っている機器の一覧を開きます（別のプロファイルへまとめて付け替えられます）">
+                      {p.device_count}台
+                    </button>
+                  ) : "0台"}
+                </td>
                 <td style={{ fontSize: 12 }}>{p.owner_name ?? <span className="topo-muted">（所有者なし）</span>}</td>
                 <td style={{ fontSize: 12 }}>
                   {p.manage_groups.map((g) => (

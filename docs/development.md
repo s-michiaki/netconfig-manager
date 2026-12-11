@@ -215,7 +215,7 @@ netconfig-manager/
 │       │   ├── topology.py      # TopologyMap（構成図）
 │       │   ├── compliance.py    # ComplianceRule / ComplianceResult / ComplianceException
 │       │   ├── ignore_rule.py   # ConfigIgnoreRule（収集時に無視する行の正規表現。機種・機器ごと）
-│       │   ├── maintenance.py   # MaintenanceWindow（メンテナンス時間帯。対象・1 回だけ／毎週の期間）
+│       │   ├── maintenance.py   # MaintenanceWindow（メンテナンス時間帯。対象・1 回だけ／毎週／毎月の期間）
 │       │   ├── command_run.py   # CommandRun / CommandResult（コマンド実行の実行と、機器ごとの結果。出力は暗号化）
 │       │   ├── api_token.py     # ApiToken（API トークン。値はハッシュだけ保存）
 │       │   ├── activity.py      # ActivityLog（システムで起きたこと）

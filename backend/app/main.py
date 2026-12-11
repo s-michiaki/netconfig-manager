@@ -146,7 +146,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="NetConfig Manager API",
     description="ネットワーク機器のコンフィグ収集・世代管理システム",
-    version="1.78.0",
+    version="1.79.0",
     lifespan=lifespan,
     # Swagger UI・ReDoc（CDN のスクリプトを読む）は使わない。API の一覧は DOCS_ENABLED のときだけ、外部のスクリプトを
     # 使わない /docs と /openapi.json を出す（下の install_api_docs）。本番では python -m app.tools.api_list で見る
@@ -162,6 +162,7 @@ if settings.cors_origins:
         allow_credentials=False,  # 認証は Authorization ヘッダーで行うため Cookie は不要
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
+        expose_headers=["X-Total-Count"],  # 機器の一覧のページ分け（limit・offset）の全件数。別オリジンのブラウザから読む用
     )
 
 # ルーター全体でログインを必須にし、各エンドポイントで require(Perm.xxx) により権限を確認する。

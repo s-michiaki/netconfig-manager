@@ -4,11 +4,15 @@
   - 1 回だけ: starts_at <= now < ends_at（開始の瞬間は中、終了の瞬間は外）
   - 毎週: settings.TIMEZONE の壁時計で「曜日 + 開始時刻」から duration_min 分（経過時間）。日をまたいでよい。
     夏時間のある地域でも、毎週同じ壁時計の時刻に始まる（存在しない時刻は夏時間の切り替えの直後にずれる）
+  - 毎月: 毎週と同じ持ち方（開始時刻 + duration_min 分の経過時間。日・月をまたいでよい。夏時間の扱いも同じ）。
+    始まる日は month_rule で決める: 毎月 N 日（その月に無い日は、その月は実施しない＝月末に寄せない）/ 月末（最終日）/
+    第 N（1〜4・最終）何曜日。始まる日の判定は壁時計の日付（month_rule_matches。純粋な関数）
 - 対象の判定は機器ごと（機器の所属グループは、そのときの値を見る。機器・グループが消えたら対象から外れる）。
   タグ（scope=tags）は、判定のときにそのタグがどれか 1 つでも付いている機器（OR）。あとで付けた機器も入り、外した機器は外れる
 - 通知を止める所は services/notify.py の mute_filter（機器に関する通知）と services/ping_monitor.py
   （Ping 監視。「通知済み」の印を時間帯の中では付けない）
 """
+import calendar
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -28,7 +32,9 @@ MAX_ONCE_MIN = 7 * 24 * 60  # 1 回だけの時間帯の長さの上限（7 日�
 MAX_WEEKLY_MIN = 24 * 60  # 毎週の繰り返しの 1 回の長さの上限（24 時間）
 MAX_TARGETS = 1000  # 機器・グループの選択数の上限
 SCOPES = ("all", "groups", "devices", "tags")
-KINDS = ("once", "weekly")
+KINDS = ("once", "weekly", "monthly")
+MONTH_MODES = ("day", "last_day", "nth_weekday")
+MONTHLY_AHEAD_DAYS = 62  # 「次に始まる日時」を探す日数（31 日は、無い月を飛ばして最大 61 日あく（8/31 → 10/31 など））
 WEEKDAY_LABELS = "月火水木金土日"
 
 
@@ -67,6 +73,65 @@ def _weekly_spans(w: MaintenanceWindow, now: datetime, back: int = 2, ahead: int
     return out
 
 
+def _int(v) -> int | None:
+    """整数だけ（bool は整数として扱わない。JSON の true が 1 日になるのを防ぐ）"""
+    return v if type(v) is int else None
+
+
+def clean_month_rule(rule) -> dict | None:
+    """毎月の規則を、型の合うものだけにした dict に直す。規則として働かない（NULL・壊れている）ときは None"""
+    if not isinstance(rule, dict):
+        return None
+    mode = rule.get("mode")
+    if mode == "last_day":
+        return {"mode": mode}
+    if mode == "day":
+        day = _int(rule.get("day"))
+        return {"mode": mode, "day": day} if day is not None and 1 <= day <= 31 else None
+    if mode == "nth_weekday":
+        n, wd = _int(rule.get("nth")), _int(rule.get("weekday"))
+        if n in (1, 2, 3, 4, -1) and wd is not None and 0 <= wd <= 6:
+            return {"mode": mode, "nth": n, "weekday": wd}
+    return None
+
+
+def month_rule_matches(rule: dict | None, d: date) -> bool:
+    """毎月の規則で、その日（壁時計の日付）に時間帯が始まるか。規則が壊れているときは False（何も止めない）。
+
+    day: 毎月 N 日（その月に無い日は False＝その月は実施しない）/ last_day: その月の最終日 /
+    nth_weekday: 第 nth（1〜4。-1 = 最終）の weekday（0=月曜〜6=日曜）。第 5 は扱わない（無い月があるため）
+    """
+    rule = clean_month_rule(rule)
+    if rule is None:
+        return False
+    if rule["mode"] == "day":
+        return d.day == rule["day"]  # 無い日は d.day が一致せず、その月は実施しない
+    last = calendar.monthrange(d.year, d.month)[1]
+    if rule["mode"] == "last_day":
+        return d.day == last
+    if d.weekday() != rule["weekday"]:
+        return False
+    if rule["nth"] == -1:
+        return d.day + 7 > last
+    return (d.day - 1) // 7 + 1 == rule["nth"]
+
+
+def _monthly_spans(w: MaintenanceWindow, now: datetime, back: int = 2, ahead: int = 0) -> list[tuple[datetime, datetime]]:
+    """今日を中心に、前 back 日〜先 ahead 日に始まる毎月の時間帯（UTC の開始・終了）"""
+    rule = w.month_rule
+    if not w.start_time or not w.duration_min or not rule:
+        return []
+    today = to_local(now).date()
+    out = []
+    for i in range(-back, ahead + 1):
+        d = today + timedelta(days=i)
+        if not month_rule_matches(rule, d) or (w.until_date is not None and d > w.until_date):
+            continue
+        s = _start_utc(d, w.start_time)
+        out.append((s, s + timedelta(minutes=w.duration_min)))
+    return out
+
+
 def current_span(w: MaintenanceWindow, now: datetime) -> tuple[datetime, datetime] | None:
     """いま中なら、その時間帯の (開始, 終了)（UTC。naive）。無効・外なら None"""
     if not w.is_enabled:
@@ -75,7 +140,8 @@ def current_span(w: MaintenanceWindow, now: datetime) -> tuple[datetime, datetim
         if w.starts_at and w.ends_at and w.starts_at <= now < w.ends_at:
             return w.starts_at, w.ends_at
         return None
-    for s, e in _weekly_spans(w, now):
+    spans = _monthly_spans(w, now) if w.kind == "monthly" else _weekly_spans(w, now)
+    for s, e in spans:
         if s <= now < e:
             return s, e
     return None
@@ -87,7 +153,8 @@ def next_start(w: MaintenanceWindow, now: datetime) -> datetime | None:
         return None
     if w.kind == "once":
         return w.starts_at if w.starts_at and w.starts_at > now else None
-    starts = [s for s, _ in _weekly_spans(w, now) if s > now]
+    spans = _monthly_spans(w, now, ahead=MONTHLY_AHEAD_DAYS) if w.kind == "monthly" else _weekly_spans(w, now)
+    starts = [s for s, _ in spans if s > now]
     return min(starts) if starts else None
 
 

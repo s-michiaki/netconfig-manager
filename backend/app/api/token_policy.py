@@ -43,9 +43,11 @@ TOKEN_ALLOWED: frozenset[str] = frozenset({
     "DELETE /api/device-groups/{group_id}",
     "POST /api/device-groups/{group_id}/collect",
     "POST /api/device-groups/assign",
-    # 踏み台・認証情報プロファイルは一覧（秘密の値は返さない）だけ
+    # 踏み台・認証情報プロファイルは一覧（秘密の値は返さない）だけ。プロファイルを使っている機器の一覧も同じ
+    # （まとめての付け替えは、1 台ずつの機器の編集と同じくログインが必要）
     "GET /api/jump-hosts/",
     "GET /api/credential-profiles/",
+    "GET /api/credential-profiles/{profile_id}/devices",
     # コンフィグ（履歴・差分・内容・検索・コメント・基準の世代・変更の確認）
     "GET /api/configs/compare",
     "GET /api/configs/{device_id}/history",

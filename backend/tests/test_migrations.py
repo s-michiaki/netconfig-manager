@@ -44,7 +44,7 @@ def test_legacy_db_is_stamped_and_upgraded(monkeypatch, with_users):
     migrate.run_migrations()  # 2回目は何もしない（冪等）
 
     con = sqlite3.connect(path)
-    assert con.execute("select version_num from alembic_version").fetchone()[0] == "0050_audit_chain"
+    assert con.execute("select version_num from alembic_version").fetchone()[0] == "0051_monthly_maintenance"
     cols = [r[1] for r in con.execute("pragma table_info(devices)")]
     assert "jump_host_id" in cols and "private_key" in cols and "credential_profile_id" in cols
     # 既存の機器はプロファイルなし・ユーザー名はそのまま（今までどおり機器側の認証情報で接続する）
@@ -500,5 +500,83 @@ def test_0049_on_postgresql(monkeypatch):
         cols = asyncio.run(run(lambda c: [r[0] for r in c.execute(text(
             "select column_name from information_schema.columns where table_name = 'terminal_sessions'"))]))
         assert "end_kind" not in cols and "end_reason" in cols
+    finally:
+        stop()
+
+
+def _seed_0051(con):
+    """0050 の DB に、1 回だけ・毎週の時間帯を入れる（0051 で意味が変わらないことの確認用）"""
+    con.execute("insert into maintenance_windows (id, name, is_enabled, scope, kind, starts_at, ends_at, created_at, updated_at)"
+                " values ('mw1', '入れ替え', true, 'all', 'once', '2030-01-01 00:00:00', '2030-01-01 01:00:00',"
+                " '2026-01-01', '2026-01-01')")
+    con.execute("insert into maintenance_windows (id, name, is_enabled, scope, kind, weekdays_json, start_time, duration_min,"
+                " created_at, updated_at) values ('mw2', '定例', true, 'all', 'weekly', '[4]', '22:00', 120, '2026-01-01', '2026-01-01')")
+
+
+def _check_0051(q):
+    """既存の行の month_rule_json は NULL。それ以外の値はそのまま"""
+    assert q("select id, kind, weekdays_json, start_time, duration_min, month_rule_json from maintenance_windows"
+             " where id in ('mw1', 'mw2') order by id") == [
+        ("mw1", "once", None, None, None, None), ("mw2", "weekly", "[4]", "22:00", 120, None)]
+
+
+def test_0051_monthly_maintenance_sqlite(monkeypatch):
+    """0051: メンテナンス時間帯に month_rule_json を足す。既存の行は変わらず、downgrade で列だけ外す（monthly の行は残る）"""
+    from alembic import command
+
+    path = f"{TMP}/m0051.db"
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{path}")
+    cfg = migrate._alembic_config()
+    command.upgrade(cfg, "0050_audit_chain")
+    con = sqlite3.connect(path)
+    _seed_0051(con)
+    con.commit()
+    command.upgrade(cfg, "0051_monthly_maintenance")
+    _check_0051(lambda x: con.execute(x).fetchall())
+    con.execute("insert into maintenance_windows (id, name, is_enabled, scope, kind, start_time, duration_min, month_rule_json,"
+                " created_at, updated_at) values ('mw3', '月次', true, 'all', 'monthly', '02:00', 60, '{\"mode\": \"last_day\"}',"
+                " '2026-01-01', '2026-01-01')")
+    con.commit()
+    command.downgrade(cfg, "0050_audit_chain")
+    cols = {r[1] for r in con.execute("pragma table_info(maintenance_windows)")}
+    assert "month_rule_json" not in cols and "kind" in cols
+    assert con.execute("select count(*) from maintenance_windows where id in ('mw1', 'mw2', 'mw3')").fetchone()[0] == 3
+    # 古い版は monthly を毎週として読むが、曜日（weekdays_json）が空なので、何も止めない
+    assert con.execute("select kind, weekdays_json from maintenance_windows where id = 'mw3'").fetchone() == ("monthly", None)
+    command.upgrade(cfg, "0051_monthly_maintenance")  # 戻して上げ直せる
+    con.close()
+
+
+def test_0051_on_postgresql(monkeypatch):
+    """0051 を PostgreSQL 16 でも（upgrade・downgrade）。起動できない環境では skip"""
+    import asyncio
+
+    from alembic import command
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from test_metrics import _pg_server
+
+    port, stop = _pg_server()
+    url = f"postgresql+asyncpg://pg@127.0.0.1:{port}/postgres"
+    try:
+        monkeypatch.setattr(settings, "DATABASE_URL", url)
+        cfg = migrate._alembic_config()
+        command.upgrade(cfg, "0050_audit_chain")
+
+        async def run(fn):
+            engine = create_async_engine(url)
+            try:
+                async with engine.begin() as conn:
+                    return await conn.run_sync(fn)
+            finally:
+                await engine.dispose()
+
+        asyncio.run(run(lambda c: _seed_0051(type("C", (), {"execute": lambda self, q: c.execute(text(q))})())))
+        command.upgrade(cfg, "0051_monthly_maintenance")
+        asyncio.run(run(lambda c: _check_0051(lambda q: [tuple(r) for r in c.execute(text(q))])))
+        command.downgrade(cfg, "0050_audit_chain")
+        cols = asyncio.run(run(lambda c: [r[0] for r in c.execute(text(
+            "select column_name from information_schema.columns where table_name = 'maintenance_windows'"))]))
+        assert "month_rule_json" not in cols and "kind" in cols
     finally:
         stop()

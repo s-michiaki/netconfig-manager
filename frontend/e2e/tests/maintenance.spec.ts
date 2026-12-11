@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { USERS, login, openNav } from "./helpers";
 
 async function authHeaders(page: Page) {
@@ -244,6 +244,55 @@ test("対象をタグで選ぶと、判定のときにタグが付いている�
   } finally {
     await removeAll(page);
     for (const id of made) await page.request.delete(`/api/devices/${id}`, { headers });
+    await ctx.close();
+  }
+});
+
+test("毎月の繰り返し（日付・月末・第 N 曜日）を登録でき、一覧に期間が出る", async ({ browser }) => {
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+  await login(page, USERS.admin);
+  try {
+    await openNav(page, "/maintenance");
+    const add = async (name: string, fill: (m: Locator) => Promise<void>) => {
+      await page.getByRole("button", { name: "＋ 追加" }).click();
+      const m = page.getByRole("dialog", { name: "メンテナンス時間帯の追加" });
+      await m.getByLabel("名前").fill(name);
+      await m.getByLabel("対象", { exact: true }).selectOption("all");
+      await m.getByLabel("期間").selectOption("monthly");
+      await fill(m);
+      await m.getByLabel("開始時刻").fill("02:00");
+      await m.getByLabel(/^長さ/).fill("120");
+      await m.getByRole("button", { name: "保存" }).click();
+      await expect(m).toHaveCount(0);
+    };
+
+    // 日付（範囲外はエラー。29 日以降は「無い月は実施しない」の説明が出る）
+    await page.getByRole("button", { name: "＋ 追加" }).click();
+    const bad = page.getByRole("dialog", { name: "メンテナンス時間帯の追加" });
+    await bad.getByLabel("名前").fill("月次の定例");
+    await bad.getByLabel("対象", { exact: true }).selectOption("all");
+    await bad.getByLabel("期間").selectOption("monthly");
+    await expect(bad.getByText(/その日が無い月（29・30・31 日）は、その月は実施しません/)).toBeVisible();
+    await bad.getByLabel(/^日（1〜31）/).fill("32");
+    await bad.getByRole("button", { name: "保存" }).click();
+    await expect(bad.getByRole("alert")).toContainText("毎月の日付は 1〜31 で入力してください");
+    await bad.getByRole("button", { name: "キャンセル" }).click();
+
+    await add("月次の定例", async (m) => { await m.getByLabel(/^日（1〜31）/).fill("15"); });
+    await add("月末の作業", async (m) => { await m.getByLabel("毎月の指定").selectOption("last_day"); });
+    await add("第 2 火曜の作業", async (m) => {
+      await m.getByLabel("毎月の指定").selectOption("nth_weekday");
+      await m.getByLabel("第 N", { exact: true }).selectOption("2");
+      await m.getByLabel("曜日", { exact: true }).selectOption("1");
+    });
+    const rows = page.locator("table.data-table tbody tr");
+    await expect(rows.filter({ hasText: "月次の定例" })).toContainText("毎月 15 日 02:00 から 2 時間");
+    await expect(rows.filter({ hasText: "月末の作業" })).toContainText("毎月 月末 02:00 から 2 時間");
+    await expect(rows.filter({ hasText: "第 2 火曜の作業" })).toContainText("毎月 第 2 火曜 02:00 から 2 時間");
+    await expect(rows.filter({ hasText: "月次の定例" }).getByRole("button", { name: /^(予定|実施中)$/ })).toBeVisible();
+  } finally {
+    await removeAll(page);
     await ctx.close();
   }
 });

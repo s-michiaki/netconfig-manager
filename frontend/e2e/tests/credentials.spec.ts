@@ -166,3 +166,77 @@ test("ほかの管理者のプロファイルは編集・割り当てできず�
     await removeUser();
   }
 });
+
+test("使っている機器の一覧から、別のプロファイルへまとめて付け替える（事前確認 → 実行）", async ({ page }) => {
+  const FROM = "E2E-付け替え元";
+  const TO = "E2E-付け替え先";
+  const DEVICES = ["E2E-RS-1", "E2E-RS-2"];
+  await login(page);
+  const headers = await authHeaders(page);
+  /** 作ったデータを消す（e2e の DB は全テストで共有。機器を先に消してからプロファイルを消す） */
+  const remove = async () => {
+    const devices: { id: string; name: string }[] = await (await page.request.get("/api/devices/", { headers })).json();
+    for (const d of devices.filter((x) => DEVICES.includes(x.name))) {
+      expect((await page.request.delete(`/api/devices/${d.id}`, { headers })).status()).toBe(204);
+    }
+    const profiles: { id: string; name: string }[] = await (await page.request.get("/api/credential-profiles/", { headers })).json();
+    for (const p of profiles.filter((x) => x.name === FROM || x.name === TO)) {
+      expect((await page.request.delete(`/api/credential-profiles/${p.id}`, { headers })).status()).toBe(204);
+    }
+  };
+  await remove(); // 前回の失敗で残っていても同じ結果になるように
+  try {
+    const ids: Record<string, string> = {};
+    for (const name of [FROM, TO]) {
+      const r = await page.request.post("/api/credential-profiles/", {
+        headers, data: { name, username: name === FROM ? "old-account" : "new-account", password: "e2e-secret-pw" },
+      });
+      expect(r.status()).toBe(201);
+      ids[name] = (await r.json()).id;
+    }
+    for (const [i, name] of DEVICES.entries()) {
+      const r = await page.request.post("/api/devices/", {
+        headers, data: { name, hostname: `192.0.2.${31 + i}`, platform: "cisco_ios", credential_profile_id: ids[FROM] },
+      });
+      expect(r.status()).toBe(201);
+    }
+
+    await openNav(page, "/credential-profiles");
+    const fromRow = page.locator("tr", { hasText: FROM });
+    await fromRow.getByRole("button", { name: "2台" }).click();
+    const modal = page.locator(".modal");
+    await expect(modal.locator(".modal-title")).toHaveText(`使っている機器: ${FROM}`);
+    for (const name of DEVICES) await expect(modal).toContainText(name);
+    await expect(modal).toContainText("192.0.2.31");
+    await expect(modal).not.toContainText("e2e-secret-pw");
+    // 選ぶまでは付け替えに進めない
+    await expect(modal.getByRole("button", { name: "別のプロファイルへ付け替える" })).toBeDisabled();
+    await modal.getByLabel("表示中の機器をすべて選択").check();
+    await modal.getByRole("button", { name: "別のプロファイルへ付け替える" }).click();
+    await expect(modal.getByRole("button", { name: "付け替える", exact: true })).toBeDisabled(); // 事前確認の前は実行できない
+    await modal.getByLabel("付け替え先の認証情報プロファイル").selectOption({ label: `${TO}（new-account）` });
+    await modal.getByRole("button", { name: "事前確認" }).click();
+    await expect(modal.getByTestId("reassign-preview")).toContainText(`2 台の機器を「${FROM}」から「${TO}」へ付け替えます`);
+    // 確認のあとで付け替え先を変えると、確認を取り直すまで実行できない
+    const target = modal.getByLabel("付け替え先の認証情報プロファイル");
+    await target.selectOption({ label: "選んでください" });
+    await expect(modal.getByRole("button", { name: "付け替える", exact: true })).toBeDisabled();
+    await target.selectOption({ label: `${TO}（new-account）` });
+    await expect(modal.getByRole("button", { name: "付け替える", exact: true })).toBeDisabled();
+    await modal.getByRole("button", { name: "事前確認" }).click();
+    await expect(modal.getByTestId("reassign-preview")).toContainText(`2 台の機器を「${FROM}」から「${TO}」へ付け替えます`);
+    // 事前確認では何も変わらない
+    const before: { credential_profile_id: string | null; name: string }[] =
+      await (await page.request.get("/api/devices/", { headers })).json();
+    expect(before.filter((d) => DEVICES.includes(d.name)).every((d) => d.credential_profile_id === ids[FROM])).toBe(true);
+
+    await modal.getByRole("button", { name: "付け替える", exact: true }).click();
+    await expect(modal).toContainText(`2 台を「${TO}」へ付け替えました`);
+    await expect(modal).toContainText("このプロファイルを使っている機器はありません");
+    await modal.getByRole("button", { name: "閉じる" }).click();
+    await expect(page.locator("tr", { hasText: TO })).toContainText("2台");
+    await expect(fromRow).toContainText("0台");
+  } finally {
+    await remove();
+  }
+});

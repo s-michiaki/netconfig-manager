@@ -13,7 +13,7 @@ from datetime import date, datetime, timedelta
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -68,7 +68,7 @@ class WindowIn(BaseModel):
     group_ids: list[Id] = []
     device_ids: list[Id] = []
     tag_ids: list[Id] = []  # scope=tags のとき。どれか 1 つでも付いている機器（OR）
-    kind: Literal["once", "weekly"]
+    kind: Literal["once", "weekly", "monthly"]
     # 1 回だけ（TIMEZONE の壁時計）
     starts_at: str | None = None
     ends_at: str | None = None
@@ -77,6 +77,12 @@ class WindowIn(BaseModel):
     start_time: str | None = None
     duration_min: int | None = None
     until_date: date | None = None
+    # 毎月（start_time・duration_min・until_date は毎週と共通）
+    month_mode: Literal["day", "last_day", "nth_weekday"] | None = None
+    # strict: true / "15" を整数として通さない
+    month_day: Annotated[int, Field(strict=True)] | None = None  # day のとき 1〜31（その月に無い日は、その月は実施しない）
+    month_nth: Annotated[int, Field(strict=True)] | None = None  # nth_weekday のとき 1〜4 または -1（最終）
+    month_weekday: Annotated[int, Field(strict=True)] | None = None  # nth_weekday のとき 0（月曜）〜 6（日曜）
 
     @field_validator("until_date")
     @classmethod
@@ -125,9 +131,29 @@ class WindowIn(BaseModel):
                 raise ValueError(f"1 回だけの時間帯は {svc.MAX_ONCE_MIN // 1440} 日までです。長い作業は分けて登録してください")
             self.starts_at, self.ends_at = s.isoformat(timespec="minutes"), e.isoformat(timespec="minutes")
             self.weekdays, self.start_time, self.duration_min, self.until_date = [], None, None, None
+            self.month_mode = self.month_day = self.month_nth = self.month_weekday = None
         else:
-            if not self.weekdays:
-                raise ValueError("曜日を 1 つ以上選んでください")
+            if self.kind == "weekly":
+                if not self.weekdays:
+                    raise ValueError("曜日を 1 つ以上選んでください")
+                self.month_mode = self.month_day = self.month_nth = self.month_weekday = None
+            else:
+                if self.weekdays:
+                    raise ValueError("毎月では weekdays は使えません。第 N 何曜日は month_weekday で指定してください")
+                if self.month_mode is None:
+                    raise ValueError("毎月の指定の仕方（日付・月末・第 N 何曜日）を選んでください")
+                if self.month_mode == "day":
+                    if self.month_day is None or not 1 <= self.month_day <= 31:
+                        raise ValueError("毎月の日付は 1〜31 で指定してください")
+                    self.month_nth = self.month_weekday = None
+                elif self.month_mode == "last_day":
+                    self.month_day = self.month_nth = self.month_weekday = None
+                else:
+                    if self.month_nth is None or self.month_nth not in (1, 2, 3, 4, -1):
+                        raise ValueError("第 N は 1〜4 または -1（最終）で指定してください")
+                    if self.month_weekday is None or not 0 <= self.month_weekday <= 6:
+                        raise ValueError("曜日は 0（月曜）〜 6（日曜）で指定してください")
+                    self.month_day = None
             if not self.start_time or not _TIME_RE.match(self.start_time):
                 raise ValueError("開始時刻は 22:00 の形式で指定してください")
             if self.duration_min is None or not 1 <= self.duration_min <= svc.MAX_WEEKLY_MIN:
@@ -155,6 +181,10 @@ class WindowOut(BaseModel):
     start_time: str | None
     duration_min: int | None
     until_date: str | None
+    month_mode: str | None = None  # monthly のとき: day / last_day / nth_weekday
+    month_day: int | None = None
+    month_nth: int | None = None
+    month_weekday: int | None = None
     status: str  # active（実施中）/ scheduled（予定）/ ended（終了）/ disabled（無効）
     next_start: str | None  # 次に始まる日時（TIMEZONE の壁時計）
     current_end: str | None  # 実施中のときの終了日時（同上）
@@ -188,6 +218,7 @@ async def _out(db: AsyncSession, w: MaintenanceWindow, now: datetime) -> WindowO
     empty = not (t.all or t.group_ids or t.device_ids or t.tag_ids)
     tags = (await device_tags.setting_tags(db, MaintenanceWindowTag, "window_id", [w.id])).get(w.id, []) \
         if w.scope == "tags" else []
+    rule = svc.clean_month_rule(w.month_rule) or {}  # 型の合わない・壊れた規則は None に落とす（一覧を 500 にしない）
     return WindowOut(
         id=w.id, name=w.name, note=w.note, enabled=w.is_enabled, scope=w.scope,
         group_ids=[g for g in w.group_ids if g in gnames], group_names=[gnames[g] for g in w.group_ids if g in gnames],
@@ -195,6 +226,7 @@ async def _out(db: AsyncSession, w: MaintenanceWindow, now: datetime) -> WindowO
         tag_ids=[i for i, _ in tags], tag_names=[n for _, n in tags],
         kind=w.kind, starts_at=_local_str(w.starts_at), ends_at=_local_str(w.ends_at), weekdays=w.weekdays,
         start_time=w.start_time, duration_min=w.duration_min, until_date=w.until_date.isoformat() if w.until_date else None,
+        month_mode=rule.get("mode"), month_day=rule.get("day"), month_nth=rule.get("nth"), month_weekday=rule.get("weekday"),
         status=svc.window_status(w, now), next_start=_local_str(svc.next_start(w, now)),
         current_end=_local_str(span[1]) if span else None, target_count=count, target_empty=empty,
         timezone=settings.TIMEZONE, created_by=w.created_by, updated_by=w.updated_by,
@@ -228,6 +260,14 @@ def _fill(w: MaintenanceWindow, body: WindowIn) -> None:
     w.ends_at = svc.from_local(_parse_local(body.ends_at)) if body.ends_at else None
     w.weekdays_json = json.dumps(body.weekdays) if body.weekdays else None
     w.start_time, w.duration_min, w.until_date = body.start_time, body.duration_min, body.until_date
+    rule = None
+    if body.kind == "monthly":
+        rule = {"mode": body.month_mode}
+        if body.month_mode == "day":
+            rule["day"] = body.month_day
+        elif body.month_mode == "nth_weekday":
+            rule.update(nth=body.month_nth, weekday=body.month_weekday)
+    w.month_rule_json = json.dumps(rule) if rule else None
 
 
 def _detail(w: MaintenanceWindow, names: WindowOut) -> dict:
@@ -236,7 +276,8 @@ def _detail(w: MaintenanceWindow, names: WindowOut) -> dict:
             "tags": names.tag_names,
             "kind": w.kind, "starts_at": names.starts_at, "ends_at": names.ends_at, "weekdays": w.weekdays,
             "start_time": w.start_time, "duration_min": w.duration_min,
-            "until_date": names.until_date, "timezone": settings.TIMEZONE}
+            "until_date": names.until_date, "timezone": settings.TIMEZONE,
+            **({"month_rule": w.month_rule} if w.kind == "monthly" else {})}
 
 
 async def _get(db: AsyncSession, window_id: str) -> MaintenanceWindow:

@@ -9,17 +9,22 @@
 - プロファイルを変えると、それを使う全機器の次の接続（収集・ターミナル・FW ヒット数）から反映される
 - 使用中のプロファイルは削除できない（409）
 - 監査ログに秘密の値は残さない（「（変更）」とだけ記録する）
+- 使っている機器の一覧（GET /{id}/devices）は、一覧と同じく機器を閲覧できるユーザーなら見られる（認証情報は返さない）
+- 使っている機器を別のプロファイルへまとめて付け替えられる（POST /{id}/reassign。事前確認 → 実行の 2 段）。
+  機器ごとに 1 台ずつの編集（PUT /api/devices/{id}）と同じ確かめを通し、加えて付け替え元のプロファイルも
+  使用できる人に限る。1 台でも確かめに落ちたら何も変えない
 """
 import logging
 import uuid
 from dataclasses import dataclass
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
-from pydantic import BaseModel, Field, StringConstraints, model_validator
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy import delete, func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.api.deps import get_current_user, require
 from app.core.database import get_db
@@ -31,7 +36,7 @@ from app.core.ssh_keys import (
     load_private_key,
     normalize_private_key,
 )
-from app.models.device import CredentialProfile, CredentialProfileAccess, Device
+from app.models.device import CredentialProfile, CredentialProfileAccess, Device, DeviceGroup
 from app.models.notification import UserGroup, UserGroupMember
 from app.models.user import User
 from app.services import profile_access
@@ -423,3 +428,272 @@ async def delete_profile(
         ) from e
     logger.info("認証情報プロファイル削除 by=%s name=%s", me.username, p.name)
     _notify_owner(background, p, me, "が削除されました")
+
+
+# ---------------------------------------------------------------- 使っている機器の一覧・まとめての付け替え
+
+MAX_DEVICE_PAGE = 500  # 使っている機器の一覧の 1 ページの上限
+MAX_REASSIGN = 500  # 1 回に付け替えられる機器の台数（CSV 取り込みの 1 回の行数の上限と同じ）
+REASSIGN_STALE = ("ほかの操作で機器・認証情報プロファイルが変更・削除されました。"
+                  "もう一度「事前確認」からやり直してください（何も変更していません）")
+
+
+class ProfileDevice(BaseModel):
+    """プロファイルを使っている機器（認証情報・暗号化された値は含めない）"""
+    id: str
+    name: str
+    hostname: str
+    platform: str
+    group_id: str | None = None
+    group_name: str | None = None
+    is_active: bool
+
+
+class ProfileDevicePage(BaseModel):
+    total: int  # このプロファイルを使っている機器の台数（全体）
+    limit: int
+    offset: int
+    items: list[ProfileDevice]
+
+
+async def _device_rows(db: AsyncSession, devices: list[Device]) -> list[ProfileDevice]:
+    group_ids = {d.group_id for d in devices if d.group_id}
+    groups = dict((await db.execute(select(DeviceGroup.id, DeviceGroup.name).where(DeviceGroup.id.in_(group_ids)))).all()
+                  ) if group_ids else {}
+    return [ProfileDevice(id=d.id, name=d.name, hostname=d.hostname, platform=d.platform, group_id=d.group_id,
+                          group_name=groups.get(d.group_id) if d.group_id else None, is_active=bool(d.is_active))
+            for d in devices]
+
+
+@router.get("/{profile_id}/devices", response_model=ProfileDevicePage,
+            dependencies=[Depends(require(Perm.DEVICE_READ))])
+async def list_profile_devices(
+    profile_id: str,
+    limit: int = Query(100, ge=1, le=MAX_DEVICE_PAGE, description="1 ページの件数（500 まで）"),
+    offset: int = Query(0, ge=0, description="先頭から飛ばす件数"),
+    db: AsyncSession = Depends(get_db),
+):
+    """このプロファイルを使っている機器（名前順）。見られる人はプロファイルの一覧と同じ（機器を閲覧できる人）"""
+    p = await _get_or_404(db, profile_id)
+    total = (await db.execute(
+        select(func.count()).select_from(Device).where(Device.credential_profile_id == p.id))).scalar() or 0
+    devices = (await db.execute(
+        select(Device).where(Device.credential_profile_id == p.id).order_by(Device.name, Device.id)
+        .limit(limit).offset(offset))).scalars().all()
+    return ProfileDevicePage(total=total, limit=limit, offset=offset, items=await _device_rows(db, list(devices)))
+
+
+class ReassignRequest(BaseModel):
+    """使っている機器を、別のプロファイルへまとめて付け替える。
+
+    to_profile_id は必須（「プロファイルなし（機器ごとの認証情報）」へは付け替えられない。認証情報が無い機器ができるため）。
+    device_ids を省くと、実行した時点でこのプロファイルを使っている全部の機器。dry_run は既定で true（確認だけ）。
+    expected_count は、device_ids を省いて実行するときの事前確認の台数（任意）。実際と違えば 409。
+    device_ids を省いたときだけ見るので、device_ids と一緒には指定できない（422）
+    """
+    model_config = ConfigDict(extra="forbid")
+    to_profile_id: Annotated[str, StringConstraints(min_length=1, max_length=36)]
+    device_ids: list[Annotated[str, StringConstraints(max_length=36)]] | None = Field(
+        default=None, min_length=1, max_length=MAX_REASSIGN)
+    expected_count: Annotated[int, Field(ge=0)] | None = None
+    dry_run: bool = True
+
+    @model_validator(mode="after")
+    def _expected_only_for_all(self):
+        if self.expected_count is not None and self.device_ids is not None:
+            raise ValueError("expected_count は device_ids を省いたとき（全部）だけ指定できます")
+        return self
+
+
+class ReassignError(BaseModel):
+    device_id: str
+    name: str | None  # 機器が見つからないときは None
+    reason: str
+
+
+class ProfileRef(BaseModel):
+    id: str
+    name: str
+
+
+class ReassignResult(BaseModel):
+    dry_run: bool
+    source: ProfileRef  # 付け替え元
+    target: ProfileRef  # 付け替え先
+    devices: list[ProfileDevice]  # 付け替わる（付け替わった）機器
+    errors: list[ReassignError]  # 付け替えられない機器と理由（1 件でもあれば、実行では何も変えない）
+    changed: int  # 実際に付け替えた台数（事前確認では 0）
+
+
+def _reassign_from_denied(name: str) -> str:
+    return (f"付け替え元の認証情報プロファイル「{name}」を使用できないため、それを使う機器を付け替えられません"
+            "（使用できるのは、所有者と、管理・使用を許可されたユーザーグループのメンバーだけです）")
+
+
+# ロックの衝突（PostgreSQL の SQLSTATE）: デッドロック・ロックの時間切れ・直列化の失敗。事前確認からやり直してもらう
+LOCK_CONFLICT_STATES = frozenset({"40P01", "55P03", "40001"})
+
+
+def _is_lock_conflict(e: DBAPIError) -> bool:
+    """DB のエラーがロックの衝突か（asyncpg は orig.pgcode / 元の例外の sqlstate、psycopg は orig.pgcode / sqlstate）"""
+    orig = getattr(e, "orig", None)
+    for obj in (orig, getattr(orig, "__cause__", None)):
+        code = getattr(obj, "pgcode", None) or getattr(obj, "sqlstate", None)
+        if code in LOCK_CONFLICT_STATES:
+            return True
+    return False
+
+
+@router.post("/{profile_id}/reassign", response_model=ReassignResult,
+             dependencies=[Depends(require(Perm.DEVICE_WRITE))])
+async def reassign_devices(
+    profile_id: str,
+    payload: ReassignRequest,
+    background: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+    audit: Audit = Depends(get_audit),
+):
+    """使っている機器を別のプロファイルへまとめて付け替える（dry_run=true は確認だけで何も書かない）
+
+    機器ごとに、1 台ずつの編集（PUT /api/devices/{id}）と同じ処理（_apply_device_update。機器の編集の権限・
+    付け替え先のプロファイルの使用の確認・監査ログ）を通す。加えて、付け替え元のプロファイルも使用できる人に限る。
+    1 台でも確かめに落ちたら、何も変えずに 403（どの機器が・なぜ）。確認のあとで機器・プロファイルが変わっていたら 409。
+    監査ログは機器ごとの device.update（via: profile_reassign）と、まとめの credential_profile.reassign。
+    付け替え先の所有者への通知は、まとめて 1 通
+    """
+    try:
+        return await _reassign(profile_id, payload, background, db, audit)
+    except DBAPIError as e:
+        await db.rollback()
+        if _is_lock_conflict(e):  # 同時の操作とのデッドロック・ロックの時間切れ
+            raise HTTPException(status_code=409, detail=REASSIGN_STALE) from e
+        raise
+    except HTTPException:
+        raise
+    except Exception:
+        await db.rollback()  # 予期しない失敗でも、途中まで書いたものを残さない
+        raise
+
+
+async def _reassign(profile_id: str, payload: ReassignRequest, background: BackgroundTasks, db: AsyncSession,
+                    audit: Audit) -> ReassignResult:
+    # 循環 import を避ける（devices は key_info をこのモジュールから読む）
+    from app.api import devices as devices_api
+
+    source = await _get_or_404(db, profile_id)
+    source_ref = ProfileRef(id=source.id, name=source.name)
+    if payload.to_profile_id == source.id:  # 同じプロファイルへの付け替えは何もしない
+        return ReassignResult(dry_run=payload.dry_run, source=source_ref, target=source_ref, devices=[], errors=[],
+                              changed=0)
+    wanted = list(dict.fromkeys(payload.device_ids)) if payload.device_ids is not None else None
+    # 上限は、行をロックして読み込む前に件数だけで判定する
+    count = len(wanted) if wanted is not None else (await db.execute(
+        select(func.count()).select_from(Device).where(Device.credential_profile_id == source.id))).scalar() or 0
+    if count > MAX_REASSIGN:
+        raise HTTPException(status_code=422, detail=(
+            f"1 回に付け替えられるのは {MAX_REASSIGN} 台までです（対象は {count} 台）。"
+            "機器を選んで分けて実行してください"))
+    if not payload.dry_run:
+        # 付け替え元・先のプロファイルの行を押さえる。PostgreSQL では FOR NO KEY UPDATE（削除と、プロファイルの行の
+        # 更新＝引き継ぎ・編集を commit まで待たせる。機器の編集の外部キーの確かめ（KEY SHARE）とはぶつからない）。
+        # 同じプロファイルに触る付け替え同士・プロファイルの編集とは直列になる。ロックの順序を揃えるため id の順に取る
+        # （SQLite では FOR UPDATE は無視されるが、書き込みは 1 つずつなので同じ結果になる）
+        await db.execute(select(CredentialProfile.id).where(
+            CredentialProfile.id.in_([source.id, payload.to_profile_id]))
+            .order_by(CredentialProfile.id).with_for_update(key_share=True))
+        try:
+            await db.refresh(source)  # ロックのあとで読み直す（同時の引き継ぎ・共有範囲・名前の変更）
+        except InvalidRequestError as e:  # 付け替え元が、ほかの操作で削除された
+            await db.rollback()
+            raise HTTPException(status_code=409, detail=REASSIGN_STALE) from e
+        source_ref = ProfileRef(id=source.id, name=source.name)
+    target = await db.get(CredentialProfile, payload.to_profile_id)
+    if target is None:
+        if not payload.dry_run:  # 事前確認のあとで、ほかの操作が付け替え先を削除した
+            await db.rollback()
+            raise HTTPException(status_code=409, detail=REASSIGN_STALE)
+        raise HTTPException(status_code=422, detail="付け替え先の認証情報プロファイルが存在しません")
+    target_ref = ProfileRef(id=target.id, name=target.name)
+    q = select(Device).where(Device.credential_profile_id == source.id)
+    if wanted is not None:
+        q = q.where(Device.id.in_(wanted))
+    if not payload.dry_run:
+        q = q.order_by(Device.id).with_for_update()  # 機器の行のロックも id の順に取る
+    using = sorted((await db.execute(q)).scalars().all(), key=lambda d: (d.name, d.id))
+    errors: list[ReassignError] = []
+    if wanted is None:
+        devices = using
+        if not payload.dry_run and payload.expected_count is not None and payload.expected_count != len(devices):
+            raise HTTPException(status_code=409, detail=REASSIGN_STALE)  # 事前確認のあとで対象が変わった
+    else:
+        by_id = {d.id: d for d in using}
+        devices = [by_id[i] for i in wanted if i in by_id]
+        missing = [i for i in wanted if i not in by_id]
+        if missing:
+            if not payload.dry_run:  # 確認のあとで、ほかの操作が機器を変えた・消した
+                await db.rollback()
+                raise HTTPException(status_code=409, detail=REASSIGN_STALE)
+            names = dict((await db.execute(select(Device.id, Device.name).where(Device.id.in_(missing)))).all())
+            errors += [ReassignError(device_id=i, name=names.get(i), reason=(
+                "この機器はこのプロファイルを使っていません" if i in names else "機器が見つかりません")) for i in missing]
+    if len(devices) > MAX_REASSIGN:  # 数えたあとで増えた場合
+        raise HTTPException(status_code=422, detail=(
+            f"1 回に付け替えられるのは {MAX_REASSIGN} 台までです（対象は {len(devices)} 台）。"
+            "機器を選んで分けて実行してください"))
+    # 権限の確かめ（機器ごと）。付け替え先の使用は、1 台ずつの編集と同じ関数で確かめる
+    access = await profile_access.load(db, audit.user)
+    can_leave = access.can_use(source)
+    for d in devices:
+        reasons = [] if can_leave else [_reassign_from_denied(source.name)]
+        try:
+            await devices_api._require_profile_use(db, audit.user, target, access)
+        except HTTPException as e:
+            reasons.append(str(e.detail))
+        if reasons:
+            errors.append(ReassignError(device_id=d.id, name=d.name, reason=" / ".join(reasons)))
+    rows = await _device_rows(db, devices)
+    if payload.dry_run or not devices:
+        return ReassignResult(dry_run=payload.dry_run, source=source_ref, target=target_ref, devices=rows,
+                              errors=errors, changed=0)
+    if errors:
+        await db.rollback()
+        raise HTTPException(status_code=403, detail={
+            "message": f"{len(errors)} 台の機器を付け替えられないため、何も変更していません",
+            "errors": [e.model_dump() for e in errors]})
+
+    names = [d.name for d in devices]  # rollback のあとは属性が読めないので、先に控える
+    ids = [d.id for d in devices]
+    for device_id, name in zip(ids, names, strict=True):
+        try:
+            # 1 台ずつの編集（PUT）と同じ処理（検証・権限の確認・監査ログ device.update）
+            await devices_api._apply_device_update(
+                db, device_id, devices_api.DeviceUpdate.model_validate({"credential_profile_id": target.id}), audit,
+                extra_audit={"via": "profile_reassign", "from_profile": source_ref.name}, access=access)
+            await db.flush()  # 失敗を、この機器の適用の中で受ける
+        except (IntegrityError, StaleDataError) as e:
+            await db.rollback()
+            raise HTTPException(status_code=409, detail=REASSIGN_STALE) from e
+        except HTTPException as e:
+            await db.rollback()
+            if e.status_code in (404, 409):  # 機器が消えた・衝突した
+                raise HTTPException(status_code=409, detail=REASSIGN_STALE) from e
+            raise HTTPException(status_code=e.status_code, detail={
+                "message": f"機器「{name}」を付け替えられないため、何も変更していません",
+                "errors": [{"device_id": device_id, "name": name, "reason": str(e.detail)}]}) from e
+    audit("credential_profile.reassign", target_type="credential_profile", target_id=source_ref.id,
+          target_name=source_ref.name,
+          detail={"to": target_ref.name, "to_id": target_ref.id, "devices": len(ids),
+                  "mode": "all" if payload.device_ids is None else "selected",
+                  "device_names": names[:10], **({"device_more": len(names) - 10} if len(names) > 10 else {})})
+    try:
+        await db.commit()
+    except (IntegrityError, StaleDataError) as e:  # 付け替え先が消えた・機器が消えた
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=REASSIGN_STALE) from e
+    logger.info("認証情報プロファイルの付け替え by=%s from=%s to=%s devices=%d", audit.user.username,
+                source_ref.name, target_ref.name, len(ids))
+    # 付け替え先の所有者へ、まとめて 1 通（1 台ずつの編集の「割り当てられました」と同じ。自分の操作は送らない）
+    devices_api._notify_profile_owner(background, target, audit.user, "が機器に割り当てられました（まとめての付け替え）",
+                                      names)
+    return ReassignResult(dry_run=False, source=source_ref, target=target_ref, devices=rows, errors=[],
+                          changed=len(ids))
