@@ -1,10 +1,10 @@
-import React, { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ChangeEvent, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
 import { downloadCsv } from "../components/CsvButton";
 import DeviceImportModal from "../components/DeviceImportModal";
-import { type ActiveWindow, useMaintenanceActive, windowFor } from "../components/MaintenanceActive";
+import { useMaintenanceActive, windowFor } from "../components/MaintenanceActive";
 import StartupDiffModal from "../components/StartupDiffModal";
 import TagInput from "../components/TagInput";
 import TagBulkBar from "../components/TagBulkBar";
@@ -13,99 +13,16 @@ import { usePlatforms } from "../platforms";
 import type { CredentialProfile } from "./CredentialProfilesPage";
 import HelpLink from "../components/HelpLink";
 
-interface Device {
-  id: string;
-  name: string;
-  hostname: string;
-  platform: string;
-  port: number;
-  username: string | null; // 接続に使うユーザー名（プロファイルを使う機器はプロファイルのもの）
-  description: string | null;
-  is_active: boolean;
-  // has_* と key_info は接続に実際に使う認証情報（プロファイルを使う機器はプロファイルのもの）
-  has_enable_secret: boolean;
-  has_password: boolean;
-  has_private_key: boolean;
-  key_info: string | null;
-  jump_host_id: string | null;
-  group_id: string | null;
-  group_name: string | null;
-  location: string | null; // 設置場所
-  owner: string | null; // 担当（部署・チームなどの自由な文字）
-  tags: string[];
-  jump_host_name: string | null;
-  credential_profile_id: string | null;
-  credential_profile_name: string | null;
-  read_timeout: number | null;
-  // 機器台帳（収集のときに自動で読み取る。未取得・対象外の機種は null）
-  model: string | null;
-  serial_number: string | null;
-  os_version: string | null;
-  reported_hostname: string | null;
-  inventory_at: string | null;
-  // 保存し忘れの検出（startup と running の不一致）。対象外の機種・無効なら null
-  startup_state: "synced" | "unsaved" | "unknown" | null;
-  startup_added: number | null;
-  startup_removed: number | null;
-  startup_checked_at: string | null;
-}
+import DeviceCard, { type CollectActive, type CollectLast, type Device } from "../components/DeviceCard";
+import { allocateRender, buildSections, filterDevices, mergeStatus, PAGE_SIZE, UNGROUPED } from "../devicesView";
 
 // ---- 収集の状態（GET /devices/collect-status）
-interface CollectActive { state: "queued" | "running" | "retry"; seconds: number; triggered_by: string | null; }
-interface CollectLast { status: "success" | "failed"; at: string; message: string | null; }
 interface CollectStatus { active: Record<string, CollectActive>; last: Record<string, CollectLast>; available: boolean; }
 
 const COLLECT_POLL_FAST = 2500; // 収集が動いている間・依頼した直後の更新間隔（ミリ秒）
 const COLLECT_POLL_IDLE = 15000; // 何も動いていないとき（スケジュールや他の人が始めた収集に気づくため）
 const COLLECT_BOOST = 30000; // 依頼してから worker が取りかかるまでの間も、短い間隔で確認する時間
 
-function fmtCollectAt(iso: string): string {
-  const d = new Date(iso.endsWith("Z") || iso.includes("+") ? iso : iso + "Z");
-  return d.toLocaleString("ja-JP", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
-}
-function fmtElapsed(sec: number): string {
-  return sec < 60 ? `${sec} 秒` : `${Math.floor(sec / 60)} 分 ${sec % 60} 秒`;
-}
-
-/** カードに出す収集の状態。動いていれば「待ち・収集中・再試行待ち」、そうでなければ最後の結果 */
-function CollectState({ active, last }: { active?: CollectActive; last?: CollectLast }) {
-  if (active?.state === "running") {
-    return (
-      <p className="collect-st collect-running" title="コンフィグを収集しています">
-        <span className="collect-spin" aria-hidden="true" />収集中… {fmtElapsed(active.seconds)}
-      </p>
-    );
-  }
-  if (active?.state === "queued") {
-    return <p className="collect-st collect-queued" title="収集を依頼しました。順番を待っています">⏳ 収集待ち</p>;
-  }
-  if (active?.state === "retry") {
-    return (
-      <p className="collect-st collect-queued" title="一時的な失敗のため、少し待ってからやり直します">
-        ↻ 再試行待ち{last?.status === "failed" && last.message ? `（${last.message.slice(0, 40)}）` : ""}
-      </p>
-    );
-  }
-  if (!last) return <p className="collect-st collect-none">未収集</p>;
-  if (last.status === "failed") {
-    return (
-      <p className="collect-st collect-failed" title={last.message ?? "収集に失敗しました"}>
-        ✗ 収集失敗 {fmtCollectAt(last.at)}
-      </p>
-    );
-  }
-  return <p className="collect-st collect-ok" title="最後の収集は成功しました">✓ 収集 {fmtCollectAt(last.at)}</p>;
-}
-
-/** 台帳の項目をカーソルを合わせたときに表示する文章 */
-function inventoryTitle(d: Device): string {
-  const at = d.inventory_at ? new Date(d.inventory_at.endsWith("Z") ? d.inventory_at : d.inventory_at + "Z").toLocaleString("ja-JP") : "";
-  return [
-    d.model && `モデル: ${d.model}`, d.os_version && `OS バージョン: ${d.os_version}`,
-    d.serial_number && `シリアル番号: ${d.serial_number}`, d.reported_hostname && `機器側のホスト名: ${d.reported_hostname}`,
-    at && `取得: ${at}`,
-  ].filter(Boolean).join("\n");
-}
 
 interface JumpHostOption { id: string; name: string; hostname: string; }
 
@@ -500,7 +417,6 @@ function DeviceModal({
 // ============================================================ グループ管理
 
 const GROUP_COLORS = ["#4f8ef7", "#34d399", "#fbbf24", "#fb923c", "#f87171", "#c084fc", "#5eead4", "#7c82a3"];
-const UNGROUPED = "__none__"; // 絞り込み・折りたたみでの「未分類」の識別子
 
 function GroupManagerModal({
   groups, onClose, onChanged,
@@ -646,125 +562,17 @@ function writePref(key: string, value: unknown) {
   }
 }
 
-/** 保存し忘れを最後に比べた日時（読み取れなかった回は更新しないため、古いことがある） */
-function startupChecked(d: Device): string {
-  if (!d.startup_checked_at) return "";
-  const iso = d.startup_checked_at;
-  return `最後に比べた日時: ${new Date(iso.endsWith("Z") || iso.includes("+") ? iso : iso + "Z").toLocaleString("ja-JP")}。`;
-}
-
-function DeviceCard({
-  d, canWrite, canTerminal, selecting, selected, showGroup, groupColor, collectActive, collectLast, maintenance,
-  onToggle, onOpen, onEdit, onDelete, onShowStartup, onTagClick,
-}: {
-  onTagClick: (tag: string) => void; // タグのチップを押したとき、そのタグで絞り込む
-  collectActive?: CollectActive; collectLast?: CollectLast;
-  maintenance?: ActiveWindow; // この機器の通知を止めている、実施中のメンテナンス時間帯
-  d: Device; canWrite: boolean; canTerminal: boolean; selecting: boolean; selected: boolean; showGroup: boolean;
-  groupColor: string | null; onToggle: () => void; onOpen: () => void;
-  onEdit: (e: React.MouseEvent) => void; onDelete: (e: React.MouseEvent) => void;
-  onShowStartup?: (e: React.MouseEvent) => void; // 差分を開く（コンフィグを閲覧できる人だけ）
-}) {
-  const { label: platformLabel } = usePlatforms();
-  return (
-    <div
-      className={`device-card${selected ? " selected" : ""}`}
-      style={canTerminal || selecting ? undefined : { cursor: "default" }}
-      onClick={() => (selecting ? onToggle() : canTerminal && onOpen())}
-    >
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 6 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          {selecting && (
-            <input type="checkbox" className="device-check" checked={selected} aria-label={`${d.name} を選択`}
-              onClick={(e) => e.stopPropagation()} onChange={onToggle} />
-          )}
-          <span className={`badge ${d.is_active ? "badge-success" : "badge-neutral"}`}>
-            {d.is_active ? "● Active" : "Inactive"}
-          </span>
-          {d.startup_state === "unsaved" && (
-            onShowStartup ? (
-              <button type="button" className="badge badge-warning startup-badge" onClick={onShowStartup}
-                title={`running-config に startup-config へ保存されていない変更があります（+${d.startup_added ?? 0} / -${d.startup_removed ?? 0} 行）。${startupChecked(d)}クリックで差分を表示`}>
-                未保存
-              </button>
-            ) : (
-              <span className="badge badge-warning"
-                title={`running-config に startup-config へ保存されていない変更があります（+${d.startup_added ?? 0} / -${d.startup_removed ?? 0} 行）。${startupChecked(d)}`}>未保存</span>
-            )
-          )}
-          {maintenance && (
-            <span className="badge badge-warning" data-testid="maintenance-badge"
-              title={`メンテナンス時間帯「${maintenance.name}」の間は、この機器の通知（変更・収集の失敗・違反・Ping監視など）を止めています`}>
-              メンテナンス中
-            </span>
-          )}
-        </div>
-        {canWrite && !selecting && (
-          <div style={{ display: "flex", gap: 4 }}>
-            <button className="btn" style={{ padding: "2px 8px", fontSize: 11 }} onClick={onEdit}>編集</button>
-            <button className="btn btn-danger" style={{ padding: "2px 8px", fontSize: 11 }} onClick={onDelete}>削除</button>
-          </div>
-        )}
-      </div>
-      <p className="device-card-name">{d.name}</p>
-      <p className="device-card-info">{d.hostname}</p>
-      <p className="device-card-info" style={{ marginTop: 2 }}>
-        {platformLabel(d.platform)} · port {d.port}
-      </p>
-      {(d.model || d.os_version || d.serial_number) && (
-        <p className="device-card-info device-card-inv" style={{ marginTop: 2 }} title={inventoryTitle(d)}>
-          {[d.model, d.os_version].filter(Boolean).join(" · ") || d.serial_number}
-          {d.serial_number && (d.model || d.os_version) && <span className="device-card-serial"> S/N {d.serial_number}</span>}
-        </p>
-      )}
-      {d.has_private_key && (
-        <p className="device-card-info" style={{ marginTop: 2 }}>🔑 鍵認証{d.has_password ? "＋パスワード" : ""}</p>
-      )}
-      {d.jump_host_name && (
-        <p className="device-card-info" style={{ marginTop: 2 }}>↪ 踏み台経由: {d.jump_host_name}</p>
-      )}
-      {d.credential_profile_name && (
-        <p className="device-card-info device-card-profile" style={{ marginTop: 2 }}>🪪 認証: {d.credential_profile_name}</p>
-      )}
-      {d.location && (
-        <p className="device-card-info device-card-attr" style={{ marginTop: 2 }} title={`設置場所: ${d.location}`}>
-          📍 {d.location}
-        </p>
-      )}
-      {d.owner && (
-        <p className="device-card-info device-card-attr" style={{ marginTop: 2 }} title={`担当: ${d.owner}`}>
-          👤 担当: {d.owner}
-        </p>
-      )}
-      {d.tags.length > 0 && (
-        <div className="tag-chips" aria-label="タグ">
-          {d.tags.slice(0, 3).map((t) => (
-            <button key={t} type="button" className="tag-chip tag-chip-btn" title={`タグ「${t}」で絞り込む`}
-              onClick={(e) => { e.stopPropagation(); onTagClick(t); }}>{t}</button>
-          ))}
-          {d.tags.length > 3 && (
-            <span className="tag-chip tag-chip-more" title={d.tags.slice(3).join("、")}>+{d.tags.length - 3}</span>
-          )}
-        </div>
-      )}
-      {showGroup && (
-        <p className="device-card-info device-card-group" style={{ marginTop: 4 }}>
-          <span className="grp-dot" style={{ background: groupColor ?? "#4a5178" }} />
-          {d.group_name ?? "未分類"}
-        </p>
-      )}
-      <CollectState active={collectActive} last={collectLast} />
-      {canTerminal && !selecting && (
-        <p style={{ fontSize: 11, color: "var(--color-accent)", marginTop: 8 }}>クリックでターミナルを開く →</p>
-      )}
-    </div>
-  );
+/** 中身が同じ間は同じオブジェクトを返す（再取得のたびに新しい配列になる値を、memo の部品に渡すため） */
+function useStable<T>(value: T): T {
+  const key = JSON.stringify(value);
+  return useMemo(() => JSON.parse(key) as T, [key]);
 }
 
 export default function DevicesPage() {
   const navigate = useNavigate();
   const { can } = useAuth();
-  const maintenance = useMaintenanceActive();
+  const maintenance = useStable(useMaintenanceActive()); // 1 分ごとの読み直しで中身が同じなら、カードに渡す値を変えない
+  const { label: platformLabel } = usePlatforms();
   const canWrite = can(PERM.DEVICE_WRITE);
   const canTerminal = can(PERM.TERMINAL);
   const canConfigRead = can(PERM.CONFIG_READ);
@@ -794,14 +602,14 @@ export default function DevicesPage() {
   useEffect(() => writePref("devices:group", groupFilter), [groupFilter]);
   useEffect(() => writePref("devices:collapsed", collapsed), [collapsed]);
 
-  const load = () => {
+  const load = useCallback(() => {
     api.get<Device[]>("/devices/").then((r) => setDevices(r.data)).catch((e) => setError(errorMessage(e)));
     api.get<DeviceGroup[]>("/device-groups/").then((r) => setGroups(r.data)).catch(() => undefined);
-  };
+  }, []);
   useEffect(() => {
     load();
     api.get<JumpHostOption[]>("/jump-hosts/").then((r) => setJumpHosts(r.data)).catch(() => undefined);
-  }, []);
+  }, [load]);
 
   // ---- 収集の状態を定期的に読む。動いている間と依頼した直後は短い間隔、それ以外は長い間隔
   const [collectStatus, setCollectStatus] = useState<CollectStatus | null>(null);
@@ -817,7 +625,7 @@ export default function DevicesPage() {
       try {
         const { data } = await api.get<CollectStatus>("/devices/collect-status");
         if (stopped) return;
-        setCollectStatus(data);
+        setCollectStatus((prev) => mergeStatus(prev, data)); // 変わっていない機器の分は同じ値のままにする（カードを描き直さない）
         const ids = Object.keys(data.active);
         busy = ids.length > 0;
         ids.forEach((id) => watched.current.add(id));
@@ -848,7 +656,7 @@ export default function DevicesPage() {
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, []);
+  }, [load]);
   /** 収集を依頼した直後に呼ぶ: しばらく短い間隔で状態を確認する */
   const watchCollect = () => {
     boostUntil.current = Date.now() + COLLECT_BOOST;
@@ -896,8 +704,7 @@ export default function DevicesPage() {
     }
   };
 
-  const deleteDevice = async (d: Device, e: React.MouseEvent) => {
-    e.stopPropagation();
+  const deleteDevice = useCallback(async (d: Device) => {
     if (!confirm(`「${d.name}」を削除しますか？`)) return;
     try {
       await api.delete(`/devices/${d.id}`);
@@ -905,16 +712,20 @@ export default function DevicesPage() {
     } catch (err) {
       setError(errorMessage(err));
     }
-  };
+  }, [load]);
 
-  const toggle = (id: string) =>
+  const toggle = useCallback((id: string) =>
     setSelected((s) => {
       const n = new Set(s);
       if (n.has(id)) n.delete(id); else n.add(id);
       return n;
-    });
+    }), []);
+  const openTerminal = useCallback((id: string) => navigate(`/terminal/${id}`), [navigate]);
+  const editDevice = useCallback((d: Device) => setModal({ device: d }), []);
 
-  const tagsOf = (id: string) => devices.find((d) => d.id === id)?.tags ?? [];
+  // 機器の ID → タグ（一括の付け外しで、選んだ機器のタグを引く。1 台ずつ全体を探さない）
+  const tagsById = useMemo(() => new Map(devices.map((d) => [d.id, d.tags])), [devices]);
+  const tagsOf = useCallback((id: string) => tagsById.get(id) ?? [], [tagsById]);
 
   const moveSelected = async () => {
     if (!selected.size) return;
@@ -945,38 +756,60 @@ export default function DevicesPage() {
       setTagFilter((f) => f.filter((t) => tagCounts.some(([n]) => n === t)));
     }
   }, [tagCounts, tagFilter, devices.length]);
-  const addTagFilter = (t: string) => setTagFilter((f) => (f.includes(t) ? f : [...f, t]));
+  const addTagFilter = useCallback((t: string) => setTagFilter((f) => (f.includes(t) ? f : [...f, t])), []);
 
   const colorOf = useMemo(() => new Map(groups.map((g) => [g.id, g.color])), [groups]);
-  const q = query.trim().toLowerCase();
-  const visible = devices.filter((d) => {
-    if (groupFilter === UNGROUPED ? d.group_id : groupFilter && d.group_id !== groupFilter) return false;
-    if (tagFilter.some((t) => !d.tags.includes(t))) return false;
-    if (!q) return true;
-    return `${d.name} ${d.hostname} ${d.description ?? ""} ${d.model ?? ""} ${d.serial_number ?? ""} ${d.os_version ?? ""} ${d.location ?? ""} ${d.owner ?? ""}`
-      .toLowerCase().includes(q);
-  });
+  // 検索の入力欄は遅らせず、全体の絞り込みだけを後回しにする（打つたびに全台を絞り込み直して固まらないように）
+  const deferredQuery = useDeferredValue(query);
+  const narrowed = !!deferredQuery.trim() || tagFilter.length > 0;
+  const visible = useMemo(
+    () => filterDevices(devices, { groupFilter, tagFilter, query: deferredQuery }),
+    [devices, groupFilter, tagFilter, deferredQuery],
+  );
+  const ungroupedCount = useMemo(() => devices.filter((d) => !d.group_id).length, [devices]);
 
-  // グループ別の表示: グループ（名前順）→ 未分類 の順。絞り込み中は該当するものだけ
-  const sections = [
-    ...groups.map((g) => ({ key: g.id, name: g.name, description: g.description, color: g.color, group: g })),
-    { key: UNGROUPED, name: "未分類", description: null, color: null, group: null },
-  ]
-    .filter((s) => !groupFilter || groupFilter === s.key)
-    .map((s) => ({ ...s, devices: visible.filter((d) => (d.group_id ?? UNGROUPED) === s.key) }))
-    // 未分類と、検索・タグで0台になったグループは出さない（空のグループは絞り込んでいないときだけ表示）
-    .filter((s) => s.devices.length || (s.group && !q && !tagFilter.length));
+  // グループ別の表示: グループ → 未分類 の順。絞り込み中は該当するものだけ（1 回なでて振り分ける）
+  const sections = useMemo(
+    () => buildSections(groups, visible, groupFilter, narrowed),
+    [groups, visible, groupFilter, narrowed],
+  );
 
+  // ---- 段階表示: 描くカードを先頭から PAGE_SIZE 台までにし、下までスクロールしたら続きを足す。
+  // 絞り込み・選択・一括操作は visible（絞り込みの結果の全体）が対象で、描く台数には左右されない
+  const resetKey = `${view}|${groupFilter}|${tagFilter.join("\n")}|${deferredQuery.trim().toLowerCase()}`;
+  const [renderLimit, setRenderLimit] = useState({ key: resetKey, limit: PAGE_SIZE });
+  const limit = renderLimit.key === resetKey ? renderLimit.limit : PAGE_SIZE; // 絞り込みの条件が変わったら先頭に戻す
+  const plan = useMemo(
+    () => (view === "list"
+      ? { counts: {} as Record<string, number>, total: visible.length, rendered: Math.min(visible.length, limit), shownSections: 0 }
+      : allocateRender(sections, collapsed, limit)),
+    [view, visible.length, sections, collapsed, limit],
+  );
+  const hasMore = plan.rendered < plan.total;
+  const showMore = useCallback(() => setRenderLimit({ key: resetKey, limit: limit + PAGE_SIZE }), [resetKey, limit]);
+  const canObserve = typeof IntersectionObserver !== "undefined";
+  const sentinel = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = sentinel.current;
+    if (!hasMore || !el || !canObserve) return;
+    // 続きを足した後も番兵が見えていれば、すぐ次の回が呼ばれる（画面が埋まるまで足す）
+    const io = new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting)) showMore(); }, {
+      // 実際にスクロールしているのは .page-body（overflow: auto）。余白の 400px はその枠に対して効かせる
+      root: el.closest(".page-body"), rootMargin: "400px",
+    });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [hasMore, canObserve, showMore]);
+
+  const onShowStartup = canConfigRead ? setStartupFor : undefined;
   const card = (d: Device, showGroup: boolean) => (
     <DeviceCard
       key={d.id} d={d} canWrite={canWrite} canTerminal={canTerminal} selecting={selecting}
       selected={selected.has(d.id)} showGroup={showGroup} groupColor={d.group_id ? colorOf.get(d.group_id) ?? null : null}
       collectActive={collectStatus?.active[d.id]} collectLast={collectStatus?.last[d.id]}
-      maintenance={windowFor(maintenance, d.id)}
-      onToggle={() => toggle(d.id)} onOpen={() => navigate(`/terminal/${d.id}`)}
-      onEdit={(e) => { e.stopPropagation(); setModal({ device: d }); }} onDelete={(e) => deleteDevice(d, e)}
-      onShowStartup={canConfigRead ? (e) => { e.stopPropagation(); setStartupFor(d); } : undefined}
-      onTagClick={addTagFilter}
+      maintenance={windowFor(maintenance, d.id)} platformLabel={platformLabel}
+      onToggle={toggle} onOpen={openTerminal} onEdit={editDevice} onDelete={deleteDevice}
+      onShowStartup={onShowStartup} onTagClick={addTagFilter}
     />
   );
 
@@ -1032,7 +865,7 @@ export default function DevicesPage() {
           <select className="dev-filter" value={groupFilter} onChange={(e) => setGroupFilter(e.target.value)} aria-label="グループで絞り込み">
             <option value="">すべてのグループ</option>
             {groups.map((g) => <option key={g.id} value={g.id}>{g.name}（{g.device_count}）</option>)}
-            <option value={UNGROUPED}>未分類（{devices.filter((d) => !d.group_id).length}）</option>
+            <option value={UNGROUPED}>未分類（{ungroupedCount}）</option>
           </select>
           <input className="dev-search" value={query} onChange={(e) => setQuery(e.target.value)}
             placeholder="名前・IP・モデル・S/N・設置場所・担当" aria-label="名前・IP・モデル・S/N・設置場所・担当" />
@@ -1056,6 +889,12 @@ export default function DevicesPage() {
             </span>
           )}
           <span className="topo-muted topo-small">{visible.length} / {devices.length}台</span>
+          {hasMore && (
+            <span className="topo-muted topo-small" role="status" data-testid="staged-note">
+              {plan.total} 台中 {plan.rendered} 台を表示。{canObserve ? "下へスクロールすると続きを表示" : "続きは下の「さらに表示」を押すと表示"}
+              （ブラウザのページ内検索では、表示していない機器は見つかりません）
+            </span>
+          )}
           {(activeCounts.running > 0 || activeCounts.waiting > 0) && (
             <span className="collect-summary" role="status">
               <span className="collect-spin" aria-hidden="true" />
@@ -1076,7 +915,9 @@ export default function DevicesPage() {
         {selecting && (
           <div className="dev-selectbar">
             <span>{selected.size}台を選択中</span>
-            <button className="link-btn" onClick={() => setSelected(new Set(visible.map((d) => d.id)))}>表示中をすべて選択</button>
+            <button className="link-btn" onClick={() => setSelected(new Set(visible.map((d) => d.id)))}>
+              {visible.length > plan.rendered ? `絞り込みの結果をすべて選択（${visible.length}台）` : "表示中をすべて選択"}
+            </button>
             <button className="link-btn" onClick={() => setSelected(new Set())}>解除</button>
             {groups.length > 0 && (
               <>
@@ -1096,9 +937,9 @@ export default function DevicesPage() {
         {devices.length === 0 ? (
           <p className="topo-muted">デバイスが登録されていません。</p>
         ) : view === "list" ? (
-          <div className="device-grid">{visible.map((d) => card(d, true))}</div>
+          <div className="device-grid">{(plan.rendered < visible.length ? visible.slice(0, plan.rendered) : visible).map((d) => card(d, true))}</div>
         ) : (
-          sections.map((s) => {
+          sections.slice(0, plan.shownSections).map((s) => {
             const isCollapsed = collapsed.includes(s.key);
             return (
               <section key={s.key} className="dev-group">
@@ -1121,7 +962,11 @@ export default function DevicesPage() {
                 </div>
                 {!isCollapsed && (
                   s.devices.length ? (
-                    <div className="device-grid">{s.devices.map((d) => card(d, false))}</div>
+                    plan.counts[s.key] > 0 && (
+                      <div className="device-grid">
+                        {(plan.counts[s.key] < s.devices.length ? s.devices.slice(0, plan.counts[s.key]) : s.devices).map((d) => card(d, false))}
+                      </div>
+                    )
                   ) : (
                     <p className="topo-muted topo-small dev-group-empty">
                       このグループには機器がありません。
@@ -1133,6 +978,16 @@ export default function DevicesPage() {
             );
           })
         )}
+        {hasMore && (canObserve ? (
+          // 番兵: これが見える所までスクロールされたら、続きを描く
+          <div ref={sentinel} role="status" className="topo-muted topo-small" style={{ textAlign: "center", padding: 12 }} data-testid="staged-sentinel">
+            続きを表示中…（残り {plan.total - plan.rendered} 台）
+          </div>
+        ) : (
+          <div style={{ textAlign: "center", padding: 12 }}>
+            <button className="btn" onClick={showMore}>さらに表示（残り {plan.total - plan.rendered} 台）</button>
+          </div>
+        ))}
       </div>
     </div>
   );

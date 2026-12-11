@@ -247,6 +247,8 @@ function Layout() {
   // 管理者には、システムに異常・注意があることをメニューの印で知らせる（worker の停止などに気づけるように）
   const [systemStatus, setSystemStatus] = useState<string>("ok");
   const canSystem = can(PERM.SYSTEM_READ);
+  // 依存配列に式を直接書かず、変数にして規則が静的に調べられるようにする（システム画面を開閉したときに、状態を取り直す）
+  const onSystemPage = location.pathname === "/system";
   useEffect(() => {
     if (!canSystem) return;
     const check = () => api.get<{ overall: string }>("/system/status")
@@ -254,7 +256,7 @@ function Layout() {
     check();
     const t = window.setInterval(check, 120_000);
     return () => window.clearInterval(t);
-  }, [canSystem, location.pathname === "/system"]);
+  }, [canSystem, onSystemPage]);
 
   // 大項目の開閉。初めての人は、いまの画面を含む大項目だけが開いた状態
   const username = me?.username;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { commandsOf, describe as describeRule, escapeRe, isCommentLine, patternFromDetail } from "../pages/CompliancePage";
+import { commandsOf, describe as describeRule, escapeRe, isCommentLine, patternFromDetail } from "../complianceFix";
 
 type RuleArg = Parameters<typeof describeRule>[0];
 const rule = (r: Partial<RuleArg>) => r as RuleArg;

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, errorMessage } from "../api/client";
+import { fmtDateTime } from "../dateTimeFormat";
 
 /**
  * API トークン（スクリプト・ほかのシステムから API を使うための、本人が発行するトークン）
@@ -32,9 +33,6 @@ const STATUS_LABELS: Record<string, [string, string]> = {
   expired: ["期限切れ", "badge-neutral"],
   revoked: ["失効", "badge-neutral"],
 };
-
-export const fmtDateTime = (iso: string | null) =>
-  iso ? new Date(iso).toLocaleString("ja-JP", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—";
 
 export function TokenTable({ items, onRevoke }: { items: ApiTokenInfo[]; onRevoke?: (t: ApiTokenInfo) => void }) {
   if (items.length === 0) return <p className="topo-muted topo-small">発行したトークンはありません</p>;

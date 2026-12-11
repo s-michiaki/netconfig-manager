@@ -77,7 +77,11 @@ def env(tmp_path):
         "DEVICE_ENCRYPTION_KEY_OLD=old-key-one,old-key-two\n"
         "SECRET_KEY=jwt-secret-value\nADMIN_PASSWORD=\nPUBLIC_URL=https://10.20.0.10\n"
         "BACKUP_POST_COMMAND=rsync -e 'ssh -i /root/.ssh/id' x nas:/b\nTIMEZONE=Asia/Tokyo\n"
-        "METRICS_ENABLED=true\nMETRICS_TOKEN=metrics-token-value-0123456789abcdef\n")
+        "METRICS_ENABLED=true\nMETRICS_TOKEN=metrics-token-value-0123456789abcdef\n"
+        "EXTRA_URL_A=http://u:it's-Apw@h.example.test/x\nEXTRA_URL_B=http://u:pa\"ss-Bpw@h.example.test/x\n"
+        "EXTRA_URL_C=http://u:p<w>-Cpw@h.example.test/x\nEXTRA_URL_D=http://u:p@ss-Dpw@h.example.test/x\n"
+        "EXTRA_URL_E=jdbc:postgresql://db.example.test?user=app&password=p@ss-Epw\n"
+        "EXTRA_URL_F=https://api.example.test?token=abcdef-Fpw@Fpw2\nEXTRA_URL_G=HTTP://h.example.test?q=a@b\n")
     fake = tmp_path / "podman"
     fake.write_text(FAKE)
     fake.chmod(0o755)
@@ -125,7 +129,7 @@ def test_collects_and_redacts(env):
                    "old-key-one", "old-key-two", "jwt-secret-value", "c2lnbmF0dXJlLXZhbHVl", "/root/.ssh/id"):
         assert secret not in whole, secret
     assert log.lower().count("powerplatform.com/***") == 3  # :443 付き・なし・大文字のホスト
-    assert "hooks.slack.com/services/***" in log and "netconfig:***@db:5432" in log and "password=***" in log
+    assert "hooks.slack.com/services/***" in log and "://***@db:5432" in log and "password=***" in log
     # .env: 秘密は伏せ、それ以外は読める。空の値は空と分かる。コメントは入れない
     env_txt = f["app/env.txt"]
     assert "HTTP_PORT=8080" in env_txt and "TIMEZONE=Asia/Tokyo" in env_txt and "PUBLIC_URL=https://10.20.0.10" in env_txt
@@ -133,6 +137,14 @@ def test_collects_and_redacts(env):
     # 外部の監視システム向けのトークン（キー名の末尾が TOKEN）は伏せ、有効かどうかは読める
     assert "METRICS_TOKEN=***（36 文字）" in env_txt and "METRICS_ENABLED=true" in env_txt
     assert "metrics-token-value" not in env_txt
+    # URL の認証情報（引用符・<>・生の @ を含むパスワードも）は、.env の一覧でも伏せる
+    for secret in ("it's-Apw", 'pa"ss-Bpw', "p<w>-Cpw", "ss-Dpw", "-Apw", "-Bpw", "-Cpw", "-Epw", "-Fpw", "Fpw2"):
+        assert secret not in env_txt, secret
+    assert "EXTRA_URL_D=http://***@h.example.test/x" in env_txt
+    # クエリの password=・token= は、URL の規則にのみ込まれずに伏せる。パスの無い URL のクエリの @ でホスト名は消さない
+    assert "EXTRA_URL_E=jdbc:postgresql://db.example.test?user=app&password=***" in env_txt
+    assert "EXTRA_URL_F=https://api.example.test?token=***" in env_txt
+    assert "EXTRA_URL_G=HTTP://h.example.test?q=a@b" in env_txt
     assert "POSTGRES_PASSWORD=***（12 文字）" in env_txt and "ADMIN_PASSWORD=（空）" in env_txt and "コメント" not in env_txt
     # 動いているコンテナに聞いたもの
     assert "[OK] worker" in f["app/selfcheck.txt"] and "0025_credential_profile_owner" in f["app/migration.txt"]
@@ -237,13 +249,100 @@ def _redact(text: str) -> str:
 
 @pytest.mark.parametrize("line, expect", [
     # ユーザー名が空の URL（Redis の認証つきの REDIS_URL）も伏せる
-    ("connect redis://:RedisPw0123@redis:6379/0 failed", "connect redis://:***@redis:6379/0 failed"),
+    ("connect redis://:RedisPw0123@redis:6379/0 failed", "connect redis://***@redis:6379/0 failed"),
     # 今までの伏せ方は変わらない
-    ("postgresql+asyncpg://netconfig:Pg-Secret-99@db:5432/netconfig", "postgresql+asyncpg://netconfig:***@db:5432/netconfig"),
-    ("http://user01:p%40ss@proxy.example.test:8080", "http://user01:***@proxy.example.test:8080"),
+    ("postgresql+asyncpg://netconfig:Pg-Secret-99@db:5432/netconfig", "postgresql+asyncpg://***@db:5432/netconfig"),
+    ("http://user01:p%40ss@proxy.example.test:8080", "http://***@proxy.example.test:8080"),
     ("redis://redis:6379/0", "redis://redis:6379/0"),  # 認証情報なし・ポートつきはそのまま
     ("https://gitlab.example.test:8443/net/configs.git", "https://gitlab.example.test:8443/net/configs.git"),
-    ("ssh://git@gitea.example.test/net.git", "ssh://git@gitea.example.test/net.git"),  # パスワードの無いユーザー名は今までどおり
+    ("ssh://git@gitea.example.test/net.git", "ssh://***@gitea.example.test/net.git"),  # ユーザー名だけも、伏せる側に倒す
+    # パスワードに生の @ を含む: 最後の @ までを認証情報として伏せる（後ろにパスワードの一部が残らない）
+    ("https://user01:p@ss@host.example.test/x", "https://***@host.example.test/x"),
+    ("https://user01:p@ss@host.example.test", "https://***@host.example.test"),  # パスの無い URL
+    # パスワードに : を含む
+    ("https://user01:pa:ss@host.example.test:8443/x", "https://***@host.example.test:8443/x"),
+    # IPv6 のホスト（認証つき・なし）
+    ("http://user01:p@ss@[2001:db8::1]:8080/x", "http://***@[2001:db8::1]:8080/x"),
+    ("http://[2001:db8::1]:8080/x", "http://[2001:db8::1]:8080/x"),
+    # ポートつき
+    ("http://user01:pw@192.0.2.10:3128", "http://***@192.0.2.10:3128"),
+    # 1 行に複数の URL（間の文・メールアドレスは伏せすぎない）
+    ("a https://u1:p@1@h1.example.test/x b mail ops@example.com c http://u2:p2@h2.example.test/y",
+     "a https://***@h1.example.test/x b mail ops@example.com c http://***@h2.example.test/y"),
+    # 引用符の中（JSON）でも、次の項目まで伏せない
+    ('{"url":"https://u1:p@ss@h1.example.test","mail":"ops@example.com"}',
+     '{"url":"https://***@h1.example.test","mail":"ops@example.com"}'),
+    ("HTTP_PROXY=http://u1:p@ss@proxy.example.test:3128", "HTTP_PROXY=http://***@proxy.example.test:3128"),
+    # ユーザー名に @ がある URL（最後の @ までを伏せる）
+    ("https://a@b.example.test:pw-Zq@host.example.test/x", "https://***@host.example.test/x"),
+    # 意図した伏せすぎ: ポートのあとに続けて書かれた別の宛先（, のあと）までを 1 つの認証情報として伏せる（漏らさない側に倒す）
+    ("http://u:p@host.example.test:8080,admin@example.test", "http://***@example.test"),
+    ("連絡先は ops@example.com です", "連絡先は ops@example.com です"),  # URL でないメールアドレス
+    # クエリの password=・token= は、URL の規則にのみ込ませず、その規則で伏せる（@ の後ろにパスワードの一部を残さない）
+    ("jdbc:postgresql://db.example.test?user=app&password=p@ssZq", "jdbc:postgresql://db.example.test?user=app&password=***"),
+    ("https://api.example.test?token=abcdefZq1@Zq2", "https://api.example.test?token=***"),
+    ("DSN=postgresql://db?password=Zq@Zq", "DSN=postgresql://db?password=***"),
+    # パスの無い URL のクエリ・フラグメントの @ で、ホスト名までは消さない（以前と同じ）
+    ("HTTP://h.example.test?q=a@b", "HTTP://h.example.test?q=a@b"),
+    ("https://h.example.test#a@b", "https://h.example.test#a@b"),
 ])
 def test_redact_urls(line, expect):
     assert _redact(line + "\n") == expect + "\n"
+
+
+# master の規則（最初の @ まで。引用符・<> を含んでもよい）で伏せられていた入力の一覧: (入力, 出力に残ってはいけないパスワード)。
+# 新しい規則（最後の @ まで。引用符・<> の手前で止まる）に変えても、これらは必ず伏せる。ほかのテスト（Python 側）も使う
+MASTER_MASKED = [
+    ("http://u:it's@host.example.test/x", "it's"),
+    ('http://u:pa"ss@host.example.test/x', 'pa"ss'),
+    ("http://u:p<w>@host.example.test/x", "p<w>"),
+    ("https://user01:Zq9-Plain@host.example.test:8443/x", "Zq9-Plain"),
+    ("redis://:RedisPw0123@redis:6379/0", "RedisPw0123"),
+    ("HTTPS://U:Zq9-Upper@HOST.example.test/x", "Zq9-Upper"),
+    ("postgresql+asyncpg://netconfig:Pg'Secret@db:5432/netconfig", "Pg'Secret"),
+    ("ssh://user01:Zq9-Ssh\"x@git.example.test/a.git", 'Zq9-Ssh"x'),
+    ("http://user01:p<a>ss@192.0.2.10:3128", "p<a>ss"),
+]
+
+
+@pytest.mark.parametrize("line, secret", MASTER_MASKED)
+def test_redact_keeps_everything_master_masked(line, secret):
+    out = _redact(f"x {line} y\n")
+    assert secret not in out and "***@" in out, out
+
+
+# collect_logs.sh の redact() だけが master で伏せていた入力（password= などの規則で伏せる。URL の規則は使わない）
+MASTER_MASKED_BY_KEYWORD = [
+    ("jdbc:postgresql://db.example.test?user=app&password=p@ssZq", "ssZq"),
+    ("https://api.example.test?token=abcdefZq1@Zq2", "Zq"),
+    ("DSN=postgresql://db?password=Zq@Zq", "Zq"),
+    ("postgresql://db.example.test/app?api_key=Zq3@x#Zq4", "Zq"),
+]
+
+
+@pytest.mark.parametrize("line, secret", MASTER_MASKED_BY_KEYWORD)
+def test_redact_keeps_keyword_rules_before_url_rule(line, secret):
+    out = _redact(f"x {line} y\n")
+    assert secret not in out and "=***" in out, out
+
+
+def _redact_bytes(data: bytes, locale: str) -> bytes:
+    src = SCRIPT.read_text(encoding="utf-8")
+    start = src.index("redact() {")
+    func = src[start:src.index("\n}\n", start) + 3]
+    r = subprocess.run(["bash", "-c", func + "redact"], input=data, capture_output=True, timeout=30,
+                       env={**os.environ, "LC_ALL": locale})
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+def test_redact_hides_secrets_with_invalid_utf8_bytes(locale):
+    """UTF-8 のロケールでも、パスワードに UTF-8 として正しくないバイトがあれば伏せる。日本語の本文は壊さない"""
+    data = ("パスワード: password=p\udcffZq1 です\nhttp://u:p\udcffZq2@h.example.test/x 日本語\n"
+            "2026-12-12 警告 ログの本文　全角の空白 https://h.example.test/ok ops@example.com\n").encode("utf-8", "surrogateescape")
+    out = _redact_bytes(data, locale)
+    assert b"Zq" not in out, out
+    lines = out.decode("utf-8", "surrogateescape").splitlines()
+    assert lines[0] == "パスワード: password=*** です" and lines[1] == "http://***@h.example.test/x 日本語"
+    assert lines[2] == "2026-12-12 警告 ログの本文　全角の空白 https://h.example.test/ok ops@example.com"

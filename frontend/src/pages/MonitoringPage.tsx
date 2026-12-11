@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
 import HelpLink from "../components/HelpLink";
+import { fmtBps } from "../monitoringFormat";
 
 /**
  * モニタリング（試験導入）
@@ -45,14 +46,6 @@ function fmtDate(iso: string | null, utcValue = true): string {
   if (!iso) return "—";
   const d = utcValue ? utc(iso) : new Date(iso);
   return d.toLocaleString("ja-JP", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
-}
-export function fmtBps(v: number | null | undefined): string {
-  if (v == null) return "—";
-  const units = ["bps", "Kbps", "Mbps", "Gbps", "Tbps"];
-  let x = v;
-  let i = 0;
-  while (x >= 1000 && i < units.length - 1) { x /= 1000; i++; }
-  return `${x >= 100 || i === 0 || Number.isInteger(x) ? x.toFixed(0) : x.toFixed(1)} ${units[i]}`;
 }
 function fmtSpeed(mbps: number | null): string {
   if (!mbps) return "—";

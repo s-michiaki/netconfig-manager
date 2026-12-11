@@ -9,11 +9,6 @@ export interface Baseline {
 
 export const BASELINE_NOTE_MAX = 200;
 
-/** ずれの行数（未計算なら 0） */
-export const driftOf = (b: Baseline | null | undefined) => (b ? (b.drift_added ?? 0) + (b.drift_removed ?? 0) : 0);
-/** ずれが未計算（計算できなかった・まだ計算していない） */
-export const isUnknown = (b: Baseline | null | undefined) => !!b && b.drift_added === null;
-
 /** 基準にする世代に渡すと、サーバーが実際の最新の世代（HEAD）を解決する */
 export const LATEST = "latest";
 

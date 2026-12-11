@@ -224,7 +224,11 @@ PX_SET=0; PX_CACERT=""
 if [ -f "$PX_LIB" ]; then
   # shellcheck source=lib/proxy.sh
   . "$PX_LIB"
-  if ncm_proxy_load "$(cd "$(dirname "$NCM_LIB")/../.." && pwd)"; then
+  EXPORT_KEYS=$(ncm_env_export_keys "$(cd "$(dirname "$NCM_LIB")/../.." && pwd)/.env")
+  if [ -n "$EXPORT_KEYS" ]; then
+    ng "$(ncm_env_export_message "$EXPORT_KEYS" | head -1)"
+    info "$(ncm_env_export_message "$EXPORT_KEYS" | tail -1 | sed 's/^ *//')"
+  elif ncm_proxy_load "$(cd "$(dirname "$NCM_LIB")/../.." && pwd)"; then
     ncm_proxy_apply --no-sudo
     if ncm_proxy_is_set; then
       PX_SET=1

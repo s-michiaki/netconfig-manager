@@ -151,6 +151,15 @@ setup_proxy() { # $1 = 設置場所。設定を読み、以後のコマンドに
   declare -F ncm_proxy_load >/dev/null || return 0
   [ "$PROXY_DIR" != "$1" ] || return 0
   PROXY_DIR="$1"
+  # .env の export 付きの行（OUTBOUND_PROXY などを含む）は、読み込みの検査をすり抜けるため、先に止める
+  if declare -F ncm_env_export_keys >/dev/null; then
+    local export_keys
+    export_keys=$(ncm_env_export_keys "$1/.env")
+    if [ -n "$export_keys" ]; then
+      echo "❌ $(ncm_env_export_message "$export_keys")"
+      exit 1
+    fi
+  fi
   if ! ncm_proxy_load "$1"; then
     echo "❌ $(ncm_proxy_error)"
     echo "   値は表示していません。docs/setup.md「プロキシ環境での導入」の書き方（http://[ユーザー:パスワード@]ホスト:ポート）を確かめてください"

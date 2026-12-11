@@ -851,6 +851,47 @@ def test_redact_output_hides_secrets_in_compose_output():
     assert out[4].startswith("podman run -e DEVICE_ENCRYPTION_KEY_OLD=***")  # 値は伏せる
 
 
+def test_redact_output_keeps_everything_master_masked():
+    """master の規則で伏せていた入力（引用符・<> を含むパスワードなど）は、新しい規則でも必ず伏せる"""
+    from test_collect_logs_script import MASTER_MASKED
+    text = "".join(f"podman run -e X={line} img\n" for line, _ in MASTER_MASKED)
+    r = subprocess.run(["bash", "-c", f'. "{PROXY_LIB}"; ncm_redact_output'], input=text, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0
+    for _, secret in MASTER_MASKED:
+        assert secret not in r.stdout, (secret, r.stdout)
+
+
+def test_redact_output_hides_url_password_containing_at_sign():
+    """パスワードに生の @ を含む URL も、最後の @ までを伏せる（後ろにパスワードの一部が残らない）"""
+    line = "podman run -e GIT_EXPORT_URL=https://u1:p@ss@git.example.test/x.git img ops@example.com"
+    r = subprocess.run(["bash", "-c", f'. "{PROXY_LIB}"; ncm_redact_output'], input=line + "\n",
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0
+    assert r.stdout == "podman run -e GIT_EXPORT_URL=https://***@git.example.test/x.git img ops@example.com\n"
+
+
+def test_redact_output_keeps_host_before_query_at_sign():
+    """パスの無い URL のクエリ・フラグメントの @ では、以前の規則と同じ結果のまま（ホスト名から先の伏せ方を変えない）"""
+    lines = ["x HTTP://h.example.test?q=a@b y", 'x "https://h.example.test#a@b" y']
+    r = subprocess.run(["bash", "-c", f'. "{PROXY_LIB}"; ncm_redact_output'], input="\n".join(lines) + "\n",
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0
+    # 以前の規則（最初の @ まで）の結果と同じ
+    assert r.stdout.splitlines() == ["x HTTP://***@b y", 'x "https://***@b" y']
+
+
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+def test_redact_output_hides_secrets_with_invalid_utf8_bytes(locale):
+    """UTF-8 のロケールでも、値に UTF-8 として正しくないバイトがあれば伏せる。日本語の表示は壊さない"""
+    data = ("podman run -e DB_PASSWORD=p\udcffZq1 img\nx http://u:p\udcffZq2@h.example.test/x 日本語\n"
+            "[INFO] コンテナを作り直しました　（全角の空白）\n").encode("utf-8", "surrogateescape")
+    r = subprocess.run(["bash", "-c", f'. "{PROXY_LIB}"; ncm_redact_output'], input=data, capture_output=True,
+                       timeout=30, env={**os.environ, "LC_ALL": locale})
+    assert r.returncode == 0 and b"Zq" not in r.stdout, r.stdout
+    assert r.stdout.decode("utf-8").splitlines() == [
+        "podman run -e DB_PASSWORD=***", "x http://***@h.example.test/x 日本語", "[INFO] コンテナを作り直しました　（全角の空白）"]
+
+
 @pytest.mark.skipif(shutil.which("podman-compose") is None or shutil.which("podman") is None, reason="podman-compose が必要")
 def test_redact_output_with_real_podman_compose_dry_run(tmp_path):
     """本物の podman-compose（--dry-run。コンテナは作らない）の出力に、目印の値が残らない"""
@@ -1136,3 +1177,14 @@ def test_import_cert_stops_on_invalid_proxy_before_touching_anything(tmp_path):
     r = run_import(b)
     assert r.returncode == 1 and "値は表示していません" in r.stdout
     assert (b.install / ".env").read_bytes() == text and not (b.install / "certs").exists() and not b.backup_dir.exists()
+
+
+def test_import_cert_stops_on_export_lines_before_touching_anything(tmp_path):
+    """import_cert.sh も build・up をするので、.env の export 付きの行は、証明書・.env に触れる前に止める（キー名だけを示す）"""
+    b = import_box(tmp_path, "alma", env=OLD_ENV + "export OUTBOUND_PROXY=http://user01:Zq9Pw@proxy.example.test:3128\n")
+    text = (b.install / ".env").read_bytes()
+    r = run_import(b)
+    assert r.returncode == 1 and ".env に export 付きの行があります（キー: OUTBOUND_PROXY）" in r.stdout, r.stdout
+    assert "Zq9Pw" not in r.stdout + r.stderr
+    assert (b.install / ".env").read_bytes() == text and not (b.install / "certs").exists() and not b.backup_dir.exists()
+    assert b.count("podman-compose") == 0

@@ -516,3 +516,36 @@ def test_root_in_container_is_flagged_but_not_notified(ctx, monkeypatch, tmp_pat
     monkeypatch.setattr(system.os, "geteuid", lambda: 0)
     monkeypatch.setattr(system, "CONTAINER_MARKERS", (str(tmp_path / "none"),))
     assert "root（uid 0）" not in by_key(c, admin)[1]["notes"]["summary"]
+
+
+def test_watchdog_unknown_in_between_keeps_notified_state(ctx, monkeypatch):
+    """注意（通知済み）→ unknown（調べられない）→ 正常 / 注意 / 異常 と移っても、通知が実際の経過と食い違わない。
+    unknown の間は通知せず前回の通知済みの状態を保つ。ok に戻ったら「回復」を 1 回、同じ重さの注意に戻っても二重には通知しない"""
+    notified = []
+
+    async def fake_notify(db, c, recovered):
+        notified.append((c.status, recovered))
+    statuses = ["warn"]
+
+    async def fake_collect(db, now):
+        return [system.Component("git_export", "Git への保存", statuses[0], f"状態: {statuses[0]}")]
+    monkeypatch.setattr(system, "collect_status", fake_collect)
+    wd = system.Watchdog()
+    monkeypatch.setattr(wd, "_notify", fake_notify)
+    t0 = utcnow()
+
+    def step(status, minutes):
+        statuses[0] = status
+        return tick(wd, t0 + timedelta(minutes=minutes))
+
+    assert step("warn", 0) == [("git_export", "alert")]
+    assert step("unknown", 1) == []  # 調べられない間は通知しない
+    assert step("warn", 2) == []  # 同じ注意に戻っても二重に通知しない
+    assert step("unknown", 3) == []
+    assert step("error", 4) == [("git_export", "alert")]  # 悪化は通知する
+    assert step("unknown", 5) == []
+    assert step("ok", 6) == [("git_export", "recovered")]  # 回復は 1 回だけ
+    assert step("ok", 7) == []
+    assert step("unknown", 8) == []
+    assert step("ok", 9) == []  # 通知済みの異常が無ければ、unknown を挟んでも回復は出ない
+    assert notified == [("warn", False), ("error", False), ("ok", True)]  # 通知の中身も経過のとおり

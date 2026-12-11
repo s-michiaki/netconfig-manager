@@ -1,0 +1,23 @@
+{
+  // Node で動くもの（設定ファイル・単体テスト・画面テスト e2e/）。Node の型を入れる
+  "compilerOptions": {
+    "tsBuildInfoFile": "./tsconfig.node.tsbuildinfo",
+    "target": "ES2022",
+    "useDefineForClassFields": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "types": ["node", "vite/client"],
+    "skipLibCheck": true,
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "allowJs": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true
+  },
+  "include": ["e2e", "vite.config.ts", "eslint.config.js", "src/__tests__", "src/test-setup.ts", "src/vite-env.d.ts"]
+}

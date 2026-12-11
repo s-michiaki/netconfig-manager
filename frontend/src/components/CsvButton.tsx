@@ -1,20 +1,7 @@
 import { useState } from "react";
 import axios from "axios";
 import { api } from "../api/client";
-
-/** Content-Disposition からファイル名を取り出す（日本語の名前は filename*=UTF-8''... に入っている） */
-export function filenameOf(header: string, fallback: string): string {
-  const star = /filename\*=UTF-8''([^;]+)/i.exec(header);
-  if (star) {
-    try {
-      return decodeURIComponent(star[1].trim());
-    } catch {
-      // 壊れた値なら filename="..." を使う
-    }
-  }
-  const m = /filename="([^"]+)"/.exec(header);
-  return m ? m[1] : fallback;
-}
+import { filenameOf } from "../downloadName";
 
 /** 受け取った blob をファイルとして保存する */
 function saveBlob(data: Blob, disposition: string, fallback: string) {

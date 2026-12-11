@@ -5,9 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
+    "build": "tsc -b tsconfig.app.json && vite build",
+    "typecheck": "tsc -b",
     "preview": "vite preview",
-    "lint": "eslint .",
+    "lint": "eslint . --max-warnings 0",
     "test": "vitest run",
     "e2e": "playwright test -c e2e/playwright.config.ts"
   },

@@ -59,3 +59,16 @@ def test_ipv6_zone_and_line_numbers(osb, tmp_path):  # noqa: F811
     assert "機器（devices.txt の 5 行目）の宛先の形式が正しくありません" in out   # IPv6 でないものにゾーンは付けられない
     assert "機器（-d の 1 個目）の宛先の形式が正しくありません" in out
     assert "\x1b" not in out and "$(id)" not in out
+
+
+def test_env_with_export_lines_is_reported_with_keys(osb, tmp_path):  # noqa: F811
+    """.env の「export KEY=値」の行は、検査をすり抜けさせずに NG にする（キー名だけを示す。値は出さない。.env は書き換えない）"""
+    text = "export OUTBOUND_PROXY=http://user01:Zq9Pw@proxy.example.test:3128\nHTTP_PORT=80\n  export HTTPS_PORT=443\n# export X=1\n"
+    r = check(osb, env_text=text)
+    assert "[ NG ] .env に export 付きの行があります（キー: OUTBOUND_PROXY, HTTPS_PORT）" in r.stdout, r.stdout
+    assert "Zq9Pw" not in r.stdout + r.stderr and "X=1" not in r.stdout
+    assert r.returncode == 1
+    assert (osb.dir / "repo" / ".env").read_text() == text
+    # export の無い .env なら出ない
+    r = check(osb, env_text="OUTBOUND_PROXY=http://proxy.example.test:3128\n")
+    assert "export 付きの行" not in r.stdout

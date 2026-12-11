@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, errorMessage } from "../api/client";
 import { usePlatforms } from "../platforms";
 import HelpLink from "../components/HelpLink";
@@ -41,6 +41,28 @@ function describe(job: Job): string {
   }
 }
 
+/** 機器の表の 1 行。memo にしてあり、選択が変わっていない行は描き直さない（機器が数百台あっても、1 つ選ぶたびに全行を描き直さない） */
+const DeviceRow = memo(function DeviceRow({ d, checked, running, platformLabel, onToggle }: {
+  d: Device; checked: boolean; running: boolean; platformLabel: (id: string) => string; onToggle: (id: string) => void;
+}) {
+  return (
+    <tr style={d.is_active ? undefined : { opacity: 0.5 }}>
+      <td>
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={() => onToggle(d.id)}
+          disabled={running || !d.is_active}
+          title={d.is_active ? undefined : "無効な機器は収集しません（機器の設定で有効にしてください）"}
+        />
+      </td>
+      <td style={{ fontWeight: 500 }}>{d.name}{d.group_name && <span className="topo-muted topo-small"> · {d.group_name}</span>}</td>
+      <td className="mono" style={{ fontSize: 12, color: "var(--color-muted)" }}>{d.hostname}</td>
+      <td style={{ fontSize: 12, color: "var(--color-muted)" }}>{platformLabel(d.platform)}</td>
+    </tr>
+  );
+});
+
 export default function CollectPage() {
   const { label: platformLabel } = usePlatforms();
   const [devices, setDevices] = useState<Device[]>([]);
@@ -67,8 +89,11 @@ export default function CollectPage() {
     };
   }, []);
 
-  const inGroup = (d: Device) => !groupFilter || (groupFilter === UNGROUPED ? !d.group_id : d.group_id === groupFilter);
-  const shown = devices.filter(inGroup);
+  // 選んだグループの機器（機器とグループが変わらない間は同じ配列。選択を切り替えても作り直さない）
+  const shown = useMemo(
+    () => devices.filter((d) => !groupFilter || (groupFilter === UNGROUPED ? !d.group_id : d.group_id === groupFilter)),
+    [devices, groupFilter],
+  );
 
   const toggleAll = (checked: boolean) => {
     // 絞り込み中は表示している機器だけを対象にする。無効な機器は収集しない（API も 409 で断る）ので選ばない
@@ -85,14 +110,14 @@ export default function CollectPage() {
     if (g) setSelected(new Set(devices.filter((d) => d.is_active && (g === UNGROUPED ? !d.group_id : d.group_id === g)).map((d) => d.id)));
   };
 
-  const toggleDevice = (id: string) => {
+  const toggleDevice = useCallback((id: string) => {
     setSelected((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
 
   const updateJob = (deviceId: string, patch: Partial<Job>) =>
     setJobs((prev) => prev.map((j) => (j.device.id === deviceId ? { ...j, ...patch } : j)));
@@ -209,20 +234,8 @@ export default function CollectPage() {
               </thead>
               <tbody>
                 {shown.map((d) => (
-                  <tr key={d.id} style={d.is_active ? undefined : { opacity: 0.5 }}>
-                    <td>
-                      <input
-                        type="checkbox"
-                        checked={d.is_active && selected.has(d.id)}
-                        onChange={() => toggleDevice(d.id)}
-                        disabled={running || !d.is_active}
-                        title={d.is_active ? undefined : "無効な機器は収集しません（機器の設定で有効にしてください）"}
-                      />
-                    </td>
-                    <td style={{ fontWeight: 500 }}>{d.name}{d.group_name && <span className="topo-muted topo-small"> · {d.group_name}</span>}</td>
-                    <td className="mono" style={{ fontSize: 12, color: "var(--color-muted)" }}>{d.hostname}</td>
-                    <td style={{ fontSize: 12, color: "var(--color-muted)" }}>{platformLabel(d.platform)}</td>
-                  </tr>
+                  <DeviceRow key={d.id} d={d} checked={d.is_active && selected.has(d.id)} running={running}
+                    platformLabel={platformLabel} onToggle={toggleDevice} />
                 ))}
               </tbody>
             </table>

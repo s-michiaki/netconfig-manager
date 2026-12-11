@@ -2,7 +2,8 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
-import TagInput, { clean, keyOf, MAX_TAG_LENGTH, MAX_TAGS, splitInput } from "../components/TagInput";
+import TagInput from "../components/TagInput";
+import { clean, keyOf, MAX_TAG_LENGTH, MAX_TAGS, splitInput } from "../tagText";
 import TagSelector from "../components/TagSelector";
 
 describe("タグの正規化（サーバーと同じ規則）", () => {

@@ -73,16 +73,26 @@ ERRORS="$ROOT/collect-errors.txt"   # 集められなかったものの記録
 log() { echo "$(date '+%T') $*"; }
 
 # 秘密らしい文字列を伏せる（Webhook の URL、URL に埋め込んだパスワード、トークン、鍵）
+#   規則は 2 つのロケールで 2 回通す: (1) 今のロケール（以前と同じ） (2) LC_ALL=C（UTF-8 として正しくないバイトを
+#   含む行も、バイトとして一致させて伏せる）。(2) は (1) の結果をさらに伏せるだけなので、(1) より漏れることはない。
+#   引数に sed の規則（-e ...）を渡すと、以前からの規則の後ろ・最後の規則の前に足す（.env の一覧用）
 redact() {
-  sed -E \
-    -e 's#(https://(discord(app)?\.com/api/webhooks|hooks\.slack\.com/services)/)[A-Za-z0-9/_.-]+#\1***#g' \
-    -e 's#(https://[A-Za-z0-9.-]+\.environment\.api\.powerplatform\.com)(:[0-9]+)?/[^[:space:]"'"'"']+#\1/***#Ig' \
-    -e 's#(://[^/:@[:space:]]*:)[^@/[:space:]]+@#\1***@#g' \
-    -e 's#eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}#***TOKEN***#g' \
-    -e 's#gAAAA[A-Za-z0-9_=-]{40,}#***ENCRYPTED***#g' \
-    -e 's#(-----BEGIN [A-Z ]*PRIVATE KEY-----).*#\1 ***#g' \
-    -e 's#(^|[^A-Za-z0-9_])(([Hh][Tt][Tt][Pp][Ss]?|[Aa][Ll][Ll])_[Pp][Rr][Oo][Xx][Yy]=[A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]"'"'"']*@#\1\2***@#g' \
+  local rules=(
+    -e 's#(https://(discord(app)?\.com/api/webhooks|hooks\.slack\.com/services)/)[A-Za-z0-9/_.-]+#\1***#g'
+    -e 's#(https://[A-Za-z0-9.-]+\.environment\.api\.powerplatform\.com)(:[0-9]+)?/[^[:space:]"'"'"']+#\1/***#Ig'
+    -e 's#(://[^/:@[:space:]]*:)[^@/[:space:]]+@#\1***@#g'
+    -e 's#eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}#***TOKEN***#g'
+    -e 's#gAAAA[A-Za-z0-9_=-]{40,}#***ENCRYPTED***#g'
+    -e 's#(-----BEGIN [A-Z ]*PRIVATE KEY-----).*#\1 ***#g'
+    -e 's#(^|[^A-Za-z0-9_])(([Hh][Tt][Tt][Pp][Ss]?|[Aa][Ll][Ll])_[Pp][Rr][Oo][Xx][Yy]=[A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]"'"'"']*@#\1\2***@#g'
     -e 's#(([Pp]assword|[Pp]asswd|[Ss]ecret|[Tt]oken|[Aa]pi[_-]?[Kk]ey)["'"'"']?[=:] ?["'"'"']?)[^"'"'"' ,;&]+#\1***#g'
+    "$@"
+    # URL の認証情報を最後の @ まで伏せる（パスワードに生の @ があっても後ろを残さない）。ほかの規則の後ろに置き、
+    # それらの結果をさらに伏せるだけにする（前に置くと、クエリの password= などをのみ込んで、その規則が働かなくなる）。
+    # 引用符・<>・クエリ（?）・フラグメント（#）の手前で止まる（パスの無い URL のクエリの @ でホスト名まで消さない）
+    -e 's#([A-Za-z][A-Za-z0-9+.-]*://)[^/[:space:]"'"'"'<>?\#]*@#\1***@#g'
+  )
+  sed -E "${rules[@]}" | LC_ALL=C sed -E "${rules[@]}"
 }
 
 # コマンドを実行して出力を保存する。失敗しても続け、失敗したことを記録する
@@ -176,7 +186,7 @@ if $SUDO test -f "$INSTALL_DIR/.env"; then
         print key "=" (val == "" ? "（空）" : "***（" length(val) " 文字）")
       else
         print key "=" val
-    }' | redact | sed -E 's#(https?://)[^/@[:space:]]+@#\1***@#g' > "$ROOT/app/env.txt"
+    }' | redact -e 's#(https?://)[^/@[:space:]]+@#\1***@#g' > "$ROOT/app/env.txt"  # 以前からの .env 用の規則を足す
 else
   echo ".env がありません（$INSTALL_DIR/.env）。setup.sh が途中で止まった可能性があります" > "$ROOT/app/env.txt"
   echo "env.txt: .env がありません" >> "$ERRORS"

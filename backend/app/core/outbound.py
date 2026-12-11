@@ -424,7 +424,36 @@ def scrub(text: str) -> str:
         text = re.sub(r"(?<![A-Za-z0-9._%-])" + re.escape(u) + r"(?=[:@])", "***", text)
     text = re.sub(r"(?i)(proxy-authorization\s*[:=]\s*)[^\r\n,;)]*", r"\1***", text)
     text = re.sub(r"(?i)\b(basic|bearer)\s+[A-Za-z0-9+/=._-]{6,}", r"\1 ***", text)
-    return re.sub(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]*@", r"\1***@", text)  # scheme://user:pass@ の形
+    # scheme://user:pass@ の形。2 段にする: (1) 最初の @ まで（以前からの規則。引用符・<> を含むパスワードも伏せる）
+    # (2) 最後の @ まで（@ を含むパスワードも後ろを残さない。(1) の結果をさらに伏せるだけ。引用符・<>・?・# の手前で止まる）
+    text = _mask_url_userinfo(text, _URL_USERINFO_FIRST_AT)
+    return _mask_url_userinfo(text, _URL_USERINFO_LAST_AT)
+
+
+# re.sub(r"(?i)\b([a-z][a-z0-9+.-]*://)<tail>@", r"\1***@", text) と同じ結果を、長い入力でも線形の時間で出す。
+#   正規表現のままだと、スキームの [a-z0-9+.-]* が「a.a.a…」のような長い並びの各位置から末尾まで読み直すので、
+#   入力の長さの 2 乗の時間がかかる（ログ・エラー文は外から来るので、遅くできないようにする）。
+#   「://」と後ろ（tail）だけを正規表現で探し、スキームは「://」の手前から後ろ向きに確かめる。後ろに「/」を含まないので、
+#   「://」どうしの範囲は重ならず、元の正規表現と一致する箇所・置き換え方は同じになる
+_URL_USERINFO_FIRST_AT = re.compile(r"://[^/@\s]*@")
+_URL_USERINFO_LAST_AT = re.compile(r"://[^/\s\"'<>?#]*@")
+_SCHEME_CHAR = re.compile(r"(?i)[a-z0-9+.-]")
+_SCHEME_HEAD = re.compile(r"(?i)[a-z]")
+_WORD_CHAR = re.compile(r"\w")
+
+
+def _has_scheme_before(text: str, end: int) -> bool:
+    """text[:end] の末尾が \\b[a-z][a-z0-9+.-]* の形か（大文字・小文字を区別しない）"""
+    i = end
+    while i > 0 and _SCHEME_CHAR.match(text, i - 1):
+        i -= 1
+        if _SCHEME_HEAD.match(text, i) and (i == 0 or not _WORD_CHAR.match(text, i - 1)):
+            return True
+    return False
+
+
+def _mask_url_userinfo(text: str, tail: re.Pattern) -> str:
+    return tail.sub(lambda m: "://***@" if _has_scheme_before(m.string, m.start()) else m.group(0), text)
 
 
 def classify(e: BaseException) -> tuple[str, str] | None:

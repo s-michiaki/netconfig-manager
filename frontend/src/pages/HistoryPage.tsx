@@ -4,7 +4,8 @@ import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
 import { downloadFile } from "../components/CsvButton";
 import { buildSplitRows, type SplitCell } from "../diffSplit";
-import BaselineModal, { BaselineBadge, driftOf, isUnknown, type Baseline } from "../components/BaselineModal";
+import BaselineModal, { BaselineBadge, type Baseline } from "../components/BaselineModal";
+import { driftOf, isUnknown } from "../baselineDrift";
 import ReviewModal, { ReviewBadge, type Review } from "../components/ReviewModal";
 import HelpLink from "../components/HelpLink";
 import ConfigExportModal from "../components/ConfigExportModal";
@@ -435,7 +436,8 @@ export default function HistoryPage() {
     }
   };
 
-  const showContent = async (c: Commit, deviceId = selectedDevice) => {
+  // deviceId は必ず呼び出し側が渡す（画面の状態を読まないので、機器を切り替える effect から呼んでも古い値を見ない）
+  const showContent = async (c: Commit, deviceId: string) => {
     if (!deviceId) return;
     setError("");
     try {
@@ -555,7 +557,7 @@ export default function HistoryPage() {
                         </td>
                         <td>
                           <div className="hist-actions">
-                            <button className="btn" style={smallBtn} onClick={() => showContent(c)}>
+                            <button className="btn" style={smallBtn} onClick={() => showContent(c, selectedDevice)}>
                               表示
                             </button>
                             <button className="btn" style={smallBtn} disabled={saving === c.full_hash}

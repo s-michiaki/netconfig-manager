@@ -247,6 +247,25 @@ ncm_proxy_mask() {
   else printf '%s%s\n' "$scheme" "$rest"; fi
 }
 
+# ---------------------------------------------------------------- .env の export 付きの行
+# .env に「export KEY=値」と書かれた行のキー名を、1 行に 1 つ出す（無ければ何も出さない。値は出さない。.env は書き換えない）。
+#   .env は「KEY=値」の形で書く。podman-compose（python-dotenv）は「export KEY=値」の行も読むので、値はコンテナに渡るが、
+#   setup.sh・backup.sh・import_cert.sh などの ^KEY= で拾う検査・読み取りはその行を読めず、値の形式の検査をすり抜ける
+#   （アプリと検査で値が食い違う）。黙って無視も受け入れもせず、呼び出し側が止める
+ncm_env_export_keys() { # $1 = .env
+  _ncm_px_exists "$1" || return 0
+  _ncm_px_cat "$1" | tr -d '\r' \
+    | sed -nE 's/^[[:space:]]*export[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=.*/\1/p' | awk '!seen[$0]++'
+  return 0
+}
+# 上の検査の案内の文（引数: キー名の並び（改行区切り））
+ncm_env_export_message() {
+  local keys
+  keys=$(printf '%s' "$1" | tr '\n' ',' | sed -e 's/,$//' -e 's/,/, /g')
+  printf '%s\n' ".env に export 付きの行があります（キー: ${keys}）。.env では export を付けません（KEY=値 の形）。" \
+    "  export 付きの行の値はコンテナには渡りますが、setup.sh などの検査・読み取りは読めず、値が食い違います。行頭の export を消してください（.env は書き換えていません）"
+}
+
 # ---------------------------------------------------------------- 設定の読み込み
 # 設定を読む（引数: 設置場所 [.env のパス]）。プロキシ・CA の値を決め、形式を検査する。環境はまだ変えない
 #   戻り値: 0 = 読めた（プロキシが無くても 0）/ 1 = 形式が正しくない（理由は _NCM_PX_ERR。値は入れない）
@@ -671,12 +690,20 @@ ncm_proxy_stage_build_ca() {
 # podman-compose の出力（実行する podman run の引数 -e キー=値）の秘密を伏せる（標準入力 → 標準出力。1 行ずつすぐに出す）
 #   キーの名前が秘密らしいもの（collect_logs.sh の .env の伏せ字と同じ規則＋ PROXY）の値と、scheme://ユーザー:パスワード@ の形を伏せる。
 #   podman-compose 1.0.6 は値を引用せずに空白でつないで出すので、値に空白があっても、次の - で始まる引数の手前までを伏せる。
-#   ほかの版のリストの形（'-e', 'キー=値'）も伏せる
+#   ほかの版のリストの形（'-e', 'キー=値'）も伏せる。
+#   URL の認証情報は、以前からの規則（最初の @ まで。引用符の手前で止まる）を通したあとで、さらに伏せるだけの規則を 2 つ:
+#   (1) 最初の @ まで（引用符・<> を含むパスワードも伏せる） (2) 最後の @ まで（パスワードに生の @ があっても後ろを残さない。
+#   引用符・<>・?・# の手前で止まる）。
+#   規則は今のロケールと LC_ALL=C の 2 回通す（UTF-8 として正しくないバイトを含む行も伏せる。2 回目は 1 回目の結果をさらに伏せるだけ）
 ncm_redact_output() {
   local keys='[A-Za-z0-9_]*(PASSWORD|PASSWD|SECRET|KEY|TOKEN|WEBHOOK|DATABASE_URL|REDIS_URL|BROKER|COMMAND|PROXY)[A-Za-z0-9_]*'
-  sed -u -E \
-    -e "s#((^|[[:space:]])(-e|--env)[[:space:]]+${keys}=)[^[:space:]]*([[:space:]]+[^-[:space:]][^[:space:]]*)*#\\1***#g" \
-    -e "s#((^|[[:space:]])--env=${keys}=)[^[:space:]]*#\\1***#g" \
-    -e "s#(['\"](-e|--env)['\"],[[:space:]]*['\"]${keys}=)[^'\"]*#\\1***#g" \
+  local rules=(
+    -e "s#((^|[[:space:]])(-e|--env)[[:space:]]+${keys}=)[^[:space:]]*([[:space:]]+[^-[:space:]][^[:space:]]*)*#\\1***#g"
+    -e "s#((^|[[:space:]])--env=${keys}=)[^[:space:]]*#\\1***#g"
+    -e "s#(['\"](-e|--env)['\"],[[:space:]]*['\"]${keys}=)[^'\"]*#\\1***#g"
     -e "s#([A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]'\"]*@#\\1***@#g"
+    -e "s#([A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]]*@#\\1***@#g"
+    -e "s#([A-Za-z][A-Za-z0-9+.-]*://)[^/[:space:]'\"<>?\\#]*@#\\1***@#g"
+  )
+  sed -u -E "${rules[@]}" | LC_ALL=C sed -u -E "${rules[@]}"
 }

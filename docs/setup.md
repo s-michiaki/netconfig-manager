@@ -99,6 +99,7 @@ bash setup.sh
 unset https_proxy
 ```
 
+- `.env` は `KEY=値` の形で書きます。`export OUTBOUND_PROXY=…` のように行頭に `export` を付けた行は、podman-compose はコンテナへ渡しますが、`setup.sh` などの検査・読み取り（`^KEY=` で拾う）は読めず、値の形式の検査をすり抜けて食い違うため、`setup.sh`・`import_cert.sh`・`check_env.sh` はキー名を示して止まります（`.env` は書き換えません。`export` を消してください。ここで `export` を使うのは、シェルで環境変数を渡す上の例だけです）
 - `sudo https_proxy=http://… bash setup.sh` の形でも動きますが、URL がコマンドの履歴に残り、実行中は `sudo` の引数としてプロセスの一覧（`ps`）から見えます。認証ありのときは上の書き方にしてください（root で動かすなら、`export` したあと `sudo --preserve-env=https_proxy bash setup.sh`）
 - プロキシを通さない宛先: `export no_proxy=intranet.example.test,10.0.0.0/8`（`OUTBOUND_NO_PROXY` として保存）。`localhost`・`127.0.0.1`・`::1`・コンテナ名（`db`・`redis`・`backend`・`worker`・`beat`・`frontend`）は書かなくても常に入れます（保存もしません）
   - 書ける項目（アプリと同じ規則。カンマか空白で区切る）: ホスト名（`intranet.example.test`）、ドメイン（`.example.test`。`*.example.test` は `.example.test` とみなす）、IP・CIDR（`10.0.0.0/8`・`2001:db8::/32`・`[::1]`）、`*`（すべて直接）。大文字は小文字に、末尾の `.` は外します

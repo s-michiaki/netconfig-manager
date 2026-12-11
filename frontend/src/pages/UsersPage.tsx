@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, errorMessage } from "../api/client";
 import { useAuth } from "../auth";
-import { fmtDateTime } from "../components/ApiTokenModal";
+import { fmtDateTime } from "../dateTimeFormat";
 import HelpLink from "../components/HelpLink";
 
 interface User {

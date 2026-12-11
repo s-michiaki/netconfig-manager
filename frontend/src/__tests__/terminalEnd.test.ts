@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fmtDetailValue } from "../pages/AuditPage";
+import { fmtDetailValue } from "../auditFormat";
 import { closeMessage, endKindLabel, isConnectFailure, TERMINAL_END_LABELS } from "../terminalEnd";
 
 describe("endKindLabel: ターミナルの記録の終了の理由", () => {

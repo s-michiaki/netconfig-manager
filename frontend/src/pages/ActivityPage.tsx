@@ -96,12 +96,13 @@ export default function ActivityPage() {
     api.get<DeviceItem[]>("/devices/").then((r) => setDevices(r.data)).catch(() => undefined);
   }, []);
 
-  const filters = () => ({
+  // 絞り込みの条件。load の依存になるので、条件が変わったときだけ作り直す（入力のたびに一覧を読み直さない設計は変えない）
+  const filters = useCallback(() => ({
     category: category || undefined, level: level || undefined, device_id: deviceId || undefined,
     ref: ref || undefined, q: q.trim() || undefined,
     since: since ? new Date(`${since}T00:00:00`).toISOString() : undefined,
     until: until ? new Date(new Date(`${until}T00:00:00`).getTime() + 86400_000).toISOString() : undefined,
-  });
+  }), [category, level, deviceId, ref, q, since, until]);
   const exportCsv = async () => {
     setError("");
     try {
@@ -119,7 +120,7 @@ export default function ActivityPage() {
     } catch (e) {
       setError(errorMessage(e));
     }
-  }, [category, level, deviceId, ref, q, since, until]);
+  }, [filters]);
 
   useEffect(() => {
     load(0);

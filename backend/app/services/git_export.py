@@ -76,9 +76,24 @@ def safe_name(name: str) -> str:
     return s[:120]
 
 
+_URL_USERINFO_FIRST_AT = re.compile(r"(https?://)[^/@\s]+@")  # 以前からの規則（最初の @ まで）
+_URL_USERINFO_LAST_AT = re.compile(r"(?i)(https?://)[^/\s\"'<>?#]+@")  # 最後の @ まで
+
+
 def mask_url(url: str) -> str:
     """URL に書かれた認証情報（https://user:pass@host）を伏せる（画面・ログ用）"""
-    return re.sub(r"(https?://)[^/@\s]+@", r"\1***@", url)
+    # 設定の URL のほか、git のエラー出力（複数行・複数の URL を含む。mask_error）も受け取る。2 段にする:
+    # (1) 最初の @ まで（以前からの規則。引用符・<> を含むパスワードも伏せる）
+    # (2) 最後の @ まで（@ を含むパスワードも後ろを残さない。(1) の結果をさらに伏せるだけ。大文字のスキームも。
+    #     引用符・<>・?・# の手前で止まるので、エラー文の中の次の URL・文まではのみ込まない）
+    return _URL_USERINFO_LAST_AT.sub(r"\1***@", _URL_USERINFO_FIRST_AT.sub(r"\1***@", url))
+
+
+def mask_error(text: str) -> str:
+    """git のエラー出力・例外の文から、URL の認証情報とプロキシの秘密を伏せる（画面・ログ・通知用）"""
+    # 以前の伏せ方（mask_url の (1) → outbound.scrub の以前からの規則）をすべて通してから、(2) でさらに伏せる。
+    # (2) を先にすると、Proxy-Authorization: などの目印まで消して、scrub がその後ろを伏せられなくなることがある
+    return mask_url(outbound.scrub(_URL_USERINFO_FIRST_AT.sub(r"\1***@", text)))
 
 
 def split_url(url: str) -> tuple[str, str, str]:
@@ -361,7 +376,7 @@ def push(repo: git.Repo) -> str:
 
 def _push_error(e: git.GitCommandError) -> str:
     """push の失敗を短い日本語の説明にする（認証情報は含めない）"""
-    err = outbound.scrub(mask_url(str(e.stderr or e).strip()))
+    err = mask_error(str(e.stderr or e).strip())
     low = err.lower()
     if "rejected" in low or "non-fast-forward" in low or "fetch first" in low:
         hint = ("相手のブランチに、こちらに無いコミットがあります（相手側で直接変更された可能性）。"
@@ -418,7 +433,7 @@ def sync(r, devices: list[DeviceFile], now: datetime | None = None) -> dict:
             result.update(ok=True, pushed=pushed, last_success=now.isoformat(),
                           message=f"push しました（{len(names)} 台の変更）" if names else "push しました")
     except Exception as e:  # noqa: BLE001 - 失敗は記録して、システム状態と通知で知らせる
-        err = outbound.scrub(mask_url(str(e)))
+        err = mask_error(str(e))
         logger.warning("外部 Git への push に失敗しました: %s", err)
         result.update(ok=False, error=err[:500], pushed=state.get("pushed"),
                       last_success=state.get("last_success"))

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import axios from "axios";
 import { api, errorMessage } from "../api/client";
 import { downloadFile } from "../components/CsvButton";
@@ -181,6 +181,20 @@ function ByOutput({ run }: { run: Run }) {
   );
 }
 
+/** 機器の表の 1 行。memo にしてあり、選択が変わっていない行は描き直さない（機器が数百台あっても、1 つ選ぶたびに全行を描き直さない） */
+const DeviceRow = memo(function DeviceRow({ d, checked, platformLabel, onToggle }: {
+  d: Device; checked: boolean; platformLabel: (id: string) => string; onToggle: (id: string) => void;
+}) {
+  return (
+    <tr style={d.is_active ? undefined : { opacity: 0.5 }}>
+      <td><input type="checkbox" aria-label={`${d.name} を選ぶ`} checked={checked} disabled={!d.is_active} onChange={() => onToggle(d.id)} /></td>
+      <td style={{ fontWeight: 500 }}>{d.name}{d.group_name && <span className="topo-muted topo-small"> · {d.group_name}</span>}</td>
+      <td className="mono" style={{ fontSize: 12, color: "var(--color-muted)" }}>{d.hostname}</td>
+      <td style={{ fontSize: 12, color: "var(--color-muted)" }}>{platformLabel(d.platform)}</td>
+    </tr>
+  );
+});
+
 export default function CommandsPage() {
   const { label: platformLabel } = usePlatforms();
   const [limits, setLimits] = useState<Limits | null>(null);
@@ -287,8 +301,11 @@ export default function CommandsPage() {
   const universalErrors = checks.filter((c) => c.universal);
   const tooMany = limits ? lines.length > limits.max_commands : false;
   const maxDevices = limits?.max_devices ?? 100;
-  const inGroup = (d: Device) => !groupFilter || (groupFilter === UNGROUPED ? !d.group_id : d.group_id === groupFilter);
-  const shown = devices.filter(inGroup);
+  // 選んだグループの機器（機器とグループが変わらない間は同じ配列。選択を切り替えても作り直さない）
+  const shown = useMemo(
+    () => devices.filter((d) => !groupFilter || (groupFilter === UNGROUPED ? !d.group_id : d.group_id === groupFilter)),
+    [devices, groupFilter],
+  );
   const pickable = (d: Device) => d.is_active;
   const overDevices = selected.size > maxDevices;
   // 選んだ機種のすべてで、どれかの行が送れないなら、実行しても送れる機器が無い（一部の機種だけなら、その機器は対象外になる）
@@ -308,13 +325,13 @@ export default function CommandsPage() {
     setGroupFilter(g);
     if (g) setSelected(new Set(devices.filter((d) => d.is_active && (g === UNGROUPED ? !d.group_id : d.group_id === g)).map((d) => d.id)));
   };
-  const toggleDevice = (id: string) =>
+  const toggleDevice = useCallback((id: string) =>
     setSelected((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
-    });
+    }), []);
 
   const open = async (id: string) => {
     setError("");
@@ -402,12 +419,7 @@ export default function CommandsPage() {
                 </thead>
                 <tbody>
                   {shown.map((d) => (
-                    <tr key={d.id} style={d.is_active ? undefined : { opacity: 0.5 }}>
-                      <td><input type="checkbox" aria-label={`${d.name} を選ぶ`} checked={selected.has(d.id)} disabled={!d.is_active} onChange={() => toggleDevice(d.id)} /></td>
-                      <td style={{ fontWeight: 500 }}>{d.name}{d.group_name && <span className="topo-muted topo-small"> · {d.group_name}</span>}</td>
-                      <td className="mono" style={{ fontSize: 12, color: "var(--color-muted)" }}>{d.hostname}</td>
-                      <td style={{ fontSize: 12, color: "var(--color-muted)" }}>{platformLabel(d.platform)}</td>
-                    </tr>
+                    <DeviceRow key={d.id} d={d} checked={selected.has(d.id)} platformLabel={platformLabel} onToggle={toggleDevice} />
                   ))}
                   {shown.length === 0 && <tr><td colSpan={4} className="topo-muted">機器がありません</td></tr>}
                 </tbody>

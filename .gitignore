@@ -21,4 +21,4 @@ backend/build-ca/*
 frontend/build-ca/*
 !frontend/build-ca/README.md
 # TypeScript のビルドの途中経過（tsc -b が作る）
-frontend/tsconfig.tsbuildinfo
+frontend/tsconfig*.tsbuildinfo

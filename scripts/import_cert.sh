@@ -92,10 +92,16 @@ LIB_DIR="$(dirname "$OS_LIB")"
 [ -f "$LIB_DIR/compose.sh" ] && . "$LIB_DIR/compose.sh"
 # shellcheck source=lib/proxy.sh
 [ -f "$LIB_DIR/proxy.sh" ] && . "$LIB_DIR/proxy.sh"
-for fn in ncm_env_get ncm_backup_env ncm_env_append ncm_compose_build ncm_compose_up ncm_proxy_load; do
+for fn in ncm_env_get ncm_backup_env ncm_env_append ncm_compose_build ncm_compose_up ncm_proxy_load ncm_env_export_keys ncm_env_export_message; do
   declare -F "$fn" >/dev/null \
     || { echo "❌ $LIB_DIR の部品が古く、$fn がありません（リポジトリを更新して scripts/ ごと同じ版にそろえてください。.env には触れていません）"; exit 1; }
 done
+# .env に export 付きの行があれば、証明書・.env に触れる前（build・up の前）に止める（setup.sh・check_env.sh と同じ検査。値は表示しない）
+EXPORT_KEYS=$(ncm_env_export_keys "$INSTALL_DIR/.env")
+if [ -n "$EXPORT_KEYS" ]; then
+  echo "❌ $(ncm_env_export_message "$EXPORT_KEYS")"
+  exit 1
+fi
 # プロキシの設定が不正なら、証明書・.env に触れる前に止める（値は表示しない）
 if ! ncm_proxy_load "$INSTALL_DIR"; then
   echo "❌ $(ncm_proxy_error)"

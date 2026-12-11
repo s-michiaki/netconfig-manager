@@ -17,7 +17,7 @@ export default tseslint.config(
     plugins: { "react-hooks": reactHooks },
     rules: {
       "react-hooks/rules-of-hooks": "error",
-      // 依存を足すと再実行の頻度が変わる（動きが変わりうる）ため、直さず警告のまま残す
+      // 警告は 0 件にする（npm run lint は --max-warnings 0）。直せない所だけ、理由つきの eslint-disable を付ける
       "react-hooks/exhaustive-deps": "warn",
       // `x == null`（null と undefined をまとめて見る書き方）は意図して使っているので許す。それ以外の == は不具合のもと
       eqeqeq: ["error", "always", { null: "ignore" }],

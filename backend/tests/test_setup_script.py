@@ -1893,3 +1893,19 @@ def test_ambiguous_project_names_fall_back_with_warning(alma):
     assert "[WARN] この設置場所の backend のコンテナに、違うプロジェクト名が複数あります（netconfig-manager ncm-old）" in r.stdout + r.stderr
     chowned = sorted(c.split()[-1].split("/")[-2] for c in alma.calls() if c.startswith("chown "))
     assert chowned == [f"netconfig-manager_{v}" for v in APP_VOLUMES]
+
+
+# ------------------------------------------------------------------ .env の export 付きの行
+@pytest.mark.parametrize("line", ["export OUTBOUND_PROXY=http://proxy.example.test:3128", "  export   OUTBOUND_PROXY=not-a-url"])
+def test_update_stops_when_env_has_export_lines(box, line):
+    """.env に export 付きの行があれば、どのキーかを示して止める（検査をすり抜けさせない）。.env は書き換えず、コンテナも作り直さない"""
+    all_installed(box)
+    text = OLD_ENV + line + "\nexport HTTP_PORT=8080\n# export COMMENTED=1\n"
+    env_file = box.env_file(text)
+    r = box.run(stdin="")
+    assert r.returncode != 0, r.stdout + r.stderr
+    assert ".env に export 付きの行があります（キー: OUTBOUND_PROXY, HTTP_PORT）" in r.stdout
+    assert "COMMENTED" not in r.stdout and "http://proxy.example.test:3128" not in r.stdout  # 値は出さない
+    assert env_file.read_bytes() == text.encode()
+    assert box.count("podman-compose -f docker-compose.prod.yml up") == 0
+    assert box.count("podman-compose -f docker-compose.prod.yml build") == 0

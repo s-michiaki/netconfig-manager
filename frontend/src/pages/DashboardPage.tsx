@@ -6,6 +6,7 @@ import { ReviewBadge, type Review } from "../components/ReviewModal";
 import DashboardClock from "../components/DashboardClock";
 import HelpLink from "../components/HelpLink";
 import { MaintenanceBanner, useMaintenanceActive } from "../components/MaintenanceActive";
+import { ago, date } from "../dashboardFormat";
 
 /**
  * ダッシュボード: ログイン後の最初の画面。
@@ -37,21 +38,9 @@ interface Dashboard {
 
 const TRIGGER: Record<string, string> = { manual: "手動", schedule: "スケジュール" };
 
-function date(iso: string | null, utc = true): Date | null {
-  if (!iso) return null;
-  return new Date(utc && !iso.endsWith("Z") && !iso.includes("+") ? iso + "Z" : iso);
-}
 function fmt(iso: string | null, utc = true): string {
   const d = date(iso, utc);
   return d ? d.toLocaleString("ja-JP", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—";
-}
-export function ago(iso: string | null): string {
-  const d = date(iso);
-  if (!d) return "";
-  const min = Math.max(0, Math.round((Date.now() - d.getTime()) / 60000));
-  if (min < 60) return `${min} 分前`;
-  if (min < 60 * 48) return `${Math.round(min / 60)} 時間前`;
-  return `${Math.round(min / 1440)} 日前`;
 }
 
 function Tile({ label, value, sub, tone, to }: { label: string; value: React.ReactNode; sub?: React.ReactNode; tone?: "bad" | "warn" | "good"; to: string }) {

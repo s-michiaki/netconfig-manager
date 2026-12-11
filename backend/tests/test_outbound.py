@@ -217,6 +217,18 @@ def test_scrub_hides_url_credentials_and_header(monkeypatch):
     monkeypatch.setattr(settings, "OUTBOUND_PROXY", "http://proxy:pw-%2A-MARK@proxy.example.test:3128")
     out = outbound.scrub("proxy に接続できません: proxy.example.test:3128 proxy:pw-*-MARK と pw-%2a-MARK と proxy@x")
     assert out == "proxy に接続できません: proxy.example.test:3128 ***:*** と *** と ***@x", out
+    # パスワードに生の @ を含む URL（設定していないプロキシ・ほかの URL）も、最後の @ までを伏せる
+    monkeypatch.setattr(settings, "OUTBOUND_PROXY", "")
+    assert outbound.scrub("x http://u1:p@ss@h.example.test:3128/ y ops@example.com") == "x http://***@h.example.test:3128/ y ops@example.com"
+    assert outbound.scrub("x http://u1:p@ss@h.example.test y") == "x http://***@h.example.test y"
+    # master で伏せていた入力（引用符・<> を含むパスワードなど）は、必ず伏せる
+    from test_collect_logs_script import MASTER_MASKED
+    for line, secret in MASTER_MASKED:
+        out = outbound.scrub(f"x {line} y")
+        assert secret not in out and "***@" in out, (line, out)
+    # パスの無い URL のクエリの @ は、以前の規則と同じ結果のまま
+    assert outbound.scrub("x HTTP://h.example.test?q=a@b y") == "x HTTP://***@b y"
+    assert outbound.scrub("x https://h.example.test#a@b y") == "x https://***@b y"
     # 認証なしのプロキシでも URL そのものは伏せる
     monkeypatch.setattr(settings, "OUTBOUND_PROXY", "http://proxy.example.test:3128")
     assert outbound.scrub("x http://proxy.example.test:3128 y") == "x *** y"
@@ -535,3 +547,23 @@ def test_empty_proxy_env_means_no_proxy(monkeypatch):
         monkeypatch.setenv(k, "")
     found = urllib.request.getproxies_environment()
     assert not {"http", "https", "all"} & set(found), found
+
+
+def test_scrub_url_userinfo_is_linear_and_same_as_regex(monkeypatch):
+    """URL の認証情報の伏せ字は、長い入力でも時間がかからず（2 乗にならない）、正規表現のままの結果と同じ"""
+    import re
+    import time
+
+    monkeypatch.setattr(settings, "OUTBOUND_PROXY", "")
+    t = time.monotonic()
+    for text in ("a." * 50000, "http://" + "a-" * 50000 + '"@', "a-" * 50000 + "://", "http://u:p@" * 20000):
+        outbound.scrub(text)
+    assert time.monotonic() - t < 5  # 正規表現のままでは 20 秒以上かかった
+    first = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]*@")
+    last = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s\"'<>?#]*@")
+    samples = ["x http://u:p@h y", "_http://u@h", "1http://u@h", "-http://u@h", ".a+b://u@h", "\u212ahttp://u@h",
+               "\u0661http://u@h", "a://b://u@h", "a:///u@h", "x ://u@h", "http://a@b?c@d#e@f", "HTTP://u'x\"@h@i",
+               "ftp://u:p@h/x@y https://a@b@c", "s3://@h", "http://u:p\u3000x@h", "é.http://u@h", "a-b-://u@h"]
+    for text in samples:
+        assert outbound._mask_url_userinfo(text, outbound._URL_USERINFO_FIRST_AT) == first.sub(r"\1***@", text), text
+        assert outbound._mask_url_userinfo(text, outbound._URL_USERINFO_LAST_AT) == last.sub(r"\1***@", text), text

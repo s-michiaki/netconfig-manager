@@ -15,7 +15,7 @@ export default defineConfig({
     {
       name: "netconfig-csp-headers",
       configurePreviewServer(server) {
-        server.middlewares.use((req, res, next) => {
+        server.middlewares.use((_req, res, next) => {
           res.setHeader("Content-Security-Policy", csp.app);
           next();
         });

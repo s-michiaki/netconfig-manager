@@ -59,13 +59,15 @@ frontend のリンター（ESLint）と単体テスト（Vitest）:
 
 ```bash
 cd frontend
-npm run lint    # ESLint（設定は eslint.config.js）。error があれば失敗する。warn は残してよい（--max-warnings は付けない）
+npm run lint    # ESLint（設定は eslint.config.js）。error も warn も 1 件でもあれば失敗する（--max-warnings 0）
 npm run test    # Vitest を 1 回実行して終わる（watch にしない）。テストは src/__tests__/*.test.ts(x)
 ```
 
-- リンター: `typescript-eslint` の recommended（型情報を使わない側）と、React hooks の規則（`rules-of-hooks` は error、`exhaustive-deps` は warn）、`eqeqeq`（`x == null` だけは意図して使っているので許す）。対象は `src/`・`e2e/`・設定ファイル。`no-irregular-whitespace` は、画面の文言に全角空白・NBSP をわざと使っているため、文字列・テンプレート・JSX の文字の中は見ない（コードの位置にあるものは検出する）
-- **warn のまま残している規則**: `react-hooks/exhaustive-deps`（4 件: `App.tsx`・`ActivityPage.tsx`・`AuditPage.tsx`・`HistoryPage.tsx`）。依存を足すと再実行の頻度が変わって動きが変わりうるため、直さずに残している。画面の改修で見直すときに、動きを確かめながら 1 件ずつ直す（直したら件数をここから減らす）
-- 単体テストで確かめるもの: 画面を介さずに結果が決まる関数（エラーの文の組み立て・権限の判定・日時・サイズの整形・タグの正規化と入力の確定の規則・構成図の API と画面の形の変換・コンプライアンスの例外の正規表現・ヘルプの項目と App.tsx・backend の権限・ドキュメントの見出しとの整合）と、入力の規則を持つ部品（`TagInput`・`TagSelector`。API はモック）。テスト用に関数を取り出すときは、動きを変えずに同じファイルから `export` するだけにする
+- リンター: `typescript-eslint` の recommended（型情報を使わない側）と、React hooks の規則（`rules-of-hooks`・`exhaustive-deps` とも warn 以上で、warn も 0 件にする）、`eqeqeq`（`x == null` だけは意図して使っているので許す）。対象は `src/`・`e2e/`・設定ファイル。`no-irregular-whitespace` は、画面の文言に全角空白・NBSP をわざと使っているため、文字列・テンプレート・JSX の文字の中は見ない（コードの位置にあるものは検出する）
+- **規則を外している所**: 無い。`react-hooks/exhaustive-deps` の警告は 0 件で、CI も `--max-warnings 0` なので、増えると失敗する。「検索」を押したときだけ読む一覧（`ActivityPage.tsx`・`AuditPage.tsx` の `load`）は、依存を足さず effect の側に理由つきの `eslint-disable-line` を付けている（入力のたびに読み直さないため）。そのほかは依存を足す・変数に出す・引数で渡すなどで直した（動きは `src/__tests__/pageEffects.test.tsx` で確認）
+- ページ・部品のファイル（`src/pages/*.tsx`・`src/components/*.tsx`）からは、コンポーネント以外を `export` しない（開発時の Fast Refresh が効かず、編集のたびにページ全体が再読み込みになるため）。単体テストで確かめたい純粋な関数は、`src/` 直下の小さなモジュール（`auditFormat.ts`・`complianceFix.ts`・`tagText.ts` など）に置く。例外として残っているのは、API の呼び出しの部品や hook（`CsvButton.tsx` の `downloadFile`、`ReviewModal.tsx` の `setReview`、`MaintenanceActive.tsx` の `useMaintenanceActive` など）と定数
+- 型チェックは 2 つに分けている。全体は `npm run typecheck`（`tsc -b`。CI が実行）、本番のビルド（`npm run build`。Dockerfile・setup.sh）はアプリ側だけ `tsc -b tsconfig.app.json` で、テストや e2e の型エラーでは止まらない。`tsconfig.app.json` はブラウザで動く `src/`（テストを除く。型は `vite/client` だけで、`process`・`Buffer`・`NodeJS.Timeout` は使えない）、`tsconfig.node.json` は Node で動くもの（`vite.config.ts`・`eslint.config.js`・単体テスト・`e2e/`。Node の型あり）。`tsconfig.json` は 2 つを束ねるだけ
+- 単体テストで確かめるもの: 画面を介さずに結果が決まる関数（エラーの文の組み立て・権限の判定・日時・サイズの整形・タグの正規化と入力の確定の規則・構成図の API と画面の形の変換・コンプライアンスの例外の正規表現・ヘルプの項目と App.tsx・backend の権限・ドキュメントの見出しとの整合）と、入力の規則を持つ部品（`TagInput`・`TagSelector`。API はモック）。テスト用に関数を取り出すときは、動きを変えずに `src/` 直下の小さなモジュールへ移す（ページ・部品のファイルからは `export` しない）
 - e2e（Playwright）で確かめるもの: 画面の流れ（ログイン・権限による表示の違い・各画面の操作・ダウンロード・WebSocket・CSP）。backend との結合や、ブラウザの実際の動きが要るもの。単体テストは `e2e/` を拾わない（`vite.config.ts` の `test.include`）
 - 単体テストの日時はタイムゾーンを `Asia/Tokyo` に固定して実行する（`vite.config.ts` の `test.env`）。テストの名前・コメントは日本語、例に使う名前は汎用的なもの（機器名は `sw-01`、IP は文書用の 192.0.2.0/24 など）
 
@@ -310,7 +312,9 @@ netconfig-manager/
     ├── nginx/                   # 本番用 nginx 設定（HTTP / HTTPS を起動時に自動選択（40-netconfig-tls.sh。HTTPS_REQUIRED=true なら証明書が無い・読めないときに起動を止める）・セキュリティヘッダー。CSP の値は csp.inc）
     ├── package.json
     ├── package-lock.json
-    ├── tsconfig.json            # 型チェック（src と vite.config.ts。単体テストも src に置くので含む）
+    ├── tsconfig.json            # 型チェックの入口（下の 2 つを束ねる。tsc -b）
+    ├── tsconfig.app.json        # ブラウザで動く src/（テストを除く。型は vite/client だけ）
+    ├── tsconfig.node.json       # Node で動くもの（vite.config.ts・eslint.config.js・単体テスト・e2e/。Node の型あり）
     ├── vite.config.ts           # vite の設定と Vitest の設定（test）
     ├── eslint.config.js         # ESLint（npm run lint）
     ├── e2e/                     # 画面テスト（Playwright の設定・初期データ・テスト。CSP の確認は csp.spec.ts と vite.csp.config.ts）
@@ -323,13 +327,19 @@ netconfig-manager/
         ├── auth.tsx             # ログインユーザー・権限（useAuth / RequirePerm）
         ├── idle.tsx             # 無操作でのログアウト（操作の検知・切れる 1 分前の予告・タブ間の共有・Ping 監視中の印）
         ├── platforms.ts         # 対応プラットフォーム一覧の取得（usePlatforms）
+        ├── devicesView.ts       # デバイス管理の一覧の組み立て（絞り込み・グループ別の振り分け・段階表示の割り当て・収集の状態の使い回し。純粋な関数）
         ├── terminalEnd.ts       # ターミナルの終了の理由（種類の表示名・切れたときに画面に出す文）
+        ├── auditFormat.ts       # 監査ログ画面の整形（値・日時・サイズ・記録の読み取り）。純粋な関数
+        ├── complianceFix.ts     # コンプライアンス画面の直し方・ルールの説明・例外の正規表現。純粋な関数
+        ├── tagText.ts           # タグの文字列の規則（正規化・区切り・上限）。TagInput から使う
+        ├── dashboardFormat.ts・clockFormat.ts・monitoringFormat.ts・dateTimeFormat.ts・downloadName.ts・baselineDrift.ts # 各画面・部品の整形・判定（純粋な関数）
         ├── api/client.ts        # Axios クライアント・認証
         ├── topology/            # 構成図（React Flow のノード・接続線・保存形式の変換）
         ├── help/                # アプリ内のヘルプの文（types.ts・topics.ts と、大項目ごとの content/。画面を足したら項目も足す）
         ├── components/
         │   ├── CsvButton.tsx    # CSV・ファイルのダウンロード（監査ログ・アクティビティ・世代管理）
         │   ├── ConfigExportModal.tsx # 最新のコンフィグをまとめて保存（ZIP）。対象（すべて・グループ・機器）を選ぶ
+        │   ├── DeviceCard.tsx   # デバイス管理の機器のカード（memo。親は props を安定させて渡す）
         │   ├── DeviceImportModal.tsx # 機器の CSV 一括登録（内容の確認 → 登録）
         │   ├── TagInput.tsx     # タグの入力（Enter・カンマで確定するチップ・既存のタグの候補・貼り付け）
         │   ├── MaintenanceActive.tsx # 実施中のメンテナンス時間帯の取得・ダッシュボードの印

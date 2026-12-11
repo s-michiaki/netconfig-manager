@@ -63,6 +63,9 @@ BACKUP_WORK_DIR="${BACKUP_WORK_DIR:-$(env_value BACKUP_WORK_DIR /var/tmp)}"
 ENCRYPTED="no"
 [ -n "$BACKUP_ENCRYPT_PASSPHRASE_FILE" ] && ENCRYPTED="yes"
 POST_TIMEOUT=3600  # BACKUP_POST_COMMAND の制限時間（秒）
+# BACKUP_REPORT_TIMEOUT は試験用（環境変数だけで変える）。.env からは読まない（env_value を通さない）
+REPORT_TIMEOUT=${BACKUP_REPORT_TIMEOUT:-60}  # 結果を backend に伝える 1 回の待ち時間（秒）
+[[ "$REPORT_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || REPORT_TIMEOUT=60  # 0・負・数字以外は既定へ（timeout 0 は無制限になるため）
 RESULT_FILE="$BACKUP_DIR/last-result.json"  # 最後の結果（アプリに伝えられなかったときの確認用）
 
 log() { echo "$(date '+%F %T') $*"; }
@@ -128,18 +131,35 @@ report() { # $1 = ok / failed, $2 = 文
   [ "$PASS_WEAK" -eq 0 ] || extra=(--passphrase-weak)
   # 標準入力は渡さない（-i なし）。止まったままにならないよう時間を区切る
   send_report() {
-    timeout 60 "$CONTAINER_CMD" exec "$BACKEND" python -m app.tools.backup_report result --status "$status" \
+    timeout "$REPORT_TIMEOUT" "$CONTAINER_CMD" exec "$BACKEND" python -m app.tools.backup_report result --status "$status" \
       --file "$file" --size "$size" --seconds "$secs" --dir "$BACKUP_DIR" --copy "$COPY_STATUS" \
       --copy-dir "$BACKUP_COPY_DIR" --post "$POST_STATUS" --encrypted "$ENCRYPTED" --message "$msg" "$@" >/dev/null 2>&1
   }
-  if send_report "${extra[@]}"; then return 0; fi
+  local rc=0
+  send_report "${extra[@]}" && return 0 || rc=$?
+  # 送り直す前に原因を分ける。コンテナが動いていない・応答しないのに、引数なしで送り直しても同じ時間だけ待つだけになる
+  if [ "$rc" -eq 124 ]; then
+    log "[WARN] backend が ${REPORT_TIMEOUT} 秒以内に応答しなかったため、結果を画面に伝えられませんでした（backend が止まっているか、応答しません。$RESULT_FILE に記録しました）"
+    return 0
+  fi
+  # ps 自体が失敗・時間切れのときは、動いていないと断定しない（送り直しもしない）
+  local ps_out ps_rc=0
+  ps_out=$(timeout 10 "$CONTAINER_CMD" ps -q --filter "id=$BACKEND" 2>/dev/null) || ps_rc=$?
+  if [ "$ps_rc" -ne 0 ]; then
+    log "[WARN] コンテナの状態を確かめられなかったため、結果を画面に伝えられませんでした（backend の状態は不明です。$RESULT_FILE に記録しました）"
+    return 0
+  fi
+  if [ -z "$(printf '%s' "$ps_out" | head -1)" ]; then
+    log "[WARN] backend のコンテナが動いていないため、結果を画面に伝えられませんでした（$RESULT_FILE に記録しました）"
+    return 0
+  fi
   # backend のコンテナが古い版（--passphrase-weak を知らない。backup.sh だけが新しい）と、引数のエラーで失敗する。
   # 結果の報告を落とさないよう、その引数なしでもう一度送る（パスフレーズの注意はログと last-result.json には残る）
   if [ ${#extra[@]} -gt 0 ] && send_report; then
-    log "[WARN] 結果を画面に伝えましたが、パスフレーズのファイルの注意は伝えられませんでした（backend が古い可能性。setup.sh で更新してください）"
+    log "[WARN] 結果を画面に伝えましたが、パスフレーズのファイルの注意は伝えられませんでした（backend が古い版で引数を受け付けない可能性。setup.sh で更新してください）"
     return 0
   fi
-  log "[WARN] 結果を画面に伝えられませんでした（$RESULT_FILE に記録しました）"
+  log "[WARN] 結果を画面に伝えられませんでした（backend のコンテナは動いていますが、報告のコマンドが失敗しました。$RESULT_FILE に記録しました）"
 }
 
 # 作業用のディレクトリ（平文の DB のダンプ・.env・証明書の秘密鍵が入る）を消す。アーカイブができた直後と、終了時に呼ぶ

@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { formatClock } from "../components/DashboardClock";
-import { filenameOf } from "../components/CsvButton";
-import { ago } from "../pages/DashboardPage";
-import { duration, fmtBytes, fmtDate, fmtValue, parseCast } from "../pages/AuditPage";
-import { fmtBps } from "../pages/MonitoringPage";
+import { formatClock } from "../clockFormat";
+import { filenameOf } from "../downloadName";
+import { ago } from "../dashboardFormat";
+import { duration, fmtBytes, fmtDate, fmtValue, parseCast } from "../auditFormat";
+import { fmtBps } from "../monitoringFormat";
 import { groupByVendor, type PlatformInfo } from "../platforms";
 import { formatTime } from "../topology/model";
 

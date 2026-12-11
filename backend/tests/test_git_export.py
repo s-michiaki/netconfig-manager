@@ -147,6 +147,26 @@ def test_schedule_is_debounced(env, monkeypatch):
 
 def test_helpers(tmp_path):
     assert git_export.mask_url("https://user:secret@gitlab.local/a.git") == "https://***@gitlab.local/a.git"
+    assert git_export.mask_url("https://user:p@ss@gitlab.local/a.git") == "https://***@gitlab.local/a.git"  # 生の @ を含むパスワード
+    assert git_export.mask_url("HTTPS://U:PW@HOST.example.test/x") == "HTTPS://***@HOST.example.test/x"  # 大文字のスキーム
+    from test_collect_logs_script import MASTER_MASKED
+    for line, secret in MASTER_MASKED:
+        if line.lower().startswith("http"):
+            assert secret not in git_export.mask_url(line) and "***@" in git_export.mask_url(line), line
+    # git の stderr（複数行・複数の URL）も渡る。どの URL の認証情報も伏せ、間の文・メールアドレスは残す
+    stderr = ("fatal: unable to access 'https://u1:p@ss-Zq1@git.example.test/a.git/': The requested URL returned error: 403\n"
+              "hint: see HTTPS://u2:Zq2@h2.example.test/b?x=1 or http://Zq3@h3.example.test and ops@example.com\n")
+    for out in (git_export.mask_url(stderr), git_export.mask_error(stderr)):
+        assert "Zq" not in out and "ss-" not in out, out
+        assert "'https://***@git.example.test/a.git/'" in out and "HTTPS://***@h2.example.test/b?x=1" in out
+        assert "http://***@h3.example.test and ops@example.com\n" in out
+    # パスの無い URL のクエリの @ でホスト名を消さない（以前の規則と同じ。大文字のスキームは以前の規則の対象外）
+    assert git_export.mask_url("HTTP://h.example.test?q=a@b") == "HTTP://h.example.test?q=a@b"
+    assert git_export.mask_url("https://h.example.test?q=a@b") == "https://***@b"
+    # mask_error は、以前の伏せ方（mask_url の最初の @ まで → scrub）をすべて通してから最後の @ まで伏せる。
+    # 先に最後の @ まで伏せると、Proxy-Authorization: の目印まで消して、その後ろ（Zq5）が残る
+    err = "https://a@xProxy-Authorization:Zq4@h:Zq5"
+    assert "Zq" not in git_export.mask_error(err), git_export.mask_error(err)
     assert git_export.safe_name("../a:b*c") == "_a_b_c" and git_export.safe_name("...") == "_"
     D = git_export.DeviceFile
     layout = git_export._layout([D("11111111-x", "sw/1", "h", "p", None), D("22222222-y", "sw:1", "h", "p", None)])

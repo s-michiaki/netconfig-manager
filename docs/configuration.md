@@ -16,6 +16,8 @@ cp .env.example .env
 # .env を編集して以下を設定（未設定のままでは起動しません）
 ```
 
+`.env` は `KEY=値` の形で書きます（行頭に `export` を付けません。付けた行の値は podman-compose がコンテナへ渡しますが、`setup.sh` などの検査・読み取りは読めず食い違うため、`setup.sh`・`import_cert.sh`・`check_env.sh` がキー名を示して止まります）。
+
 | 変数 | 必須 | 説明 |
 |---|---|---|
 | `POSTGRES_PASSWORD` | ✔ | DB パスワード |

@@ -36,7 +36,7 @@ test("閲覧者は違反を見られるが例外は登録できない", async ({
 
 // ---------------------------------------------------------------- ルール集と直し方（環境変数 E2E_SHOT_DIR があるときだけ、確かめた画面の写真を保存する）
 
-const shot = async (page: Page, name: string, target: Locator) => {
+const shot = async (_page: Page, name: string, target: Locator) => {
   const dir = process.env.E2E_SHOT_DIR;
   if (dir) await target.screenshot({ path: `${dir}/${name}` });
 };

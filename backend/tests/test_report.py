@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
@@ -1088,19 +1088,44 @@ def test_worker_task_survives_errors(monkeypatch):
     assert worker.send_periodic_reports.apply().get() == {"error": True}
 
 
-def test_purge_task_removes_old_report_sends():
+def test_purge_task_removes_old_report_sends(monkeypatch, world):
+    """purge の「いま」を、モジュール共通のデータ（2026/02）より前に差し替える。
+    実際の「いま」で動かすと共通のアクティビティ・監査ログまで保持期間で消え、あとのテストが順番に依存して落ちる"""
     from app import worker
+    from app.services import audit
 
+    fake_now = datetime(2026, 2, 1, 0, 0)  # DB の時刻（UTC の naive）。共通のデータはこれより新しい
+    monkeypatch.setattr(audit, "utcnow", lambda: fake_now)
+    monkeypatch.setattr(report, "utcnow", lambda: fake_now)
     sid = f"rpt-purge2-{uid()}"
 
     async def add():
         async with AsyncSessionLocal() as db:
             db.add(ReportSend(setting_id=sid, kind="week", period_start="2024-01-01", status="sent",
-                              claimed_at=utcnow_() - timedelta(days=500)))
+                              claimed_at=fake_now - timedelta(days=500)))
             await db.commit()
     run(add())
+    assert shared_counts(world) == (16, 3)  # purge の前
     assert worker.purge_audit_logs.apply().get()["report_sends"] >= 1
     assert sends_of(sid) == []
+    assert shared_counts(world) == (16, 3)  # purge の直後にも、共通のデータは消えていない
+
+
+def shared_counts(world):
+    """モジュール共通のデータ（固定の週のアクティビティ・監査ログ）の件数: (アクティビティ, 監査ログ)"""
+    async def count():
+        async with AsyncSessionLocal() as db:
+            n_act = (await db.execute(select(func.count()).select_from(ActivityLog).where(
+                ActivityLog.device_id.in_([world.ids[k] for k in ("a", "b", "c", "u")])))).scalar()
+            n_aud = (await db.execute(select(func.count()).select_from(AuditLog).where(
+                AuditLog.username == f"rpt-user-{world.tag}"))).scalar()
+            return n_act, n_aud
+    return run(count())
+
+
+def test_purge_task_keeps_shared_data(world):
+    """purge のテストのあと（単独で動かしても、並びを入れ替えても同じ）に、共通のデータが残っている"""
+    assert shared_counts(world) == (16, 3)
 
 
 # ---------------------------------------------------------------- 取り戻し・設定した直後・送れなかった記録・低指摘の対応

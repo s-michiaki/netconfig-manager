@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import tarfile
+import time
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,10 @@ FAKE = """#!/bin/bash
 # 偽の podman: ps -q でコンテナ ID を返し、exec の中身を真似る
 case "$1" in
   ps)
+    # FAKE_BACKEND_GONE: 起動時は見えるが、結果の報告のとき（id で探すとき）には止まっている
+    [ -n "${FAKE_BACKEND_GONE:-}" ] && [[ "$*" == *"id=bect"* ]] && exit 0
+    # FAKE_PS_FAIL: 結果の報告のとき、ps 自体が失敗する（状態を確かめられない）
+    [ -n "${FAKE_PS_FAIL:-}" ] && [[ "$*" == *"id=bect"* ]] && exit 1
     for s in $FAKE_DOWN; do [[ "$*" == *"service=$s"* ]] && exit 0; done
     [[ "$*" == *service=db* ]] && echo dbct || echo bect ;;
   exec)
@@ -27,6 +32,10 @@ case "$1" in
       pg_dump) [ -n "$FAKE_PGFAIL" ] && exit 1; echo "PGDMP fake dump" ;;
       tar) tar -C "$FAKE_EMPTY" -cf - . ;;
       python) shift 3
+        # FAKE_HANG: 応答しない backend（秒数だけ待つ）。FAKE_EXEC_RC: exec 自体の失敗（コンテナが止まっているときの 125 など）
+        [ -n "${FAKE_HANG:-}" ] && sleep "$FAKE_HANG"
+        [ -n "${FAKE_EXEC_RC:-}" ] && { printf 'attempt\n' >> "$FAKE_LOG.attempts"; exit "$FAKE_EXEC_RC"; }
+        printf 'attempt\n' >> "$FAKE_LOG.attempts"
         # FAKE_REJECT_ARG: 古い backend のまね（知らない引数があると argparse のエラーで 2）
         [ -n "${FAKE_REJECT_ARG:-}" ] && [[ " $* " == *" $FAKE_REJECT_ARG "* ]] && exit 2
         printf '%s\\n' "$*" >> "$FAKE_LOG" ;;
@@ -343,3 +352,66 @@ def test_report_retries_without_new_flag_for_old_backend(env):
     assert "パスフレーズのファイルの注意は伝えられませんでした" in r.stdout
     assert "結果を画面に伝えられませんでした" not in r.stdout
     assert json.loads((tmp / "backups" / "last-result.json").read_text())["passphrase_weak"] is True
+
+
+def attempts(tmp_path) -> int:
+    f = tmp_path / "report.log.attempts"
+    return len(f.read_text().splitlines()) if f.exists() else 0
+
+
+def test_report_gives_up_quickly_when_backend_container_is_gone(env):
+    """結果の報告のときに backend のコンテナが動いていない: 引数なしで送り直さず、原因（コンテナが動いていない）を書いて終える。
+    バックアップそのもの（アーカイブ・終了コード）は変えない"""
+    tmp, e = env
+    r = run(e, FAKE_EXEC_RC="125", FAKE_BACKEND_GONE="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "backend のコンテナが動いていないため、結果を画面に伝えられませんでした" in r.stdout
+    assert "backend が古い" not in r.stdout and "応答しなかった" not in r.stdout
+    assert attempts(tmp) == 1  # 送り直さない
+    assert len(list((tmp / "backups").glob("netconfig-backup-*.tar.gz"))) == 1
+    assert json.loads((tmp / "backups" / "last-result.json").read_text())["status"] == "ok"
+
+
+def test_report_gives_up_quickly_when_backend_does_not_respond(env):
+    """backend が応答しない（時間切れ）: 送り直さず、「応答しなかった」と書く。待ち時間は 1 回ぶんだけ"""
+    tmp, e = env
+    slow = {"BACKUP_REPORT_TIMEOUT": "1", "FAKE_HANG": "5"}
+    start = time.monotonic()
+    r = run(e, **slow)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert time.monotonic() - start < 4  # 1 秒の待ちを 2 回（送り直し）ではなく 1 回
+    assert "1 秒以内に応答しなかったため" in r.stdout and "backend が古い" not in r.stdout
+    assert len(list((tmp / "backups").glob("netconfig-backup-*.tar.gz"))) == 1
+
+
+def test_report_failure_with_running_backend_is_not_called_unreachable(env):
+    """コンテナは動いていて、報告のコマンドだけが失敗する: 「止まっている」とは書かず、そのとおりに書く"""
+    _tmp, e = env
+    r = run(e, FAKE_EXEC_RC="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "backend のコンテナは動いていますが、報告のコマンドが失敗しました" in r.stdout
+    assert "動いていないため" not in r.stdout and "応答しなかった" not in r.stdout
+
+
+def test_report_does_not_claim_container_is_down_when_ps_fails(env):
+    """ps 自体が失敗したときは、「動いていない」と断定せず「確かめられなかった」と書き、送り直さない"""
+    tmp, e = env
+    r = run(e, FAKE_EXEC_RC="1", FAKE_PS_FAIL="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "コンテナの状態を確かめられなかったため" in r.stdout
+    assert "動いていないため" not in r.stdout and "backend が古い" not in r.stdout
+    assert attempts(tmp) == 1
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "abc", "1.5", ""])
+def test_report_timeout_falls_back_to_default_when_not_positive_integer(env, value):
+    """BACKUP_REPORT_TIMEOUT が 0（timeout 0 は無制限）・負・数字以外なら、既定の 60 秒に戻す"""
+    tmp, e = env
+    stubs = tmp / "stubs"
+    stubs.mkdir()
+    real = shutil.which("timeout")
+    (stubs / "timeout").write_text(f'#!/bin/bash\necho "$1" >> {tmp}/timeouts.log\nexec {real} "$@"\n')
+    (stubs / "timeout").chmod(0o755)
+    r = run({**e, "PATH": f"{stubs}:{e['PATH']}"}, BACKUP_REPORT_TIMEOUT=value)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "60" in (tmp / "timeouts.log").read_text().split()
