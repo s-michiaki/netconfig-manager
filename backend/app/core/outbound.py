@@ -424,8 +424,10 @@ def scrub(text: str) -> str:
         text = re.sub(r"(?<![A-Za-z0-9._%-])" + re.escape(u) + r"(?=[:@])", "***", text)
     text = re.sub(r"(?i)(proxy-authorization\s*[:=]\s*)[^\r\n,;)]*", r"\1***", text)
     text = re.sub(r"(?i)\b(basic|bearer)\s+[A-Za-z0-9+/=._-]{6,}", r"\1 ***", text)
-    # scheme://user:pass@ の形。2 段にする: (1) 最初の @ まで（以前からの規則。引用符・<> を含むパスワードも伏せる）
-    # (2) 最後の @ まで（@ を含むパスワードも後ろを残さない。(1) の結果をさらに伏せるだけ。引用符・<>・?・# の手前で止まる）
+    # scheme://user:pass@ の形。2 段にする: (1) 最初の @ まで（以前からの規則。引用符・<>・?・# を含むパスワードも伏せる）
+    # (2) 最後の @ まで（@ を含むパスワードも後ろを残さない。(1) の結果をさらに伏せるだけ。「/」・空白の手前で止まる。
+    #     @ が 1 つだけのときは引用符・<>・?・# の手前でも止まり、2 つ以上あるときは止めない（@ と一緒に ? # " などを
+    #     含むパスワードの後ろを残さないため））
     text = _mask_url_userinfo(text, _URL_USERINFO_FIRST_AT)
     return _mask_url_userinfo(text, _URL_USERINFO_LAST_AT)
 
@@ -436,7 +438,7 @@ def scrub(text: str) -> str:
 #   「://」と後ろ（tail）だけを正規表現で探し、スキームは「://」の手前から後ろ向きに確かめる。後ろに「/」を含まないので、
 #   「://」どうしの範囲は重ならず、元の正規表現と一致する箇所・置き換え方は同じになる
 _URL_USERINFO_FIRST_AT = re.compile(r"://[^/@\s]*@")
-_URL_USERINFO_LAST_AT = re.compile(r"://[^/\s\"'<>?#]*@")
+_URL_USERINFO_LAST_AT = re.compile(r"://(?:[^/\s@]*+@[^/\s]*|[^/\s\"'<>?#]*)@")
 _SCHEME_CHAR = re.compile(r"(?i)[a-z0-9+.-]")
 _SCHEME_HEAD = re.compile(r"(?i)[a-z]")
 _WORD_CHAR = re.compile(r"\w")

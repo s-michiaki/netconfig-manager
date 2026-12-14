@@ -6,8 +6,11 @@ import TagInput from "./TagInput";
  * 選んだ機器に、タグをまとめて付ける・外す（管理者）。デバイス管理の「選択」の操作に並べる。
  * 上限（1 台 10 個）を超える機器があるときは、サーバーが何も変えずに断り、その機器の名前を返す
  */
-export default function TagBulkBar({ deviceIds, tagsOf, onDone }: {
+export default function TagBulkBar({ deviceIds, tagsOf, onDone, disabledReason }: {
+  /** 親で useMemo などにして、選択が変わらない間は同じ配列を渡す（外すタグの候補の計算を毎回やり直さないため） */
   deviceIds: string[]; tagsOf: (id: string) => string[]; onDone: (message: string) => void;
+  /** 実行できない理由（台数の上限など）。あればボタンを無効にして理由を出す */
+  disabledReason?: string;
 }) {
   const [add, setAdd] = useState<string[]>([]);
   const [remove, setRemove] = useState<string[]>([]);
@@ -25,12 +28,12 @@ export default function TagBulkBar({ deviceIds, tagsOf, onDone }: {
 
   const apply = async (kind: "add" | "remove") => {
     const tags = kind === "add" ? add : remove;
-    if (!tags.length || !deviceIds.length || (kind === "add" ? pendingAdd : pendingRemove)) return;
+    if (!tags.length || !deviceIds.length || disabledReason || (kind === "add" ? pendingAdd : pendingRemove)) return;
     setBusy(true);
     setError("");
     try {
       await api.post("/devices/tags/bulk", { device_ids: deviceIds, [kind]: tags });
-      onDone(`${deviceIds.length}台にタグ${tags.map((t) => `「${t}」`).join("")}を${kind === "add" ? "付けました" : "外しました"}。`);
+      onDone(`${deviceIds.length}台${kind === "add" ? "に" : "から"}タグ${tags.map((t) => `「${t}」`).join("")}${kind === "add" ? "を付けました" : "を外しました"}。`);
       if (kind === "add") setAdd([]); else setRemove([]); // 実行した側の入力だけ消す
     } catch (e) {
       setError(errorMessage(e));
@@ -39,7 +42,7 @@ export default function TagBulkBar({ deviceIds, tagsOf, onDone }: {
     }
   };
 
-  const none = deviceIds.length === 0;
+  const none = deviceIds.length === 0 || !!disabledReason;
   return (
     <div className="tag-bulk" style={{ flexBasis: "100%", display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: 12 }}>
       <div style={{ minWidth: 260, flex: 1 }}>
@@ -60,6 +63,7 @@ export default function TagBulkBar({ deviceIds, tagsOf, onDone }: {
           <button className="btn btn-danger" disabled={none || busy || pendingRemove || !remove.length} onClick={() => apply("remove")}>外す</button>
         </div>
       </div>
+      {disabledReason && <p className="form-error" role="status" style={{ flexBasis: "100%", margin: 0 }}>{disabledReason}</p>}
       {error && <p className="form-error" role="alert" style={{ flexBasis: "100%", margin: 0 }}>{error}</p>}
     </div>
   );

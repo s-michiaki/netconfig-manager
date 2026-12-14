@@ -482,3 +482,98 @@ def test_更新する機器が確認のあとで削除されたら日本語の40
     r = post(c, admin, _mixed_csv(t), on_duplicate="update", create_groups=True, dry_run=False)
     assert r.status_code == 409 and "変更・削除" in r.json()["detail"] and "Device not found" not in r.text
     assert gone["id"] and _snapshot(c, admin, t) == before
+
+
+def test_確認のあとに同名の機器が増えたら本登録は409で何も登録しない(ctx):
+    c, admin = ctx["c"], ctx["admin"]
+    t = uuid.uuid4().hex[:6]
+    text = (HEADER + f"\nupd-{t}-a,192.0.2.71,,,cisco_ios,,,,u,p,,,,,,\n"
+            + f"upd-{t}-b,192.0.2.72,,,cisco_ios,,,,u,p,,,,,,\n")
+    pre = post(c, admin, text, on_duplicate="update").json()
+    assert pre["ok"] == 2 and pre["plan_digest"]
+    assert pre["rows"][0]["device_id"] is None
+    make(c, admin, f"upd-{t}-a")  # 確認のあとで別の人が同名の機器を登録した
+    r = post(c, admin, text, on_duplicate="update", dry_run=False, expected_plan=pre["plan_digest"])
+    assert r.status_code == 409 and "もう一度" in r.json()["detail"], r.text
+    names = [d["name"] for d in c.get("/api/devices/", headers=admin).json()]
+    assert f"upd-{t}-b" not in names  # 1 行目が変わっただけでも、ほかの行も登録しない
+    dev = next(d for d in c.get("/api/devices/", headers=admin).json() if d["name"] == f"upd-{t}-a")
+    assert dev["hostname"] == "192.0.2.10"  # 上書きされていない
+
+
+def test_確認から変わっていなければ通り_省略すると照合しない(ctx):
+    c, admin = ctx["c"], ctx["admin"]
+    t = uuid.uuid4().hex[:6]
+    d = make(c, admin, f"upd-{t}-a")
+    text = (HEADER + f"\nupd-{t}-a,192.0.2.81,,,,,,,,,,,,,,\n"
+            + f"upd-{t}-new,192.0.2.82,,,cisco_ios,,,,u,p,,,,,,\n")
+    pre = post(c, admin, text, on_duplicate="update").json()
+    assert pre["rows"][0]["device_id"] == d["id"] and pre["rows"][0]["status"] == "update"
+    r = post(c, admin, text, on_duplicate="update", dry_run=False, expected_plan=pre["plan_digest"])
+    assert r.status_code == 200 and (r.json()["created"], r.json()["updated"]) == (1, 1), r.text
+    # 省略（API を直接使う人）は照合しない。送ったのに違う値なら 409
+    text2 = HEADER + f"\nupd-{t}-n2,192.0.2.83,,,cisco_ios,,,,u,p,,,,,,\n"
+    r = post(c, admin, text2, dry_run=False)
+    assert r.status_code == 200 and r.json()["created"] == 1
+    r = post(c, admin, HEADER + f"\nupd-{t}-n3,192.0.2.84,,,cisco_ios,,,,u,p,,,,,,\n", dry_run=False,
+             expected_plan="0" * 64)
+    assert r.status_code == 409
+
+
+def test_更新の行のホストもホスト重複の警告に数える(ctx):
+    c, admin = ctx["c"], ctx["admin"]
+    t = uuid.uuid4().hex[:6]
+    make(c, admin, f"upd-{t}-a")
+    host = "192.0.2.91"
+    text = (HEADER + f"\nupd-{t}-a,{host},,,,,,,,,,,,,,\n"
+            + f"upd-{t}-new,{host},,,cisco_ios,,,,u,p,,,,,,\n")
+    r = post(c, admin, text, on_duplicate="update").json()
+    assert r["rows"][0]["status"] == "update"
+    assert any(f"upd-{t}-a" in w and "同じホスト" in w for w in r["rows"][1]["warnings"]), r["rows"][1]
+
+
+def test_確認したのと別のCSVや選択が違う本登録は409(ctx):
+    c, admin = ctx["c"], ctx["admin"]
+    t = uuid.uuid4().hex[:6]
+    a = HEADER + f"\nupd-{t}-a,192.0.2.61,,,cisco_ios,,,,u,p,,,,,,\n"
+    b = HEADER + f"\nupd-{t}-b,192.0.2.62,,,cisco_ios,,,,u,p,,,,,,\n"
+    digest = post(c, admin, a).json()["plan_digest"]
+    assert post(c, admin, b, dry_run=False, expected_plan=digest).status_code == 409
+    # 「同じ名前の扱い」「グループを作る」の選択が違っても 409
+    assert post(c, admin, a, dry_run=False, expected_plan=digest, on_duplicate="error").status_code == 409
+    assert post(c, admin, a, dry_run=False, expected_plan=digest, create_groups=True).status_code == 409
+    assert post(c, admin, a, dry_run=False, expected_plan="xyz").status_code == 422  # 形式が違う
+    names = [d["name"] for d in c.get("/api/devices/", headers=admin).json()]
+    assert f"upd-{t}-a" not in names and f"upd-{t}-b" not in names
+    assert post(c, admin, a, dry_run=False, expected_plan=digest).status_code == 200
+
+
+def test_確認のあとに別の経路で更新対象が編集されたら409(ctx):
+    c, admin = ctx["c"], ctx["admin"]
+    t = uuid.uuid4().hex[:6]
+    d = make(c, admin, f"upd-{t}-a")
+    text = HEADER + f"\nupd-{t}-a,192.0.2.66,,,,,,,,,,,,,,\n"
+    pre = post(c, admin, text, on_duplicate="update").json()
+    assert pre["rows"][0]["changes"] == ["ホスト / IP"]
+    # 確認のあとで PUT がホストを CSV と同じ値にした → 変える項目が無くなり、扱いが変わる
+    assert c.put(f"/api/devices/{d['id']}", json={"hostname": "192.0.2.66"}, headers=admin).status_code == 200
+    r = post(c, admin, text, on_duplicate="update", dry_run=False, expected_plan=pre["plan_digest"])
+    assert r.status_code == 409, r.text
+    # 別の項目（説明）を編集されても、変える項目が変わらなければ通る（値の比較は変更に数える項目だけ）
+    text2 = HEADER + f"\nupd-{t}-a,192.0.2.67,,,,,,,,,,,新説明,,,\n"
+    pre2 = post(c, admin, text2, on_duplicate="update").json()
+    assert pre2["rows"][0]["changes"] == ["ホスト / IP", "説明"]
+    c.put(f"/api/devices/{d['id']}", json={"description": "新説明"}, headers=admin)
+    assert post(c, admin, text2, on_duplicate="update", dry_run=False,
+                expected_plan=pre2["plan_digest"]).status_code == 409
+
+
+def test_同じホストの既存の2台を説明だけ更新しても警告は出ない(ctx):
+    c, admin = ctx["c"], ctx["admin"]
+    t = uuid.uuid4().hex[:6]
+    make(c, admin, f"upd-{t}-a")
+    make(c, admin, f"upd-{t}-b")  # 既定のホストが同じ
+    text = (HEADER + f"\nupd-{t}-a,,,,,,,,,,,,説明A,,,\n" + f"upd-{t}-b,,,,,,,,,,,,説明B,,,\n")
+    r = post(c, admin, text, on_duplicate="update").json()
+    assert [x["status"] for x in r["rows"]] == ["update", "update"]
+    assert all(not any("同じホスト" in w for w in x["warnings"]) for x in r["rows"]), r["rows"]

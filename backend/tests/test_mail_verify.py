@@ -259,24 +259,26 @@ def test_resend_limits(api, smtp, monkeypatch, caplog):
         monkeypatch.setattr(mail_verify, "utcnow", lambda t=t: t)
         assert resend().status_code == 200
     assert len(_verify_mails(smtp, addr)) == 3
-    # 24 時間に 3 回まで（ほかの利用者が同じアドレスを登録しても、確認のメールは増えない）
+    # 1 人の利用者から同じアドレスへは 24 時間に 3 回まで
     t = now + timedelta(minutes=40)
     monkeypatch.setattr(mail_verify, "utcnow", lambda: t)
     assert resend().status_code == 429
+    # ほかの利用者（本人など）は、v が自分の枠を使い切っていても、そのアドレスへ確認のメールを送れる（12/14 のレビュー）
     r = _put(c, op["h"], addr)
     assert r.status_code == 200 and r.json()["verify_mail"] == {addr: "sending"}
-    # 制限に当たった回は last_error を書かない（理由は再送の 429 の本文で返す）
+    assert len(_verify_mails(smtp, addr)) == 4
     st = _state(c, op["h"], addr)
-    assert st["last_error"] is None and st["last_sent_at"] is None
+    assert st["last_error"] is None and st["last_sent_at"]
+    # op も自分の枠（10 分に 1 通）に当たる。制限に当たった回は last_error を書かない（理由は再送の 429 の本文で返す）
     r = c.post("/api/notifications/me/verify-mail/resend", json={"address": addr}, headers=op["h"])
     assert r.status_code == 429 and "続けて送れません" in r.json()["detail"]
+    assert _state(c, op["h"], addr)["last_error"] is None
     # ローカル部の + から後ろを変えても、同じアドレスとして数える（確認済みかどうかは完全一致のまま）
     plus = addr.replace("@", "+2@")
     assert _put(c, op["h"], plus).status_code == 200 and mail_verify.limit_key(plus) == addr
     r = c.post("/api/notifications/me/verify-mail/resend", json={"address": plus}, headers=op["h"])
     assert r.status_code == 429
-    assert len(_verify_mails(smtp, addr)) == 3 and not _verify_mails(smtp, plus)
-    assert len(_verify_mails(smtp, addr)) == 3
+    assert len(_verify_mails(smtp, addr)) == 4 and not _verify_mails(smtp, plus)
     # 24 時間たてば送れる
     t2 = now + timedelta(hours=24, minutes=1)
     monkeypatch.setattr(mail_verify, "utcnow", lambda: t2)
@@ -575,3 +577,170 @@ def test_demoted_or_disabled_admin_addresses_are_not_sent(api, smtp, monkeypatch
                                                        "confirm_password": ADMIN_PW}, headers=admin).status_code == 200
     assert not sent_to()  # 無効にした管理者にも送らない
     c.delete(f"/api/users/{uid}", headers=admin)
+
+
+# ---------------------------------------------------------------- 12/14 のレビュー: 枠の分け方・正規化・管理者による確認済み
+
+
+@pytest.mark.parametrize(("a", "b"), [
+    ("a.b@gmail.com", "ab@gmail.com"),
+    ("A.B+news@GMail.com", "ab@gmail.com"),
+    ("a.b.c@googlemail.com", "abc@gmail.com"),
+    ("  User01+x@Example.Test ", "user01@example.test"),
+    ("ｕｓｅｒ01@ｅｘａｍｐｌｅ.test", "user01@example.test"),  # 全角（NFKC で半角に）
+    ("user01@example.test.", "user01@example.test"),
+])
+def test_limit_key_counts_same_mailbox_once(a, b):
+    assert mail_verify.limit_key(a) == b
+
+
+def test_limit_key_does_not_merge_other_domains_dots():
+    # gmail 以外のドメインのドットは別のアドレスのまま（first.last@ と firstlast@ が別人のことがある）
+    assert mail_verify.limit_key("first.last@example.test") != mail_verify.limit_key("firstlast@example.test")
+    assert mail_verify.limit_key("ops-a@example.test") != mail_verify.limit_key("ops-b@example.test")
+
+
+def test_other_user_cannot_exhaust_owner_and_address_cap_holds(api, smtp, monkeypatch):
+    """閲覧者が同僚のアドレスで自分の枠（24 時間に 3 通）を使い切っても、本人は送れる。アドレス全体の上限は効く"""
+    c, v, v2, op = api["c"], api["viewer"], api["viewer2"], api["operator"]
+    _clear_sends()
+    smtp.sent.clear()
+    base = f"own{uuid.uuid4().hex[:6]}"
+    victim = f"{base}@gmail.com"
+    monkeypatch.setattr(mail, "check_address", lambda addr, allowed: None)  # gmail.com を宛先に使えるようにする
+    # 攻撃する側: ドットを変えたアドレスで 3 通（ドット違いも同じアドレスとして数える）
+    now = utcnow()
+    for i, minutes in enumerate((0, 11, 22)):
+        t = now + timedelta(minutes=minutes)
+        monkeypatch.setattr(mail_verify, "utcnow", lambda t=t: t)
+        dotted = f"{base[:2]}.{base[2:]}@gmail.com" if i % 2 else f"{base[:3]}.{base[3:]}+{i}@gmail.com"
+        assert _put(c, v["h"], dotted).status_code == 200
+    assert len(smtp.sent) == 3
+    t = now + timedelta(minutes=33)
+    monkeypatch.setattr(mail_verify, "utcnow", lambda: t)
+    r = c.post("/api/notifications/me/verify-mail/resend", json={"address": dotted}, headers=v["h"])
+    assert r.status_code == 429  # 攻撃する側は自分の枠を使い切った
+    # 本人は送れて、確かめられる
+    assert _put(c, op["h"], victim).status_code == 200
+    assert len(smtp.sent) == 4
+    confirm_mail(c, op["h"], smtp.sent, victim)
+    assert _rows(op["id"])[victim].status == "verified"
+
+    # アドレス全体の上限（何人で送っても 1 つのアドレスへは 24 時間に ADDRESS_TOTAL_PER_DAY 通・2 分に 1 通）
+    _clear_sends()
+    smtp.sent.clear()
+    monkeypatch.setattr(mail_verify, "ADDRESS_TOTAL_PER_DAY", 2)
+    target = f"cap-{uuid.uuid4().hex[:6]}@example.test"
+    monkeypatch.setattr(mail_verify, "utcnow", lambda: now)
+    assert _put(c, v["h"], target).status_code == 200
+    # 2 分以内は、別の利用者でも同じアドレスへは送らない
+    assert _put(c, v2["h"], target).status_code == 200
+    r = c.post("/api/notifications/me/verify-mail/resend", json={"address": target}, headers=v2["h"])
+    assert r.status_code == 429 and 0 < int(r.headers["Retry-After"]) <= 121
+    t3 = now + timedelta(minutes=3)
+    monkeypatch.setattr(mail_verify, "utcnow", lambda: t3)
+    assert c.post("/api/notifications/me/verify-mail/resend", json={"address": target}, headers=v2["h"]).status_code == 200
+    t4 = now + timedelta(minutes=6)
+    monkeypatch.setattr(mail_verify, "utcnow", lambda: t4)
+    assert _put(c, op["h"], target).status_code == 200
+    r = c.post("/api/notifications/me/verify-mail/resend", json={"address": target}, headers=op["h"])
+    assert r.status_code == 429  # アドレス全体で 2 通を使い切った
+    assert len(_verify_mails(smtp, target)) == 2
+    monkeypatch.setattr(mail_verify, "utcnow", utcnow)
+    _clear_sends()
+    for u in (v, v2, op):
+        _put(c, u["h"], "", mode="inherit")
+
+
+def test_admin_can_mark_other_users_address_verified(api, smtp):
+    """管理者は、ほかの利用者の宛先を確認済みにできる（監査ログに残る。アドレスそのものは残さない）。管理者以外はできない"""
+    c, admin, v, v2 = api["c"], api["admin"], api["viewer"], api["viewer2"]
+    addr = f"appr-{uuid.uuid4().hex[:6]}@example.test"
+    assert _put(c, v["h"], addr).status_code == 200
+    url = f"/api/notifications/users/{v['id']}/email-verify"
+    # 管理者以外は見られない・確認済みにできない（本人も自分の宛先をこの経路では確認済みにできない）
+    for h in (v["h"], v2["h"], api["operator"]["h"]):
+        assert c.get(url, headers=h).status_code == 403
+        assert c.post(f"{url}/approve", json={"address": addr}, headers=h).status_code == 403
+    assert _rows(v["id"])[addr].status == "pending"
+    st = c.get(url, headers=admin).json()
+    assert st["username"] == v["name"] and not st["is_admin"] and st["enabled"]
+    assert [(x["address"], x["verified"]) for x in st["email_verify"]] == [(addr, False)]
+    # 登録されていないアドレス・存在しない利用者
+    assert c.post(f"{url}/approve", json={"address": "nobody@example.test"}, headers=admin).status_code == 404
+    r = c.post(f"/api/notifications/users/{uuid.uuid4()}/email-verify/approve", json={"address": addr}, headers=admin)
+    assert r.status_code == 404
+    # 確認済みにする（大文字小文字の違いも同じアドレス）。確認のメールのトークンは使えなくなる
+    r = c.post(f"{url}/approve", json={"address": addr.upper()}, headers=admin)
+    assert r.status_code == 200 and r.json() == {"ok": True, "address": addr, "already": False}
+    row = _rows(v["id"])[addr]
+    assert row.status == "verified" and row.verified_via == "admin_ok" and row.token_hash is None
+    assert c.get("/api/notifications/me", headers=v["h"]).json()["email_verify"][0]["verified"] is True
+    smtp.sent.clear()
+    _system()
+    assert addr in [m["To"] for _, m in smtp.sent]
+    # もう一度押しても何も変えない（監査ログも増やさない）
+    assert c.post(f"{url}/approve", json={"address": addr}, headers=admin).json()["already"] is True
+    logs = [x for x in c.get("/api/audit/logs", params={"action": "notify.verify_admin"}, headers=admin).json()["items"]
+            if x["target_id"] == v["id"]]
+    assert len(logs) == 1 and logs[0]["username"] == "admin" and addr not in str(logs)
+    assert json.loads(logs[0]["detail"]) == {"to_domain": "example.test"}
+    # API トークンでは使えない
+    tok = c.post("/api/auth/tokens", json={"name": f"t-{uuid.uuid4().hex[:4]}", "scope": "full", "days": 1,
+                                           "password": ADMIN_PW}, headers=admin)
+    assert tok.status_code == 201, tok.text
+    th = {"Authorization": f"Bearer {tok.json()['token']}"}
+    assert c.get(url, headers=th).status_code == 403
+    assert c.post(f"{url}/approve", json={"address": addr}, headers=th).status_code == 403
+    c.delete(f"/api/auth/tokens/{tok.json()['id']}", headers=admin)
+    _put(c, v["h"], "", mode="inherit")
+
+
+@pytest.mark.parametrize("other_status", ["pending", "verified"])
+def test_admin_approve_survives_concurrent_row_creation(api, smtp, monkeypatch, other_status):
+    """確認の行を読んでから作るまでの間に、ほかの操作が同じ行を作っても 500 にしない（先に入った行を使う）"""
+    c, v = api["c"], api["viewer"]
+    addr = f"race-{uuid.uuid4().hex[:6]}@example.test"
+    monkeypatch.setattr(settings, "MAIL_VERIFY_RECIPIENTS", False)  # 確認の行を作らずに登録する
+    assert _put(c, v["h"], addr).status_code == 200
+    monkeypatch.setattr(settings, "MAIL_VERIFY_RECIPIENTS", True)
+    assert addr not in _rows(v["id"])
+
+    async def go():
+        from app.models.user import User
+        async with AsyncSessionLocal() as db:
+            target = await db.get(User, v["id"])
+            orig = db.execute
+            state = {"done": False}
+
+            async def execute(stmt, *a, **kw):
+                res = await orig(stmt, *a, **kw)
+                # 確認の行を読んだ直後に、別のセッションが同じ行を作る
+                if not state["done"] and "mail_address_verifications" in str(stmt) and str(stmt).lstrip().startswith("SELECT"):
+                    state["done"] = True
+                    async with AsyncSessionLocal() as other:
+                        other.add(MailAddressVerification(user_id=v["id"], address=addr, status=other_status,
+                                                          created_at=utcnow(), send_count=0, failed_attempts=0))
+                        await other.commit()
+                return res
+            monkeypatch.setattr(db, "execute", execute)
+            out = await mail_verify.approve_by_admin(db, target, addr)
+            await db.commit()
+            return out
+    assert asyncio.run(go()) == (addr, other_status == "verified")
+    row = _rows(v["id"])[addr]
+    assert row.status == "verified" and (other_status == "verified" or row.verified_via == "admin_ok")
+    _put(c, v["h"], "", mode="inherit")
+
+
+def test_admin_approve_conflict_is_409(api, smtp, monkeypatch):
+    """読み直しても行が見つからない（同時の操作で消された）ときは 500 ではなく 409"""
+    from sqlalchemy.exc import IntegrityError
+    c, admin, v = api["c"], api["admin"], api["viewer"]
+
+    async def conflict(db, target, addr):
+        raise IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed"))
+    monkeypatch.setattr(mail_verify, "approve_by_admin", conflict)
+    r = c.post(f"/api/notifications/users/{v['id']}/email-verify/approve", json={"address": "x@example.test"},
+               headers=admin)
+    assert r.status_code == 409 and "重なりました" in r.json()["detail"]

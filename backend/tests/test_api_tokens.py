@@ -232,6 +232,12 @@ ROUTES = {
     "DELETE /api/notifications/groups/{group_id}": S,
     "POST /api/notifications/groups/{group_id}/test": S,
     "GET /api/notifications/preview": S,
+    # 管理者が、ほかの利用者のメールの宛先を確認済みにする（12/14 のレビュー）
+    "GET /api/notifications/users/{user_id}/email-verify": S,
+    "POST /api/notifications/users/{user_id}/email-verify/approve": S,
+    # 設定からの参照だけで残っているタグの確認・削除（管理者。api/tags.py）
+    "GET /api/tags/unattached": S,
+    "DELETE /api/tags/{tag_id}": S,
     # ユーザー管理
     "GET /api/users/roles": S,
     "GET /api/users/": S,

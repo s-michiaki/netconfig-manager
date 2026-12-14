@@ -2,6 +2,8 @@
 // 画面（pages/DevicesPage.tsx）から切り出してあり、単体テストできる。
 
 export const UNGROUPED = "__none__"; // 絞り込み・折りたたみでの「未分類」の識別子
+export const MAX_BULK_DEVICES = 1000; // 一括の操作（タグの付け外し・グループの移動）で 1 回に選べる台数。backend の device_ids の上限と同じ値
+export const BULK_LIMIT_MESSAGE = `一度に操作できるのは ${MAX_BULK_DEVICES} 台までです。絞り込んで分けてください`;
 export const PAGE_SIZE = 200; // 段階表示のしきい値と、1 回に足す件数（台）
 
 /** 絞り込みに使う機器の項目 */
@@ -54,12 +56,15 @@ export interface Section<T, G extends SectionGroup> {
  * 未分類と、絞り込みで 0 台になったグループは出さない（空のグループは、絞り込んでいないときだけ出す）
  */
 export function buildSections<T extends { group_id: string | null }, G extends SectionGroup>(
-  groups: G[], visible: T[], groupFilter: string, narrowed: boolean,
+  groups: G[], visible: T[], groupFilter: string, narrowed: boolean, orphansToUngrouped = false,
 ): Section<T, G>[] {
   const buckets = new Map<string, T[]>();
   for (const g of groups) buckets.set(g.id, []);
   buckets.set(UNGROUPED, []);
-  for (const d of visible) buckets.get(d.group_id ?? UNGROUPED)?.push(d);
+  // 一覧に無いグループの機器は、既定では出さない。orphansToUngrouped（グループの一覧を取得できなかったとき）は未分類へ入れる
+  for (const d of visible) {
+    buckets.get(orphansToUngrouped && d.group_id && !buckets.has(d.group_id) ? UNGROUPED : d.group_id ?? UNGROUPED)?.push(d);
+  }
   const all: Section<T, G>[] = [
     ...groups.map((g) => ({ key: g.id, name: g.name, description: g.description, color: g.color, group: g, devices: buckets.get(g.id) ?? [] })),
     { key: UNGROUPED, name: "未分類", description: null, color: null, group: null, devices: buckets.get(UNGROUPED) ?? [] },
@@ -122,4 +127,11 @@ export function mergeStatus<A extends object, L extends object>(prev: StatusLike
   const l = reuse(prev.last, next.last);
   if (a.same && l.same && prev.available === next.available) return prev;
   return { active: a.value, last: l.value, available: next.available };
+}
+
+/** 選択のうち、いまの絞り込みの結果（visible）に含まれない機器の ID */
+export function selectedOutside(selected: ReadonlySet<string>, visible: { id: string }[]): string[] {
+  if (!selected.size) return [];
+  const inside = new Set(visible.map((d) => d.id));
+  return [...selected].filter((id) => !inside.has(id));
 }

@@ -246,6 +246,15 @@ def _run_gc(path: Path, timeout: float, should_stop: Callable[[], bool] | None =
     return ("ok" if proc.returncode == 0 else "failed"), (out or "").strip()[-300:]
 
 
+def gc_result(status: str, **over) -> dict:
+    """整理の結果（Redis・アクティビティに残す形）を作る。形はここ 1 か所（例外のときも同じキーがそろう）"""
+    base = {"at": utcnow().isoformat(), "status": status, "repos": 0, "done": 0, "busy": 0, "failed": 0,
+            "timed_out": False, "symlinked": 0, "errors": [], "removed_locks": [],
+            "before_bytes": 0, "after_bytes": 0, "after_measured": True, "seconds": 0}
+    base.update(over)
+    return base
+
+
 def run_gc(lock_for: Callable[[str], object], timeout_sec: float = GC_TIMEOUT_SEC, r=None) -> dict:
     """機器ごとのリポジトリを整理する。結果（Redis に残す形）を返す
 
@@ -329,7 +338,16 @@ def run_gc(lock_for: Callable[[str], object], timeout_sec: float = GC_TIMEOUT_SE
                 errors.append({"id": device_id, "error": msg or "git gc が失敗しました"})
     if removed:
         logger.warning("コンフィグ履歴の残りのロックファイルを消しました: %s", removed[:20])
-    after = sum(dir_size(p) for _, p in repos)
+    # 整理のあとの測定。ここで失敗・時間切れ（soft time limit）になっても、整理自体の成否は変えない
+    # （測り直しは次の定期の測定に任せる。大きさは整理の前と同じ値にして after_measured=False で区別する）
+    after_measured = True
+    symlinked = 0
+    try:
+        after = sum(dir_size(p) for _, p in repos)
+        symlinked = symlinked_count()
+    except Exception:  # noqa: BLE001 - SoftTimeLimitExceeded を含む
+        logger.warning("整理のあとの大きさを測れませんでした（次の定期の測定で反映します）", exc_info=True)
+        after, after_measured = before, False
     total = len(repos)
     if timed_out:
         status = GC_TIMEOUT
@@ -339,6 +357,6 @@ def run_gc(lock_for: Callable[[str], object], timeout_sec: float = GC_TIMEOUT_SE
         status = GC_PARTIAL
     else:
         status = GC_OK
-    return {"at": utcnow().isoformat(), "status": status, "repos": total, "done": done, "busy": busy, "failed": failed,
-            "timed_out": timed_out, "symlinked": symlinked_count(), "errors": errors, "removed_locks": removed[:20],
-            "before_bytes": before, "after_bytes": after, "seconds": round(time.monotonic() - started, 1)}
+    return gc_result(status, repos=total, done=done, busy=busy, failed=failed, timed_out=timed_out,
+                     symlinked=symlinked, errors=errors, removed_locks=removed[:20], before_bytes=before,
+                     after_bytes=after, after_measured=after_measured, seconds=round(time.monotonic() - started, 1))

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import fakeredis
 import pytest
+from celery.exceptions import SoftTimeLimitExceeded
 
 from app import worker
 from app.core.config import settings
@@ -246,6 +247,45 @@ def test_gc_task_unexpected_error_is_recorded_as_failed(wk, repos, monkeypatch):
     out = worker.gc_config_history()
     assert out["status"] == "failed"
     assert json.loads(wk["r"].get(config_history.GC_KEY))["status"] == "failed"
+
+
+def test_gc_task_error_path_is_recorded_in_activity(wk, repos, monkeypatch):
+    """例外の経路でも、結果の形がそろい、アクティビティに failed が残る（以前は KeyError で記録に失敗していた）"""
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+
+    from app.main import app
+    from app.models.activity import ActivityLog
+
+    def boom(*a, **k):
+        raise OSError("disk")
+    monkeypatch.setattr(config_history, "run_gc", boom)
+    with TestClient(app):
+        assert worker.gc_config_history()["status"] == "failed"
+
+        async def events():
+            async with worker._sessionmaker()() as db:
+                return [(x.event, x.level) for x in (await db.execute(select(ActivityLog).where(
+                    ActivityLog.event == "system.config_history_gc"))).scalars()]
+        assert ("system.config_history_gc", "warning") in asyncio.run(events())
+    saved = json.loads(wk["r"].get(config_history.GC_KEY))
+    assert set(saved) == set(config_history.gc_result("failed"))
+
+
+def test_gc_measure_failure_after_gc_keeps_status_ok(repos, monkeypatch):
+    """整理のあとの測定が時間切れでも、整理の成否（ok）は変えない"""
+    calls = {"n": 0}
+    orig = config_history.dir_size
+
+    def flaky(path):
+        calls["n"] += 1
+        if calls["n"] > 2:  # 整理の前の測定（2 台）は通し、あとの測定で時間切れ
+            raise SoftTimeLimitExceeded()
+        return orig(path)
+    monkeypatch.setattr(config_history, "dir_size", flaky)
+    res = config_history.run_gc(FakeLock())
+    assert res["status"] == "ok" and res["done"] == 2 and res["after_measured"] is False
+    assert res["after_bytes"] == res["before_bytes"] > 0
 
 
 def test_measure_task_saves_stats_with_names(wk, repos):
@@ -578,6 +618,16 @@ def test_clean_locks_keeps_locks_of_a_live_gc_even_when_forced(repos):
     # 生きている git のプロセス（標準入力を待ち続ける）
     live = subprocess.Popen(["git", "cat-file", "--batch"], cwd=repo, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
     try:
+        # fork 直後から exec が終わるまでは、プロセスの名前（comm）がまだ親（python）のまま。負荷が高いと、その間に確かめて
+        # 「git 以外」と判定され、このテストが不安定になっていた。comm が git になるのを待ってから確かめる
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                if Path("/proc", str(live.pid), "comm").read_text().startswith("git"):
+                    break
+            except OSError:
+                pass
+            time.sleep(0.02)
         (repo / ".git" / "gc.pid").write_text(f"{live.pid} {socket.gethostname()}\n")
         assert config_history.clean_locks(repo, force=True) == [] and lock.exists()
     finally:
@@ -660,3 +710,12 @@ def test_symlinked_device_dirs_are_counted_in_measure_and_gc(repos):
     (repos["base"] / did).symlink_to(repos["base"] / repos["small"], target_is_directory=True)
     assert config_history.measure()["symlinked"] == 1
     assert config_history.run_gc(FakeLock())["symlinked"] == 1
+
+
+def test_gc_symlinked_count_failure_after_gc_keeps_status_ok(repos, monkeypatch):
+    """整理のあとの symlinked_count の時間切れでも、整理の成否（ok）は変えない"""
+    def boom():
+        raise SoftTimeLimitExceeded()
+    monkeypatch.setattr(config_history, "symlinked_count", boom)
+    res = config_history.run_gc(FakeLock())
+    assert res["status"] == "ok" and res["after_measured"] is False and res["symlinked"] == 0

@@ -233,7 +233,9 @@ async def _execute(factory: SessionFactory, token: str, stamp,
 
     停止（cancel）されたら、まだ終わっていない予約を pending に戻してから止まる。
     予約がもう自分のものでなくなったら（_Lost）、そのまとまりの検査をやめ、状態は書き換えない。
-    wait=true の API が待っていれば（_waiters）、結果の件数を渡す
+    wait=true の API が待っていれば（_waiters）、結果の件数を渡す。ただし、まとまりの 1 つでも予約を見失った（_Lost）ときは
+    件数が一部だけになるので、件数を渡さず None を渡す（wait=true の応答は finished=false・件数 null になり、
+    続きはルールの check の状態で分かる。件数だけを見るスクリプトが、一部の件数を全体の結果と誤解しないように）
     """
     from app.services.compliance import run_checks  # 循環 import を避ける
 
@@ -242,6 +244,7 @@ async def _execute(factory: SessionFactory, token: str, stamp,
         groups.setdefault((raw, actor), []).append(rid)
     remaining = [rid for rid, _, _ in claimed]
     total = {"devices": 0, "rules": 0, "checked": 0, "new_violations": 0, "resolved": 0, "error": None}
+    lost_any = False  # 予約を見失ったまとまりがある（件数が一部だけ）
     try:
         for (raw, actor), rule_ids in groups.items():
             last = 0.0
@@ -278,6 +281,7 @@ async def _execute(factory: SessionFactory, token: str, stamp,
                 raise
             except _Lost:
                 logger.info("再検査の予約がほかへ移ったので、この検査をやめます rules=%s", rule_ids)
+                lost_any = True
                 remaining = [x for x in remaining if x not in rule_ids]
                 continue
             except Exception as e:  # noqa: BLE001 - 失敗は理由を残して idle に戻す（結果・通知は保存されていない）
@@ -302,7 +306,7 @@ async def _execute(factory: SessionFactory, token: str, stamp,
         raise
     fut = _waiters.get(token)
     if fut is not None and not fut.done():
-        fut.set_result(total)
+        fut.set_result(None if lost_any else total)
 
 
 async def process(factory: SessionFactory, stale_only: bool = False) -> int:
@@ -393,8 +397,8 @@ async def drain(timeout: float = 60.0) -> None:
 async def wait_for(token: str, rule_ids: list[str], timeout: float) -> dict | None:
     """wait=true の API 用: 予約（token）の検査が終わるのを timeout 秒まで待ち、結果の件数を返す
 
-    件数が分からないまま終わった（別の予約に合わさった・別のプロセスが検査した）ときと、時間切れ・API の停止が
-    始まったときは None（どちらかはルールの check.state で分かる）。待つのをやめても検査は続く
+    件数が分からないまま終わった（別の予約に合わさった・別のプロセスが検査した・途中で予約を見失って件数が一部だけ）
+    ときと、時間切れ・API の停止が始まったときは None（どちらかはルールの check.state で分かる）。待つのをやめても検査は続く
     """
     loop = asyncio.get_running_loop()
     fut = _waiters.setdefault(token, loop.create_future())

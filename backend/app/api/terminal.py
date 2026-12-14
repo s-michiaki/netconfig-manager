@@ -394,6 +394,7 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
                 recorder.resize(c, r)
                 await loop.run_in_executor(None, session.resize, c, r)
     except WebSocketDisconnect as e:
+        # 1012 は、サーバーが停止の処理に入った印があるときだけ「サーバーの停止」（クライアントが送った 1012 は信用しない）
         end_kind = terminal_end.ws_disconnect_kind(e.code)
     except RuntimeError:
         pass  # こちらから閉じたあと（機器側の終了・強制の切断）。種類はそちらで決まる

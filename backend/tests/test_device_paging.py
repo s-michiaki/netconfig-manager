@@ -105,7 +105,7 @@ def test_絞り込みのあとの件数で切り出す(env):
     assert r.json() == [] and r.headers["x-total-count"] == "0"
 
 
-@pytest.mark.parametrize("q", ["limit=0", "limit=501", "limit=-1", "limit=abc", "offset=-1", "offset=x"])
+@pytest.mark.parametrize("q", ["limit=0", "limit=501", "limit=-1", "limit=abc", "offset=-1", "offset=100001", "offset=x"])
 def test_範囲外の値は422(env, q):
     assert env["c"].get(f"/api/devices/?{q}", headers=env["admin"]).status_code == 422
 

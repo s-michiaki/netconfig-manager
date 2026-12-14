@@ -18,6 +18,7 @@ interface ImportRow {
   changes: string[]; // 更新する行で、変える項目の列名（値は含まない）
   errors: string[];
   warnings: string[];
+  device_id?: string | null; // 更新する行の、対象の機器の ID
 }
 
 interface ImportResult {
@@ -34,6 +35,7 @@ interface ImportResult {
   groups_to_create: string[];
   groups_created: number;
   ignored_columns: string[];
+  plan_digest: string; // 行ごとの扱いの要約。本登録で送り返し、確認のあとの変化を照合する
   rows: ImportRow[];
 }
 
@@ -79,6 +81,8 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
     fd.append("skip_errors", String(skipErrors));
     fd.append("on_duplicate", onDuplicate);
     fd.append("create_groups", String(createGroups));
+    // 本登録では、確認したときの行ごとの扱いを送り返す（確認のあとで状況が変わっていたらサーバーが 409 で止める）
+    if (!dryRun && result) fd.append("expected_plan", result.plan_digest);
     setBusy(true);
     setError("");
     try {

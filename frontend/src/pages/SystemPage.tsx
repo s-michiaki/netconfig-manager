@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { api, errorMessage } from "../api/client";
 import { useAuth } from "../auth";
 import HelpLink from "../components/HelpLink";
+import { gcSizeText, sizeText } from "../gcFormat";
 
 /**
  * システムの状態: worker・スケジューラー・Redis・DB が動いているか、収集の状況、ディスク、証明書の期限、バックアップ、外部 Git への push、コンテナのイメージの新しさ、
@@ -66,7 +67,7 @@ interface HistoryStats {
 /** 最後の git gc の結果 */
 interface HistoryGc {
   at: string; at_text: string; status: "ok" | "partial" | "timeout" | "failed"; repos: number; done: number; busy: number; failed: number;
-  seconds: number; before_bytes: number; after_bytes: number; errors?: { id: string; error: string }[]; removed_locks?: string[];
+  seconds: number; before_bytes: number; after_bytes: number; after_measured?: boolean; errors?: { id: string; error: string }[]; removed_locks?: string[];
 }
 /** 最後の rotate_key の結果（app/services/key_rotation.py。件数だけ） */
 interface KeyRotationResult {
@@ -122,13 +123,6 @@ function fmt(iso: string | null | undefined): string {
   return d.toLocaleString("ja-JP", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 
-function sizeText(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MB`;
-  return `${(n / 1024 ** 3).toFixed(1)} GB`;
-}
-
 const GC_STATUS: Record<HistoryGc["status"], string> = {
   ok: "成功", partial: "一部を飛ばした・失敗した", timeout: "時間切れ（残りは次の回）", failed: "失敗",
 };
@@ -168,7 +162,7 @@ function ConfigHistoryDetail({ d }: { d: Component["detail"] }) {
       <li className="sys-wrap">
         整理（git gc）: {!d.gc_enabled ? "止めています（CONFIG_HISTORY_GC_ENABLED=false）" : !gc ? "まだ実行していません（毎週日曜 4:30）" : (
           <>{gc.at_text}　{GC_STATUS[gc.status]}（{gc.done} / {gc.repos} 台{gc.busy ? `・収集中で飛ばした ${gc.busy} 台` : ""}
-            {gc.failed ? `・失敗 ${gc.failed} 台` : ""}・{gc.seconds} 秒。{sizeText(gc.before_bytes)} → {sizeText(gc.after_bytes)}）</>
+            {gc.failed ? `・失敗 ${gc.failed} 台` : ""}・{gc.seconds} 秒{gcSizeText(gc) && `。${gcSizeText(gc)}`}）</>
         )}
         {gc?.errors?.map((e) => <div key={e.id} className="form-error">{e.id.slice(0, 8)}: {e.error}</div>)}
       </li>

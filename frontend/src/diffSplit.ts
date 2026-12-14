@@ -9,7 +9,7 @@ export interface SplitCell {
 }
 
 export type SplitRow =
-  | { type: "meta"; text: string } // 見出し（---, +++）、@@ の区切り、\ No newline at end of file
+  | { type: "meta"; text: string } // 見出し（---, +++）、@@ の区切り
   | { type: "line"; left: SplitCell; right: SplitCell };
 
 const EMPTY: SplitCell = { kind: "empty", mark: "", no: null, text: "" };
@@ -29,12 +29,17 @@ export function buildSplitRows(diff: string): SplitRow[] {
   let newNo: number | null = null;
   let dels: SplitCell[] = [];
   let adds: SplitCell[] = [];
+  let lastKind: "add" | "del" | null = null; // 削除・追加の塊で、直前に積んだ行の側（\ で始まる注記がどちら側のものか）
+  let notes: string[] = []; // 塊の途中に出た注記。塊を出し終えた直後に区切りの行として出す
 
   const flush = () => {
     const n = Math.max(dels.length, adds.length);
     for (let i = 0; i < n; i++) rows.push({ type: "line", left: dels[i] ?? EMPTY, right: adds[i] ?? EMPTY });
     dels = [];
     adds = [];
+    lastKind = null;
+    for (const text of notes) rows.push({ type: "meta", text });
+    notes = [];
   };
   const next = (no: number | null) => (no === null ? null : no + 1);
 
@@ -50,23 +55,30 @@ export function buildSplitRows(diff: string): SplitRow[] {
       flush();
       inHunk = false;
       rows.push({ type: "meta", text: line });
-    } else if (!inHunk || line.startsWith("\\") || line.startsWith("@@")) {
+    } else if (inHunk && line.startsWith("\\")) {
+      // 「\ No newline at end of file」。塊の途中で flush すると左右の対がずれるので、塊が終わった直後に区切りの行として出す
+      // （どちら側の行の注記かを添える）。変わらない行（または先頭）のあとなら、その場で出す
+      if (lastKind) notes.push(`${line}（${lastKind === "del" ? "A・古い側" : "B・新しい側"}）`);
+      else rows.push({ type: "meta", text: line });
+    } else if (!inHunk || line.startsWith("@@")) {
       flush();
       rows.push({ type: "meta", text: line });
     } else if (line.startsWith("+")) {
-      adds.push({ kind: "add", mark: "+", no: newNo, text: line.slice(1) });
+      const cell: SplitCell = { kind: "add", mark: "+", no: newNo, text: line.slice(1) };
+      adds.push(cell);
+      lastKind = "add";
       newNo = next(newNo);
     } else if (line.startsWith("-")) {
-      dels.push({ kind: "del", mark: "-", no: oldNo, text: line.slice(1) });
+      const cell: SplitCell = { kind: "del", mark: "-", no: oldNo, text: line.slice(1) };
+      dels.push(cell);
+      lastKind = "del";
       oldNo = next(oldNo);
     } else {
       flush();
       const text = line.startsWith(" ") ? line.slice(1) : line;
-      rows.push({
-        type: "line",
-        left: { kind: "ctx", mark: " ", no: oldNo, text },
-        right: { kind: "ctx", mark: " ", no: newNo, text },
-      });
+      const left: SplitCell = { kind: "ctx", mark: " ", no: oldNo, text };
+      const right: SplitCell = { kind: "ctx", mark: " ", no: newNo, text };
+      rows.push({ type: "line", left, right });
       oldNo = next(oldNo);
       newNo = next(newNo);
     }

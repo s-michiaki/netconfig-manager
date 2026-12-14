@@ -3,6 +3,7 @@ import { api, errorMessage } from "../api/client";
 import { useAuth } from "../auth";
 import { fmtDateTime } from "../dateTimeFormat";
 import HelpLink from "../components/HelpLink";
+import UserMailVerifyModal from "../components/UserMailVerifyModal";
 
 interface User {
   id: string;
@@ -201,6 +202,7 @@ export default function UsersPage() {
   const [roles, setRoles] = useState<RoleInfo[]>([]);
   const [modal, setModal] = useState<{ user: User | null } | null>(null);
   const [mfaReset, setMfaReset] = useState<User | null>(null);
+  const [mailVerify, setMailVerify] = useState<User | null>(null); // 通知のメールの宛先を確認済みにする
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [onlyInactive, setOnlyInactive] = useState(false); // 未使用の印が付いたものだけ
@@ -283,6 +285,7 @@ export default function UsersPage() {
         <MfaResetModal user={mfaReset} onClose={() => setMfaReset(null)}
           onDone={() => { setNotice(`「${mfaReset.username}」の 2 段階認証を解除しました`); load(); }} />
       )}
+      {mailVerify && <UserMailVerifyModal userId={mailVerify.id} username={mailVerify.username} onClose={() => setMailVerify(null)} />}
       <div className="page-header">
         <span className="page-title">ユーザー管理<HelpLink topic="users" /></span>
         <button className="btn btn-primary" onClick={() => setModal({ user: null })}>＋ 追加</button>
@@ -390,6 +393,12 @@ export default function UsersPage() {
                           <button className="btn" style={{ padding: "2px 8px", fontSize: 11 }} onClick={() => resetMfa(u)}
                                   title="認証アプリを無くしたときなどに、2 段階認証を解除します">
                             2 段階認証を解除
+                          </button>
+                        )}
+                        {u.role !== "admin" && (
+                          <button className="btn" style={{ padding: "2px 8px", fontSize: 11 }} onClick={() => setMailVerify(u)}
+                                  title="この人の通知のメールの宛先の確認の状態を見て、確認のメールなしで確認済みにします">
+                            通知の宛先
                           </button>
                         )}
                         <button className="btn btn-danger" style={{ padding: "2px 8px", fontSize: 11 }} onClick={() => del(u)}>

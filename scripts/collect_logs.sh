@@ -75,8 +75,12 @@ log() { echo "$(date '+%T') $*"; }
 # 秘密らしい文字列を伏せる（Webhook の URL、URL に埋め込んだパスワード、トークン、鍵）
 #   規則は 2 つのロケールで 2 回通す: (1) 今のロケール（以前と同じ） (2) LC_ALL=C（UTF-8 として正しくないバイトを
 #   含む行も、バイトとして一致させて伏せる）。(2) は (1) の結果をさらに伏せるだけなので、(1) より漏れることはない。
-#   引数に sed の規則（-e ...）を渡すと、以前からの規則の後ろ・最後の規則の前に足す（.env の一覧用）
+#   引数には sed の規則の文字列だけを渡す（関数の中で -e を付ける。空の引数は無視）。以前からの規則の後ろ・最後の規則の前に足す（.env の一覧用）
+#   どちらかの sed が失敗したときは、出力が途中で切れる（平文は出ない）。0 以外（1）を返す（呼び出し側が redact_note で記録する。
+#   伏せ字に失敗したとき、平文を出す側には倒さない）
 redact() {
+  local extra=() a ps
+  for a in "$@"; do [ -z "$a" ] || extra+=(-e "$a"); done
   local rules=(
     -e 's#(https://(discord(app)?\.com/api/webhooks|hooks\.slack\.com/services)/)[A-Za-z0-9/_.-]+#\1***#g'
     -e 's#(https://[A-Za-z0-9.-]+\.environment\.api\.powerplatform\.com)(:[0-9]+)?/[^[:space:]"'"'"']+#\1/***#Ig'
@@ -86,25 +90,36 @@ redact() {
     -e 's#(-----BEGIN [A-Z ]*PRIVATE KEY-----).*#\1 ***#g'
     -e 's#(^|[^A-Za-z0-9_])(([Hh][Tt][Tt][Pp][Ss]?|[Aa][Ll][Ll])_[Pp][Rr][Oo][Xx][Yy]=[A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]"'"'"']*@#\1\2***@#g'
     -e 's#(([Pp]assword|[Pp]asswd|[Ss]ecret|[Tt]oken|[Aa]pi[_-]?[Kk]ey)["'"'"']?[=:] ?["'"'"']?)[^"'"'"' ,;&]+#\1***#g'
-    "$@"
+    ${extra[@]+"${extra[@]}"}
     # URL の認証情報を最後の @ まで伏せる（パスワードに生の @ があっても後ろを残さない）。ほかの規則の後ろに置き、
     # それらの結果をさらに伏せるだけにする（前に置くと、クエリの password= などをのみ込んで、その規則が働かなくなる）。
     # 引用符・<>・クエリ（?）・フラグメント（#）の手前で止まる（パスの無い URL のクエリの @ でホスト名まで消さない）
     -e 's#([A-Za-z][A-Za-z0-9+.-]*://)[^/[:space:]"'"'"'<>?\#]*@#\1***@#g'
   )
   sed -E "${rules[@]}" | LC_ALL=C sed -E "${rules[@]}"
+  ps=("${PIPESTATUS[@]}")   # 2 段のどちらが失敗しても分かるように、両方を見る
+  [ "${ps[0]}" -eq 0 ] && [ "${ps[1]}" -eq 0 ]
+}
+# redact の終了コードが 0 以外なら、欠けている可能性を記録する（collect-errors.txt・要約）。集めるのは続ける
+#   redact_note <redact の終了コード> <ROOT からの相対パス>
+redact_note() {
+  [ "$1" -eq 0 ] && return 0
+  echo "$2: 伏せ字の処理に失敗（中身が欠けている可能性）" >> "$ERRORS"
+  printf '\n（伏せ字の処理に失敗したため、ここから先は欠けている可能性があります）\n' >> "$ROOT/$2"   # 先頭の改行: 行の途中で切れていても、注記が前の行につながらない
+  return 0
 }
 
 # コマンドを実行して出力を保存する。失敗しても続け、失敗したことを記録する
 #   save <保存先（ROOT からの相対パス）> <コマンド...>
 save() {
-  local out="$ROOT/$1"; shift
+  local rel="$1" out="$ROOT/$1"; shift
   {
     echo "\$ $*"
     timeout "$CMD_TIMEOUT" "$@" 2>&1
     local rc=$?
     [ $rc -eq 0 ] || echo "（終了コード $rc$([ $rc -eq 124 ] && echo "。${CMD_TIMEOUT} 秒で打ち切り")）"
   } | redact > "$out"
+  redact_note "${PIPESTATUS[-1]}" "$rel"
   if grep -q "^（終了コード " "$out" 2>/dev/null; then
     echo "$(basename "$out"): 「$1 ${2:-}」が失敗しました" >> "$ERRORS"
   fi
@@ -186,7 +201,8 @@ if $SUDO test -f "$INSTALL_DIR/.env"; then
         print key "=" (val == "" ? "（空）" : "***（" length(val) " 文字）")
       else
         print key "=" val
-    }' | redact -e 's#(https?://)[^/@[:space:]]+@#\1***@#g' > "$ROOT/app/env.txt"  # 以前からの .env 用の規則を足す
+    }' | redact 's#(https?://)[^/@[:space:]]+@#\1***@#g' > "$ROOT/app/env.txt"  # 以前からの .env 用の規則を足す
+  redact_note "${PIPESTATUS[-1]}" app/env.txt
 else
   echo ".env がありません（$INSTALL_DIR/.env）。setup.sh が途中で止まった可能性があります" > "$ROOT/app/env.txt"
   echo "env.txt: .env がありません" >> "$ERRORS"
@@ -224,8 +240,10 @@ if have "$CONTAINER_CMD" || [ -x "$CONTAINER_CMD" ]; then
     # ログ: 期間と行数で絞る（大きくなりすぎないように）
     if [ "$FULL" -eq 1 ]; then
       { cc logs --timestamps --since "${HOURS}h" "$id" 2>&1 || echo "（ログを取得できませんでした）"; } | redact > "$ROOT/containers/$safe.log"
+      redact_note "${PIPESTATUS[-1]}" "containers/$safe.log"
     else
       { cc logs --timestamps --since "${HOURS}h" --tail "$LINES" "$id" 2>&1 || echo "（ログを取得できませんでした）"; } | redact > "$ROOT/containers/$safe.log"
+      redact_note "${PIPESTATUS[-1]}" "containers/$safe.log"
     fi
     log "  コンテナ $name: $(wc -l < "$ROOT/containers/$safe.log") 行"
   done
@@ -257,6 +275,7 @@ with create_engine(url).connect() as c:
       local out="$ROOT/$1"
       { echo "\$ psql（$1）"; printf '%s\n' "$2" | timeout "$CMD_TIMEOUT" "${CC[@]}" exec -i "$DB" \
           sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At -F "  "' 2>&1 || echo "（取得できませんでした）"; } | redact > "$out"
+      redact_note "${PIPESTATUS[-1]}" "$1"
       grep -q "^（取得できませんでした）" "$out" && echo "$(basename "$out"): DB から取得できませんでした" >> "$ERRORS"
       return 0
     }
@@ -312,6 +331,7 @@ BACKUP_DIR=$(env_value BACKUP_DIR /var/backups/netconfig-manager)
   echo
   $SUDO ls -lh "$BACKUP_DIR" 2>/dev/null | tail -20
 } | redact > "$ROOT/app/backup.txt"
+redact_note "${PIPESTATUS[-1]}" app/backup.txt
 
 # ---------------------------------------------------------------- システム
 save system/df.txt df -h
@@ -351,10 +371,12 @@ fi
 
 # ---------------------------------------------------------------- まとめる
 [ -s "$ERRORS" ] || echo "（集められなかったものはありません）" > "$ERRORS"
+REDACT_FAILS=$(grep -c "伏せ字の処理に失敗" "$ERRORS" || true)
 {
   echo
   echo "---- 集められなかったもの・気づいた点"
   cat "$ERRORS"
+  [ "${REDACT_FAILS:-0}" -eq 0 ] || echo "※ 伏せ字の処理に失敗: ${REDACT_FAILS} 件（平文は出ていませんが、該当のファイルの中身は欠けている可能性があります）"
   echo
   echo "---- 入っているファイル"
   (cd "$ROOT" && find . -type f -printf '%8s バイト  %P\n' | sort -k3)
@@ -395,6 +417,9 @@ echo "   大きさ   : $(fmt_kb "$SIZE_KB")（圧縮前 $(fmt_kb "$RAW_KB")）"
 if grep -qv "^（集められなかったものはありません）" "$ERRORS"; then
   echo "   集められなかったもの:"
   sed 's/^/     - /' "$ERRORS"
+fi
+if [ "${REDACT_FAILS:-0}" -ne 0 ]; then
+  echo "   ※ 伏せ字の処理に失敗: ${REDACT_FAILS} 件（平文は出ていませんが、該当のファイルの中身は欠けている可能性があります）"
 fi
 if [ "$SIZE_KB" -gt $((WARN_MB * 1024)) ]; then
   echo "   ※ ${WARN_MB} MB を超えています。--days や --lines を小さくすると減らせます"

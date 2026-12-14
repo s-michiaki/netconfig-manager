@@ -1638,6 +1638,46 @@ def test_outbound_ca_is_made_readable_for_the_app(alma):
     assert_safe(alma)
 
 
+def test_outbound_ca_cer_and_named_file_are_made_readable(alma):
+    """.cer も対象。.env の OUTBOUND_CA_FILE が指すファイルは拡張子を問わず直す（コンテナ内のパスの書き方も可）。
+    certs-outbound/ の外・/ を含む値・シンボリックリンクは変えない"""
+    all_installed(alma)
+    pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    d = alma.install / "certs-outbound"
+    d.mkdir()
+    d.chmod(0o755)
+    cer = d / "corp-ca.cer"
+    named = d / "corp-ca.der-pem"
+    other = d / "unused.txt"
+    for f in (cer, named, other):
+        f.write_text(pem)
+        f.chmod(0o600)
+    outside = alma.tmp / "outside-ca.pem"
+    outside.write_text(pem)
+    outside.chmod(0o600)
+    (d / "link.pem").symlink_to(outside)
+    alma.env_file(OLD_ENV + "OUTBOUND_CA_FILE=/etc/netconfig/outbound/corp-ca.der-pem\n")
+    r = alma.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert cer.stat().st_mode & 0o777 == 0o604 and named.stat().st_mode & 0o777 == 0o604
+    assert other.stat().st_mode & 0o777 == 0o600 and outside.stat().st_mode & 0o777 == 0o600
+    assert r.stdout.count("certs-outbound/corp-ca.der-pem をアプリ") == 1  # 重複して処理しない
+    # アプリの名前の規則（先頭が英数字）に合わない値は対象にしない（前後の空白の除去は、proxy.sh が先に拒否するため確かめない）
+    named.chmod(0o600)
+    odd = d / "-odd.txt"
+    odd.write_text(pem)
+    odd.chmod(0o600)
+    alma.env_file(OLD_ENV + "OUTBOUND_CA_FILE=-odd.txt\n")
+    assert alma.run().returncode == 0 and odd.stat().st_mode & 0o777 == 0o600 and named.stat().st_mode & 0o777 == 0o600
+    # / を含む値（certs-outbound/ の外を指す）は対象にしない
+    named.chmod(0o600)
+    alma.env_file(OLD_ENV + f"OUTBOUND_CA_FILE=../{outside.name}\n")
+    r = alma.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert named.stat().st_mode & 0o777 == 0o600 and outside.stat().st_mode & 0o777 == 0o600
+    assert_safe(alma)
+
+
 def test_compose_runs_app_as_non_root_without_capabilities():
     """本番の構成: backend・worker・beat はケーパビリティを外し、権限を増やせない。NET_RAW は使わない（非特権の ICMP）。
     Dockerfile は uid・gid 10001 の利用者で動かし、その番号は scripts/lib/compose.sh と同じ"""

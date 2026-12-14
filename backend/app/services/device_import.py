@@ -9,7 +9,10 @@
 - ファイルはメモリで処理し、ディスクに保存しない
 """
 import csv
+import hashlib
+import hmac
 import io
+import json
 import unicodedata
 from dataclasses import dataclass, field
 
@@ -17,6 +20,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.models.device import CredentialProfile, Device, DeviceGroup, JumpHost, Tag
 from app.services import device_tags
 from app.services.config_service import PLATFORMS
@@ -153,7 +157,24 @@ class RowResult:
         return {"line": self.line, "name": self.name, "hostname": self.hostname, "platform": self.platform,
                 "group": self.group, "jump_host": self.jump_host, "credential_profile": self.credential_profile,
                 "status": self.status, "new_group": self.new_group, "changes": self.changes,
+                "device_id": self.device_id,
                 "errors": self.errors, "warnings": self.warnings}
+
+
+def plan_digest(results: list[RowResult], csv_sha256: str, on_duplicate: str, create_groups: bool) -> str:
+    """確認と本登録で、取り込みの内容と行ごとの扱いが同じかを見るための要約（HMAC-SHA256）
+
+    入れるもの: CSV の中身（生のバイト列の SHA-256）・「同じ名前の扱い」・「グループを作る」の選択、
+    行ごとの (行番号, status, 更新対象の機器 ID, 作るグループ名, 変える項目の列名)。
+    確認のあとで同名の機器が増減したり、更新対象が別の経路で編集されたり、別の CSV が付けられたりすると値が変わる。
+    パスワードなどの値から推測されないよう、サーバーの秘密（SECRET_KEY から用途つきで導いた鍵）で署名する。
+    認証情報の値そのものは入れない（CSV は SHA-256 にしてから入れる）
+    """
+    key = hmac.new(settings.SECRET_KEY.encode(), b"device-import-plan-v1", hashlib.sha256).digest()
+    payload = [csv_sha256, on_duplicate, bool(create_groups),
+               [[r.line, r.status, r.device_id or "", r.new_group or "", list(r.changes)] for r in results]]
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return hmac.new(key, body.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def _platform_index() -> dict[str, str]:
@@ -431,6 +452,17 @@ async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "ski
                 tag_keys, DeviceUpdate, tags_map.get(existing_devices[name].id, []))
             seen.setdefault(name, line)
             seen_fold.setdefault(name.casefold(), name)
+            if row.status == "update" and row.data and "hostname" in row.data:
+                # ホストを変える行だけ照らす（ホストを変えない行・空の欄は警告しない）。
+                # 古いホストは表から外し、新しいホストを数える
+                old_host = existing_devices[name].hostname.lower()
+                if hosts.get(old_host) == name:
+                    del hosts[old_host]
+                new_host = row.data["hostname"].lower()
+                other = hosts.get(new_host)
+                if other and other != name:
+                    row.warnings.append(f"「{other}」と同じホスト / IP です")
+                hosts.setdefault(new_host, name)
             results.append(row)
             continue
         row = RowResult(line=line, name=name, hostname=hostname,

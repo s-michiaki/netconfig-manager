@@ -1,3 +1,4 @@
+import hashlib
 import re
 import uuid
 from dataclasses import dataclass, field
@@ -390,7 +391,7 @@ async def list_devices(
     response: Response,
     f: DeviceFilter = Depends(device_filter),
     limit: int | None = Query(None, ge=1, le=500, description="返す件数（1〜500）。省略すると offset 以降をすべて返す"),
-    offset: int | None = Query(None, ge=0, description="読み飛ばす件数。省略すると先頭から"),
+    offset: int | None = Query(None, ge=0, le=100_000, description="読み飛ばす件数。省略すると先頭から"),
     db: AsyncSession = Depends(get_db),
 ):
     """機器の一覧（名前順）。tag（複数・既定は AND、tag_mode=any で OR）・location・owner（部分一致）で絞り込める。
@@ -508,12 +509,17 @@ async def import_devices(
     # 既にある機器と名前が同じ行の扱い。update は CSV の値で更新する（空の欄は変えない）
     on_duplicate: Literal["skip", "error", "update"] = Form("skip"),
     create_groups: bool = Form(False),  # True: CSV にあって登録されていないグループ名を新しく作る
+    # 確認の応答の plan_digest をそのまま返す。本登録で検証し直した結果の行ごとの扱いと 1 行でも違えば 409。
+    # 省略すると照合しない（API を直接使う人向け。画面は必ず送る）
+    expected_plan: str | None = Form(None, pattern=r"^[0-9a-f]{64}$"),
     db: AsyncSession = Depends(get_db),
     audit: Audit = Depends(get_audit),
 ):
     """CSV から機器をまとめて登録・更新する。dry_run=true は確認だけで DB を変えない
 
     本登録でも必ず検証し直す（確認から登録までの間に機器が増えることがあるため）。
+    expected_plan（確認の応答の plan_digest）を送ると、検証し直した結果の行ごとの扱い（新規・更新・スキップ・
+    エラーと更新対象の機器）が確認時と違えば 409 にして何も登録しない。省略すると照合しない
     全体で 1 つのトランザクション（途中で失敗したら何も変わらない）。
     更新は 1 台ずつの編集（PUT）と同じ検証・権限の確認・監査ログを通す。
     結果・エラー・監査ログにはパスワードなどの認証情報を入れない
@@ -526,12 +532,18 @@ async def import_devices(
         parsed = device_import.parse(text)
     except device_import.ImportFormatError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
+    csv_sha256 = hashlib.sha256(raw).hexdigest()
     del raw, text
     access = await profile_access.load(db, audit.user)
     all_profiles = (await db.execute(select(CredentialProfile))).scalars().all()
     usable = {p.id for p in all_profiles if access.can_use(p)}
     results = await device_import.validate(db, parsed, on_duplicate, usable, create_groups)
     counts = {s: sum(r.status == s for r in results) for s in ("ok", "update", "error", "skip")}
+    digest = device_import.plan_digest(results, csv_sha256, on_duplicate, create_groups)
+    if not dry_run and expected_plan is not None and expected_plan != digest:
+        raise HTTPException(
+            status_code=409,
+            detail="確認のあとで機器の登録状況が変わったので、何も登録していません。もう一度「内容を確認」からやり直してください")
     # 作られるグループ名（エラーでない行のものを、表記のゆれをまとめて 1 つずつ）
     new_groups: dict[str, str] = {}
     for r in results:
@@ -657,7 +669,7 @@ async def import_devices(
         "dry_run": dry_run, "encoding": encoding, "total": len(results), **counts,
         "created": len(created), "updated": len(updated), "registered": bool(created or updated),
         "groups_to_create": list(new_groups.values()), "groups_created": len(made_groups),
-        "ignored_columns": parsed.ignored_columns,
+        "ignored_columns": parsed.ignored_columns, "plan_digest": digest,
         "rows": [r.public() for r in results],
     }
 

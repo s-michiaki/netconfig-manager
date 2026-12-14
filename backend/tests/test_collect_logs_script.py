@@ -237,6 +237,70 @@ def test_redis_password_is_passed_inside_container_and_redacted(env):
     assert 'export REDISCLI_AUTH="$REDIS_PASSWORD"' in f["app/redis.txt"] and "PONG" in f["app/redis.txt"]
 
 
+FAKE_SED = """#!/bin/bash
+# 偽の sed: redact() の sed（規則に powerplatform を含む）だけ、環境変数 FAKE_SED_FAIL（first / second）の段で失敗させる。
+#   first = 今のロケールの 1 回目、second = LC_ALL=C の 2 回目。FAKE_SED_MODE=partial は、伏せ字をしたあとに失敗する（途中で切れる想定）
+if [[ "$*" == *powerplatform* ]]; then
+  stage=first; [ "${LC_ALL:-}" = "C" ] && stage=second
+  if [ "$stage" = "${FAKE_SED_FAIL:-}" ]; then
+    [ "${FAKE_SED_MODE:-}" = "partial" ] && "$FAKE_REAL_SED" "$@" | head -n 2
+    cat > /dev/null
+    exit 2
+  fi
+fi
+exec "$FAKE_REAL_SED" "$@"
+"""
+
+
+@pytest.mark.parametrize("stage", ["first", "second"])
+@pytest.mark.parametrize("mode", ["empty", "partial"])
+def test_redact_failure_is_recorded_and_never_leaks_plaintext(env, stage, mode):
+    """sed が失敗しても、collect-errors.txt と要約に記録し、平文は出さない。ほかのログは集め続け、終了コードは 0"""
+    tmp_path, e = env
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    sed = stubs / "sed"
+    sed.write_text(FAKE_SED)
+    sed.chmod(0o755)
+    r = run(e, PATH=f"{stubs}:{os.environ['PATH']}", FAKE_REAL_SED=shutil.which("sed"), FAKE_SED_FAIL=stage,
+            FAKE_SED_MODE=mode, LC_ALL="en_US.UTF-8")
+    assert r.returncode == 0, r.stdout + r.stderr
+    f = bundle(tmp_path)
+    msg = "伏せ字の処理に失敗（中身が欠けている可能性）"
+    assert f"containers/ncm_backend_1.log: {msg}" in f["collect-errors.txt"]
+    assert f"app/env.txt: {msg}" in f["collect-errors.txt"] and f"app/backup.txt: {msg}" in f["collect-errors.txt"]
+    n = f["collect-errors.txt"].count(msg)
+    assert n >= 4
+    assert f"伏せ字の処理に失敗: {n} 件" in f["summary.txt"] and f"伏せ字の処理に失敗: {n} 件" in r.stdout
+    assert "欠けている可能性があります" in f["containers/ncm_backend_1.log"]
+    whole = "\n".join(f.values()) + r.stdout
+    for secret in ("abcdefSECRETxyz", "Pg-Secret-99", "Hunter2-plain", "abcDEF123", "SIGEXAMPLE1", "WFIDEXAMPLE1",
+                   "enc-key-value", "jwt-secret-value", "c2lnbmF0dXJlLXZhbHVl", "metrics-token-value", "Dpw", "Epw", "Fpw"):
+        assert secret not in whole, secret
+    # ほかのファイルは集まっている（概要・コンテナ・システム）
+    assert {"summary.txt", "containers/ps.txt", "containers/ncm_worker_1.log", "system/df.txt", "app/env.txt"} <= set(f)
+
+
+def test_redact_failure_is_not_reported_when_sed_works(env):
+    tmp_path, e = env
+    assert run(e).returncode == 0
+    f = bundle(tmp_path)
+    assert "伏せ字の処理に失敗" not in f["collect-errors.txt"] + f["summary.txt"]
+
+
+def test_redact_takes_only_rule_strings_and_ignores_empty_ones():
+    """追加の引数は規則の文字列だけ（関数の中で -e を付ける）。-e 付きの値・空の引数でファイル名として読んだり、出力が空になったりしない"""
+    src = SCRIPT.read_text(encoding="utf-8")
+    start = src.index("redact() {")
+    func = src[start:src.index("\n}\n", start) + 3]
+    for args in (["s#EXTRA#X#g"], ["", "s#EXTRA#X#g"]):
+        r = subprocess.run(["bash", "-c", func + 'redact "$@"', "x", *args], input="EXTRA password=abc12345\n",
+                           capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0 and r.stdout == "X password=***\n", (args, r.stdout, r.stderr)
+    r = subprocess.run(["bash", "-c", func + 'redact ""'], input="a password=zzz\n", capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0 and r.stdout == "a password=***\n"
+
+
 def _redact(text: str) -> str:
     """collect_logs.sh の redact() だけを取り出して通す"""
     src = SCRIPT.read_text(encoding="utf-8")

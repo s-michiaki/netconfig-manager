@@ -10,6 +10,8 @@
   どちらも通知設定と同じ権限（NOTIFY_SELF）で、API トークンでは使えない（token_policy の許可一覧に無い）
 - メールの宛先の確認（#30。services/mail_verify.py）: /me/verify-mail/resend（確認のメールを送り直す）、
   /verify-mail（確認のコード・リンクのトークンで確認する。ログインしている本人の宛先だけ）。API トークンでは使えない
+- 管理者による確認済み: /users/{user_id}/email-verify（ほかの利用者の宛先の確認の状態）、
+  /users/{user_id}/email-verify/approve（確認済みにする。監査ログ notify.verify_admin）。管理者（USER_ADMIN）だけ
 """
 import json
 import uuid
@@ -120,7 +122,8 @@ class NotificationOut(BaseModel):
     last_error: str | None = None
     # メールの宛先ごとの確認の状態（自分の設定だけ。確認を使わない設定・グループの設定では空）
     email_verify: list[EmailVerifyState] = []
-    # 保存したときに送った確認のメールの結果（{宛先: "sent" か理由}。PUT /me の応答だけ）
+    # 保存したときに確認のメールを送る宛先（{宛先: "sending"}。PUT /me の応答だけ）。送るのは応答のあと
+    # （mail_verify.send_after_save）なので、応答の時点では結果は分からない。結果は email_verify の last_sent_at・last_error
     verify_mail: dict[str, str] | None = None
 
 
@@ -510,6 +513,66 @@ async def verify_mail(
     if addr is None:
         raise HTTPException(status_code=400, detail=err)
     return {"ok": True, "address": addr}
+
+
+# ---------------------------------------------------------------- 管理者による確認済み
+
+
+class UserEmailVerify(BaseModel):
+    user_id: str
+    username: str
+    is_admin: bool  # 管理者の宛先は確認なしで送る（確認済みにする必要はない）
+    enabled: bool  # MAIL_VERIFY_RECIPIENTS（false なら確認なしで送る）
+    email_verify: list[EmailVerifyState] = []
+
+
+async def _user_or_404(db: AsyncSession, user_id: str) -> User:
+    u = await db.get(User, user_id)
+    if u is None:
+        raise HTTPException(status_code=404, detail="ユーザーが見つかりません")
+    return u
+
+
+@router.get("/users/{user_id}/email-verify", response_model=UserEmailVerify,
+            dependencies=[Depends(require(Perm.USER_ADMIN))])
+async def get_user_email_verify(user_id: str, db: AsyncSession = Depends(get_db)):
+    """ほかの利用者の通知のメールの宛先と、確認の状態（管理者だけ。確認済みにする画面用）"""
+    u = await _user_or_404(db, user_id)
+    s = await _get_setting(db, "user", u.id)
+    items = await mail_verify.status_list(db, u.id, s.emails) if s else []
+    return UserEmailVerify(user_id=u.id, username=u.username, is_admin=mail_verify.is_admin(u),
+                           enabled=mail_verify.enabled(), email_verify=[EmailVerifyState(**v) for v in items])
+
+
+@router.post("/users/{user_id}/email-verify/approve")
+async def approve_user_email(
+    user_id: str,
+    payload: ResendIn,
+    db: AsyncSession = Depends(get_db),
+    me: User = Depends(require(Perm.USER_ADMIN)),
+    audit: Audit = Depends(get_audit),
+):
+    """ほかの利用者の通知のメールの宛先を、確認のメールなしで確認済みにする（管理者だけ）
+
+    本人が確認のメールを受け取れない・回数の制限で送れないときの逃げ道。パスワードの入れ直しは求めない（対象は管理者の作成・
+    昇格・リセット・2 段階認証の解除だけ。これは宛先を 1 つ送れるようにするだけで、権限は変わらない）。本人への通知はしない
+    （管理者がほかの人の設定を変えるほかの操作と同じ）。監査ログに対象の利用者と宛先のドメインを残す（アドレスそのものは残さない）
+    """
+    if not mail_verify.enabled():
+        raise HTTPException(status_code=400, detail="メールの宛先の確認は使われていません")
+    u = await _user_or_404(db, user_id)
+    try:
+        addr, already = await mail_verify.approve_by_admin(db, u, payload.address)
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail="その利用者の通知設定に登録されていないアドレスです") from e
+    except IntegrityError as e:  # 同時の操作で行が作られ、読み直しても見つからない（消された）とき
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="ほかの操作と重なりました。画面を読み直してからやり直してください") from e
+    if not already:
+        audit("notify.verify_admin", target_type="user", target_id=u.id, target_name=u.username,
+              detail={"to_domain": addr.rsplit("@", 1)[-1]})
+    await db.commit()
+    return {"ok": True, "address": addr, "already": already}
 
 
 # ---------------------------------------------------------------- ユーザーグループ（管理者）

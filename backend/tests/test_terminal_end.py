@@ -156,6 +156,76 @@ def test_ブラウザ側の切断のコードから種類を決める():
     assert terminal_end.ws_disconnect_kind(1006) == CLIENT_LOST
     assert terminal_end.ws_disconnect_kind(1011) == CLIENT_LOST  # 正常でないコードは通信の途切れに寄せる
     assert terminal_end.ws_disconnect_kind(4000) == CLIENT_LOST
+    # 1012 は、サーバーが停止の処理に入った印があるときだけ「サーバーの停止」。クライアントが送った 1012 は信用しない
+    assert terminal_end.ws_disconnect_kind(1012, False) == CLIENT_LOST
+    assert terminal_end.ws_disconnect_kind(1012, True) == SERVER_SHUTDOWN
+    assert terminal_end.ws_disconnect_kind(1000, True) == USER_CLOSED  # 停止中でも、ほかのコードの扱いは変えない
+
+
+def test_停止の合図で印を立て_もとの受け手も呼ぶ(monkeypatch):
+    """uvicorn が入れた受け手（handle_exit）を包む。合図で印が立ち、もとの受け手（停止の処理）もそのまま呼ばれる"""
+    import signal
+    import threading
+
+    monkeypatch.setattr(terminal_end, "_stopping", threading.Event())
+    called = []
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        for sig in saved:
+            signal.signal(sig, lambda signum, frame: called.append(signum))
+        assert terminal_end.install_shutdown_marker() is True
+        assert terminal_end.install_shutdown_marker() is True  # 2 回呼んでも二重に包まない
+        assert not terminal_end.server_stopping()
+        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+        assert terminal_end.server_stopping() and called == [signal.SIGTERM]
+        assert terminal_end.ws_disconnect_kind(1012) == SERVER_SHUTDOWN
+    finally:
+        for sig, h in saved.items():
+            signal.signal(sig, h)
+    # メインのスレッドでなければ何もしない（TestClient の lifespan など）
+    out = []
+    t = threading.Thread(target=lambda: out.append(terminal_end.install_shutdown_marker()))
+    t.start()
+    t.join()
+    assert out == [False]
+
+
+def test_もとの受け手が_None_や既定なら_既定の動きに戻して合図を上げ直す(monkeypatch):
+    """Python 以外で入れた受け手（getsignal が None）・SIG_DFL のとき、合図を飲まない（プロセスが止まらなくならない）。
+    SIG_IGN は無視のまま。受け手を包めない環境では warning を出して False"""
+    import signal
+    import threading
+
+    for prev, expect_reraise in ((None, True), (signal.SIG_DFL, True), (signal.SIG_IGN, False)):
+        monkeypatch.setattr(terminal_end, "_stopping", threading.Event())
+        installed, calls = {}, []
+        monkeypatch.setattr(terminal_end.signal, "getsignal", lambda sig, p=prev: p)
+
+        def fake_signal(sig, h, installed=installed, calls=calls):
+            if callable(h):
+                installed[sig] = h
+            else:
+                calls.append(("signal", sig, h))
+        monkeypatch.setattr(terminal_end.signal, "signal", fake_signal)
+        monkeypatch.setattr(terminal_end.signal, "raise_signal", lambda sig, calls=calls: calls.append(("raise", sig)))
+        assert terminal_end.install_shutdown_marker() is True
+        installed[signal.SIGTERM](signal.SIGTERM, None)
+        assert terminal_end.server_stopping()
+        if expect_reraise:
+            assert calls == [("signal", signal.SIGTERM, signal.SIG_DFL), ("raise", signal.SIGTERM)], prev
+        else:
+            assert calls == [], prev
+
+    def broken(sig, h):
+        raise ValueError("signal only works in main thread")
+    monkeypatch.setattr(terminal_end.signal, "getsignal", lambda sig: signal.SIG_DFL)
+    monkeypatch.setattr(terminal_end.signal, "signal", broken)
+    warned = []
+    monkeypatch.setattr(terminal_end._logger, "warning", lambda *a, **k: warned.append(a))
+    assert terminal_end.install_shutdown_marker() is False and warned
+    # 包めなかったときは、lifespan の終わりの mark_server_stopping で印が立つ
+    monkeypatch.setattr(terminal_end, "_stopping", threading.Event())
+    terminal_end.mark_server_stopping()
     assert terminal_end.ws_disconnect_kind(1012) == SERVER_SHUTDOWN
 
 
@@ -276,14 +346,20 @@ def test_CLOSE_を送ってすぐ接続を閉じる機器は_remote_logout(ctx):
     assert _session(ctx, d["name"])["end_kind"] == REMOTE_LOGOUT
 
 
-@pytest.mark.parametrize(("code", "kind", "text"), [
-    (1012, SERVER_SHUTDOWN, "サーバーの停止・再起動"),
-    (1006, CLIENT_LOST, "ブラウザとの通信が切断"),
-    (1011, CLIENT_LOST, "ブラウザとの通信が切断"),
-    (1001, USER_CLOSED, "利用者が切断"),
+@pytest.mark.parametrize(("code", "stopping", "kind", "text"), [
+    (1012, True, SERVER_SHUTDOWN, "サーバーの停止・再起動"),
+    (1012, False, CLIENT_LOST, "ブラウザとの通信が切断"),  # クライアントが送った 1012（停止の印なし）は信用しない
+    (1006, False, CLIENT_LOST, "ブラウザとの通信が切断"),
+    (1011, False, CLIENT_LOST, "ブラウザとの通信が切断"),
+    (1001, False, USER_CLOSED, "利用者が切断"),
 ])
-def test_WebSocket_の切断のコードで種類を分ける(ctx, code, kind, text):
-    """uvicorn の停止は 1012 で切れる。閉じる合図なしに切れたときは 1006"""
+def test_WebSocket_の切断のコードで種類を分ける(ctx, code, stopping, kind, text, monkeypatch):
+    """uvicorn の停止は 1012 で切れる（停止の合図で印が立つ）。閉じる合図なしに切れたときは 1006"""
+    import threading
+    ev = threading.Event()
+    if stopping:
+        ev.set()
+    monkeypatch.setattr(terminal_end, "_stopping", ev)
     port, _, _ = fake_sshd.start(password=DEVICE_PW)
     d = _device(ctx, port)
     ws = _open(ctx["c"], d["id"], _token(ctx["admin"]))

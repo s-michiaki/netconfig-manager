@@ -9,6 +9,10 @@
 ここでは理由を「記録する」だけで、切断の条件・タイミングは変えない。
 説明の文には、パスワード・鍵・機器の出力そのもの・内部の例外の文を入れない（接続の失敗は describe_ssh_error を通した文）。
 """
+import logging
+import signal
+import threading
+
 import paramiko
 
 from app.core.ssh_hostkeys import UnknownHostKeyError
@@ -24,7 +28,7 @@ IDLE_TIMEOUT = "idle_timeout"  # 無操作の時間を過ぎた（services/idle.
 ADMIN_LOGOUT = "admin_logout"  # 管理者による強制ログアウト
 ACCOUNT_CHANGED = "account_changed"  # ロールの変更・無効化・削除・パスワードの変更やリセット・2 段階認証の変更
 APP_LOGOUT = "app_logout"  # 本人がこのアプリからログアウトした
-SERVER_SHUTDOWN = "server_shutdown"  # サーバー（API）の停止・再起動（WebSocket の 1012）
+SERVER_SHUTDOWN = "server_shutdown"  # サーバー（API）の停止・再起動（停止の処理に入った印があるときの WebSocket の 1012）
 # --- 始まらなかった理由（SSH の接続の失敗）
 AUTH_FAILED = "auth_failed"  # 機器・踏み台の SSH のログインに失敗した
 KEY_ERROR = "key_error"  # 機器・踏み台の秘密鍵を読み込めない（形式・パスフレーズ）
@@ -111,14 +115,68 @@ def revoke_kind(reason: str) -> str:
     return _REVOKE_KINDS.get(reason, UNKNOWN)
 
 
-def ws_disconnect_kind(code: int | None) -> str:
+# --- サーバーが停止の処理に入った印
+# uvicorn は停止の合図（SIGTERM・SIGINT）を受けると、開いている WebSocket を 1012 で閉じ、アプリには切断のコード 1012 を渡す。
+# ところが 1012 はクライアントも自由に送れる（独自のクライアントが送ると「サーバーの停止」と記録されてしまう。12/14 のレビュー）。
+# そこで、クライアントが送ってきたコードは信用せず、この印が立っているときだけ 1012 を「サーバーの停止」にする。
+# 印は、uvicorn が入れた合図の受け手を包んで立てる（install_shutdown_marker。lifespan の始めに呼ぶ）。
+# 包めなかった環境（メインのスレッド以外・合図を受けられない）では、lifespan の終わり（main.py）で mark_server_stopping を呼ぶ。
+# ただし uvicorn は合図を受けてから WebSocket を閉じ、そのあとで lifespan の終わりを動かすので、それでは間に合わないことが多い
+# （その場合、停止で切れたターミナルは client_lost と記録される）
+_logger = logging.getLogger(__name__)
+_stopping = threading.Event()
+_SHUTDOWN_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+
+def mark_server_stopping() -> None:
+    _stopping.set()
+
+
+def server_stopping() -> bool:
+    return _stopping.is_set()
+
+
+def install_shutdown_marker() -> bool:
+    """停止の合図で印を立てるよう、いまの合図の受け手を包む（もとの受け手＝uvicorn の停止の処理もそのまま呼ぶ）。
+    合図はメインのスレッドでしか受け手を変えられないので、ほかのスレッド（テストの TestClient など）では何もしない。
+    返り値: 包んだか（False のときは、lifespan の終わりの mark_server_stopping だけが印を立てる）"""
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    for sig in _SHUTDOWN_SIGNALS:
+        prev = signal.getsignal(sig)
+        if getattr(prev, "_ncm_shutdown_marker", False):
+            continue
+
+        def handler(signum, frame, _prev=prev):
+            _stopping.set()
+            if callable(_prev):
+                _prev(signum, frame)
+            elif _prev is None or _prev == signal.SIG_DFL:
+                # もとが既定の動き（終了）か、Python 以外で入れた受け手（getsignal が None）なら、既定の動きに戻して
+                # 合図を上げ直す（合図を飲んでプロセスが止まらなくなる経路を残さない）。SIG_IGN（無視）は無視のまま
+                signal.signal(signum, signal.SIG_DFL)
+                signal.raise_signal(signum)
+
+        handler._ncm_shutdown_marker = True  # type: ignore[attr-defined]
+        try:
+            signal.signal(sig, handler)
+        except (ValueError, OSError) as e:  # 合図を受けられない環境。印は lifespan の終わり（main.py）でだけ立つ
+            _logger.warning("停止の合図の受け手を包めませんでした（%s）。サーバーの停止で切れたターミナルは、"
+                            "終了の理由が「ブラウザとの通信が切断」と記録されることがあります", e)
+            return False
+    return True
+
+
+def ws_disconnect_kind(code: int | None, server_stopping_now: bool | None = None) -> str:
     """ブラウザ側から WebSocket が切れたときの種類（切断のコードから）
 
-    1012 はサーバーの停止。正常なコード（と、コードが無いとき）は利用者の切断。
+    1012 は、サーバーが停止の処理に入っている（server_stopping）ときだけサーバーの停止。印が無い 1012 はクライアントが
+    送ってきたものなので信用せず、ブラウザとの通信の切断にする。正常なコード（と、コードが無いとき）は利用者の切断。
     それ以外（1006 の異常終了・1011 のエラーなど）は、ブラウザとの通信が途中で切れたものとして扱う
     """
+    stopping = server_stopping() if server_stopping_now is None else server_stopping_now
     if code == WS_CODE_SERVICE_RESTART:
-        return SERVER_SHUTDOWN
+        return SERVER_SHUTDOWN if stopping else CLIENT_LOST
     if code is None or code in WS_CODES_NORMAL:
         return USER_CLOSED
     return CLIENT_LOST

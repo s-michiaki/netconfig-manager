@@ -566,7 +566,7 @@ owner_fail_hint() { # $1 = いまの状態
   echo "   前の版へ戻すときは: docs/operations.md「前の版へ戻す」（所有者を root へ戻す手順があります）"
 }
 # 外部への接続で追加で信頼する CA（certs-outbound/。コンテナへ読み取り専用で渡す）を、root 以外で動くアプリが読めるようにする（#38）
-#   CA の証明書は秘密ではないので、ほかの人が読めない .pem・.crt には読む権限を足す。秘密鍵らしいもの（PRIVATE KEY を含む）は変えずに知らせる
+#   CA の証明書は秘密ではないので、ほかの人が読めない .pem・.crt・.cer と、.env の OUTBOUND_CA_FILE が指すファイルには読む権限を足す。秘密鍵らしいもの（PRIVATE KEY を含む）は変えずに知らせる
 outbound_ca_readable() {
   local d="$INSTALL_DIR/certs-outbound" f mode
   sudo test -d "$d" || return 0
@@ -575,7 +575,18 @@ outbound_ca_readable() {
     if sudo chmod o+rx "$d"; then echo "[INFO] certs-outbound/ をアプリ（root 以外）がたどれるようにしました（権限 $mode → o+rx）"
     else echo "[WARN] certs-outbound/ にたどる権限を付けられませんでした。手で直してください: sudo chmod o+rx $d"; fi
   fi
+  # 対象: certs-outbound/ の直下の .pem・.crt・.cer ＋ .env の OUTBOUND_CA_FILE が指すファイル（拡張子は問わない）。重複は 1 回だけ
+  local named="" seen=$'\n' v
+  v=$(env_get OUTBOUND_CA_FILE "$INSTALL_DIR/.env" 2>/dev/null || true)
+  v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"   # 前後の空白を取り除く（アプリの strip と同じ）
+  v="${v#/etc/netconfig/outbound/}"   # コンテナの中のパスの書き方（アプリの resolve_ca_path と同じ読み替え）
+  # 名前だけ（アプリの _CA_NAME と同じ形。/ を含む値・. ・.. は、アプリ・proxy.sh と同じく対象にしない）。シンボリックリンクは権限を変えない
+  if [[ "$v" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] && sudo test -f "$d/$v" && ! sudo test -L "$d/$v"; then
+    named="$d/$v"
+  fi
   while IFS= read -r -d '' f; do
+    case "$seen" in *$'\n'"$f"$'\n'*) continue ;; esac
+    seen+="$f"$'\n'
     mode=$(sudo stat -c %a "$f" 2>/dev/null || true)
     [[ "$mode" =~ ^[0-7]+$ ]] || continue
     [ $(( 8#$mode & 8#004 )) -eq 0 ] || continue
@@ -584,13 +595,19 @@ outbound_ca_readable() {
       echo "       CA の証明書だけを置いてください（docs/configuration.md の OUTBOUND_CA_FILE）"
       continue
     fi
+    # 確かめてから chmod するまでの間に、シンボリックリンクへ差し替えられていないかをもう一度確かめる
+    if sudo test -L "$f" || ! sudo test -f "$f"; then
+      echo "[WARN] certs-outbound/$(basename "$f") がシンボリックリンクに変わったようなので、権限を変えません。"
+      continue
+    fi
     if sudo chmod o+r "$f"; then
       echo "[INFO] certs-outbound/$(basename "$f") をアプリ（root 以外）が読めるようにしました（CA の証明書は秘密ではないため。権限 $mode → o+r）"
     else
       echo "[WARN] certs-outbound/$(basename "$f") に読む権限を付けられませんでした（アプリが読めず、外部への HTTPS の接続が失敗します）。"
       echo "       手で直してください: sudo chmod o+r $f"
     fi
-  done < <(sudo find "$d" -maxdepth 1 -type f \( -name '*.pem' -o -name '*.crt' \) -print0)
+  done < <({ sudo find "$d" -maxdepth 1 -type f \( -name '*.pem' -o -name '*.crt' -o -name '*.cer' \) -print0
+           [ -z "$named" ] || printf '%s\0' "$named"; })
   return 0
 }
 if [ "$FIRST_INSTALL" -eq 1 ] && sudo podman volume exists "${PROJECT_NAME}_postgres_data" 2>/dev/null; then

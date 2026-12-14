@@ -996,9 +996,7 @@ def gc_config_history():
             result = config_history.run_gc(lambda device_id: device_lock.make_lock(r, f"netconfig:collect:{device_id}"), r=r)
         except Exception as e:  # noqa: BLE001 - 失敗は記録して、システム状態に出す
             logger.exception("コンフィグ履歴の整理（git gc）に失敗しました")
-            result = {"at": utcnow().isoformat(), "status": config_history.GC_FAILED, "repos": 0, "done": 0, "busy": 0,
-                      "failed": 0, "timed_out": False, "errors": [{"id": "-", "error": f"{type(e).__name__}"}],
-                      "before_bytes": 0, "after_bytes": 0, "seconds": 0}
+            result = config_history.gc_result(config_history.GC_FAILED, errors=[{"id": "-", "error": f"{type(e).__name__}"}])
         config_history.save_json(r, config_history.GC_KEY, result)
         status = result["status"]
         text = {"ok": "完了しました", "partial": "一部を飛ばした・失敗したまま完了しました", "timeout": "時間切れで途中までです",
@@ -1008,7 +1006,8 @@ def gc_config_history():
         try:
             _run_async(_record("system.config_history_gc", msg, level="info" if status == "ok" else "warning",
                                detail={k: result[k] for k in ("status", "repos", "done", "busy", "failed", "symlinked", "errors",
-                                                              "before_bytes", "after_bytes", "seconds", "removed_locks")}))
+                                                              "before_bytes", "after_bytes", "after_measured", "seconds",
+                                                              "removed_locks")}))
         except Exception:  # noqa: BLE001 - 記録の失敗で結果を変えない（Redis には残っている）
             logger.exception("アクティビティログの記録に失敗しました")
         try:  # 整理のあとの大きさを、次の定期の測定を待たずに反映する

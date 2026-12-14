@@ -1010,6 +1010,28 @@ def test_check_env_ca_option_passes_bundle_to_curl_and_shows_os_hint(osb, releas
     assert f"[ OK ] 追加の CA: {ca}（OS の信頼ストアにも登録済み）" in r.stdout
 
 
+def test_check_env_warns_when_ca_is_unreadable_for_the_app(osb):
+    """CA の権限がほかの人に読めない（600）と、アプリ（root 以外）が起動しないため、check_env.sh が知らせる"""
+    check(osb, env_text="OUTBOUND_CA_FILE=outbound-ca.pem\n", https_proxy=PLAIN_URL, FAKE_CURL_OUT="200 200")
+    d = osb.dir / "repo" / "certs-outbound"
+    d.mkdir()
+    ca = d / "outbound-ca.cer"
+    ca.write_text(CA_PEM)
+    (osb.dir / "repo" / ".env").write_text("OUTBOUND_CA_FILE=outbound-ca.cer\n")
+    ca.chmod(0o600)
+    d.chmod(0o755)
+    r = check(osb, https_proxy=PLAIN_URL, FAKE_CURL_OUT="200 200")
+    assert "root 以外）が読めません" in r.stdout and "sudo chmod o+r" in r.stdout, r.stdout
+    ca.chmod(0o644)
+    r = check(osb, https_proxy=PLAIN_URL, FAKE_CURL_OUT="200 200")
+    assert "root 以外）が読めません" not in r.stdout and "たどれません" not in r.stdout
+    ca.chmod(0o600)
+    d.chmod(0o700)
+    ca.chmod(0o644)
+    r = check(osb, https_proxy=PLAIN_URL, FAKE_CURL_OUT="200 200")
+    assert "certs-outbound/ の権限が 700" in r.stdout, r.stdout
+
+
 # ------------------------------------------------------------------ collect_logs.sh
 def test_collect_logs_hides_proxy_values(osb):
     install = osb.dir / "ncm"

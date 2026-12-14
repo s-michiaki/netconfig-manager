@@ -303,10 +303,28 @@ def test_unlock_only(client, netops, monkeypatch, capsys, notices):
     assert [a.action for a in logs] == ["user.login_unlock_cli"] and "user.login_unlock_cli" in ACTIONS
     assert notices == []  # 制限を外すだけなら通知しない
 
-    # Redis に届かなければ、監査ログにも残さずに止める
+    # 監査ログを先にコミットしてから外す。Redis に届かなければ、外せなかったことをもう 1 行（失敗）残す
     redis_down(monkeypatch)
     assert tool(monkeypatch, "--user", netops, "--unlock", "--yes") == 3
-    assert len(audits(netops)) == 1
+    logs = sorted(audits(netops), key=lambda a: a.id)
+    assert len(logs) == 3 and [a.action for a in logs] == ["user.login_unlock_cli"] * 3
+    failed = [a for a in logs if not a.success]
+    assert len(failed) == 1 and json.loads(failed[0].detail)["error"] == "ConnectionError"
+    assert "外せません" in capsys.readouterr().out
+
+
+def test_unlock_commits_audit_before_unlocking(client, netops, monkeypatch, capsys):
+    """--unlock: 監査ログのコミットに失敗したら、Redis の制限は外さない（監査ログの無い解除を残さない）"""
+    from sqlalchemy.exc import OperationalError
+    keys = lock_keys(netops)
+    n = len(audits(netops))
+
+    def broken(*a, **kw):
+        raise OperationalError("INSERT", {}, Exception("disk full"))
+    monkeypatch.setattr(reset_admin, "make_log", broken)
+    assert tool(monkeypatch, "--user", netops, "--unlock", "--yes") == 3
+    assert existing(keys) == keys  # 外していない
+    assert len(audits(netops)) == n
 
 
 def test_reset_continues_without_redis(client, netops, monkeypatch, capsys, notices):

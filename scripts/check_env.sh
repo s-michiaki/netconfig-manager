@@ -239,6 +239,24 @@ if [ -f "$PX_LIB" ]; then
     fi
     if [ -n "$(ncm_proxy_ca_path)" ]; then
       PX_CACERT="${GIT_SSL_CAINFO:-}"   # OS の信頼ストア＋追加の CA の束（git と同じもの）
+      # アプリ（backend・worker・beat は root 以外の uid 10001）が certs-outbound/ の CA を読めるか。読めないと起動しない（setup.sh が直す）
+      _ca_p="$(ncm_proxy_ca_path)"
+      if [[ "$_ca_p" == */certs-outbound/* ]]; then
+        _ca_dir="${_ca_p%/*}"
+        _ca_fm=$(stat -c %a "$_ca_p" 2>/dev/null || sudo -n stat -c %a "$_ca_p" 2>/dev/null || true)
+        _ca_dm=$(stat -c %a "$_ca_dir" 2>/dev/null || sudo -n stat -c %a "$_ca_dir" 2>/dev/null || true)
+        if [[ "$_ca_fm" =~ ^[0-7]+$ ]] && [ $(( 8#$_ca_fm & 8#004 )) -eq 0 ]; then
+          warn "追加の CA（$_ca_p）の権限が $_ca_fm で、アプリ（root 以外）が読めません（このままだと backend・worker・beat が起動しません）"
+          if _ncm_px_cat "$_ca_p" 2>/dev/null | grep -q "PRIVATE KEY"; then
+            info "このファイルは秘密鍵を含むようなので、setup.sh は権限を変えません。CA の証明書だけのファイルに替えてください"
+          else
+            info "bash scripts/setup.sh が自動で直します（秘密鍵を含むファイルは直しません）。手で直すなら: sudo chmod o+r $_ca_p"
+          fi
+        elif [[ "$_ca_dm" =~ ^[0-7]+$ ]] && [ $(( 8#$_ca_dm & 8#005 )) -ne 5 ]; then
+          warn "certs-outbound/ の権限が $_ca_dm で、アプリ（root 以外）がたどれません（このままだと backend・worker・beat が起動しません）"
+          info "bash scripts/setup.sh が自動で直します。手で直すなら: sudo chmod o+rx $_ca_dir"
+        fi
+      fi
       if ncm_proxy_ca_registered; then ok "追加の CA: $(ncm_proxy_ca_path)（OS の信頼ストアにも登録済み）"
       else
         warn "追加の CA: $(ncm_proxy_ca_path) が OS の信頼ストアに未登録（パッケージの導入・podman pull が証明書のエラーになる場合あり）"

@@ -470,7 +470,7 @@ async def _device_rows(db: AsyncSession, devices: list[Device]) -> list[ProfileD
 async def list_profile_devices(
     profile_id: str,
     limit: int = Query(100, ge=1, le=MAX_DEVICE_PAGE, description="1 ページの件数（500 まで）"),
-    offset: int = Query(0, ge=0, description="先頭から飛ばす件数"),
+    offset: int = Query(0, ge=0, le=100_000, description="先頭から飛ばす件数"),
     db: AsyncSession = Depends(get_db),
 ):
     """このプロファイルを使っている機器（名前順）。見られる人はプロファイルの一覧と同じ（機器を閲覧できる人）"""

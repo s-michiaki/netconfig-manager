@@ -1,6 +1,7 @@
 """アクティビティログの閲覧 API（閲覧者以上）
 
-コンプライアンス違反の記録（detail の matches）には「行番号: 行の内容」が入る。閲覧者に返すときは、
+コンプライアンス違反の記録（detail の matches）には「行番号: 行の内容」が入り、例外の期限切れの記録
+（detail の ignore_pattern）には違反箇所から作った正規表現（行の内容）が入る。閲覧者に返すときは（一覧・CSV とも）、
 保存してある記録は変えずに、パスワードを伏せて返す（services/config_redact.py）
 """
 import json
@@ -21,7 +22,7 @@ from app.models.device import Device
 from app.models.user import User
 from app.services.activity import CATEGORIES, EVENTS, LEVELS
 from app.services.audit import Audit, get_audit
-from app.services.config_redact import REDACTED, REDACTED_HEADER, redact_detail
+from app.services.config_redact import REDACTED, REDACTED_HEADER, redact_detail, redact_pattern
 
 router = APIRouter()
 
@@ -52,17 +53,24 @@ UNREADABLE_DETAIL = f"{REDACTED}（行の内容を含むため、伏せて表示
 
 
 def _redact_detail_json(detail: str | None, platform: str | None) -> str | None:
-    """detail（JSON の文字列）の matches（違反箇所の行）を伏せる。読めなければ、行が入っていそうなら全体を置き換える"""
+    """detail（JSON の文字列）の matches（違反箇所の行）・ignore_pattern（例外のパターン）を伏せる。
+    読めなければ、行が入っていそうなら全体を置き換える"""
     if not detail:
         return detail
     try:
         data = json.loads(detail)
     except ValueError:
-        return UNREADABLE_DETAIL if "行目: " in detail else detail
-    if isinstance(data, dict) and isinstance(data.get("matches"), list):
+        return UNREADABLE_DETAIL if "行目: " in detail or '"ignore_pattern"' in detail else detail
+    if not isinstance(data, dict):
+        return detail
+    changed = False
+    if isinstance(data.get("matches"), list):
         data["matches"] = [redact_detail(x, platform) if isinstance(x, str) else x for x in data["matches"]]
-        return json.dumps(data, ensure_ascii=False)
-    return detail
+        changed = True
+    if isinstance(data.get("ignore_pattern"), str):
+        data["ignore_pattern"] = redact_pattern(data["ignore_pattern"], platform)
+        changed = True
+    return json.dumps(data, ensure_ascii=False) if changed else detail
 
 
 async def _redact_rows(db: AsyncSession, rows: list) -> list[tuple]:

@@ -33,6 +33,7 @@ from app.services.config_redact import (
     redact_diff,
     redact_diff_texts,
     redact_line,
+    redact_pattern,
     redact_text,
     rules_for,
 )
@@ -107,6 +108,9 @@ REDACT_CASES = [
     ("juniper_screenos", f'set admin password "{SECRET}"', f"set admin password {REDACTED}"),
     ("extreme_exos", f'create account admin netops encrypted "{SECRET}"', f"create account admin netops encrypted {REDACTED}"),
     ("dell_os10", f"username admin password $6${SECRET} role sysadmin", f"username admin password {REDACTED}"),
+    # Dell OS10 の OS の利用者（root 相当の linuxadmin）
+    ("dell_os10", f"system-user linuxadmin password $6$rounds=656000${SECRET}", f"system-user linuxadmin password {REDACTED}"),
+    ("dell_os10", f"system-user linuxadmin disable password $6${SECRET}", f"system-user linuxadmin disable password {REDACTED}"),
     ("nokia_sros", f'            password "$2y$10${SECRET}"', f"            password {REDACTED}"),
     ("ruckus_fastiron", f"enable super-user-password 8 {SECRET}", f"enable super-user-password {REDACTED}"),
     # 実機未確認の書式（Zyxel・D-Link・Junos の display xml / json）
@@ -621,6 +625,389 @@ def test_redact_detail():
     assert redact_detail("一致する行がありません", "cisco_ios") == "一致する行がありません"
 
 
+def test_redact_detail_password_with_arrow():
+    """パスワードそのものに「 → 」を含んでも、後ろの部分を残さない（分けた各部分と、つないだ全体の両方で伏せる）"""
+    assert redact_detail(f"3行目: username a password 7 ab → {SECRET}", "cisco_ios") == \
+        f"3行目: username a password {REDACTED}"
+    assert redact_detail(f"3行目: line vty 0 4 →  password 7 ab → {SECRET} → x", "cisco_ios") == \
+        f"3行目: line vty 0 4 →  password {REDACTED}"
+    assert redact_detail(f'3行目: set system root-authentication encrypted-password "$6$a → {SECRET}"',
+                         "juniper_junos") == f"3行目: set system root-authentication encrypted-password {REDACTED}"
+    # 区切りをまたがない普通の形は今までどおり（見出しは残す）
+    assert redact_detail("3行目: interface Gi0/2 → 期待: shutdown", "cisco_ios") == "3行目: interface Gi0/2 → 期待: shutdown"
+    assert redact_detail("12行目: ip http server", "cisco_ios") == "12行目: ip http server"
+
+
+# ---------------------------------------------------------------- username のブロックの下の secret（文脈つき）
+
+XR_BLOCK = f"username user01\n group root-lr\n secret 10 $6${SECRET}\n password 7 {SECRET}\n!\n" \
+           f"radius-server host 192.0.2.5\n secret RadiusKey01\n"
+
+
+@pytest.mark.parametrize("platform", ["cisco_ios", "cisco_xe", "cisco_xr", None])
+def test_secret_under_username_block_any_platform(platform):
+    """IOS-XR の機器を cisco_ios などで登録しても、username のブロックの下の secret を伏せる（本文・差分・違反箇所）"""
+    out = redact_text(XR_BLOCK, platform)
+    assert SECRET not in out
+    assert f" secret {REDACTED}\n" in out and f" password {REDACTED}\n" in out
+    if platform != "cisco_xr" and platform is not None:
+        assert " secret RadiusKey01\n" in out  # username のブロックの外の secret は今までどおり伏せない
+    # 本文で作った差分（本文と同じ伏せ方）・本文の無い差分（ハンクの中で前の行を追う）
+    new = XR_BLOCK.replace(f"$6${SECRET}", f"$6${SECRET}X")
+    diff = ("@@ -1,4 +1,4 @@\n username user01\n  group root-lr\n"
+            f"-  secret 10 $6${SECRET}\n+  secret 10 $6${SECRET}X\n  password 7 {SECRET}\n")
+    for d in (redact_diff_texts(diff, XR_BLOCK, new, platform), redact_diff(diff, platform)):
+        assert SECRET not in d and f"-  secret {REDACTED}" in d.split("\n") and f"+  secret {REDACTED}" in d.split("\n")
+    # コンプライアンスの「見出し → 行」（evaluate の出力そのまま。行は strip() してあり、全体に当てる username の規則で伏せる）
+    from app.services.compliance import RuleSpec, evaluate
+
+    ev = evaluate(RuleSpec("contains", "absent", "secret", "section", "^username"), XR_BLOCK)
+    assert ev.details == [f"1行目: username user01 → secret 10 $6${SECRET}"]
+    assert redact_detail(ev.details[0], platform) == f"1行目: username user01 → secret {REDACTED}"
+
+
+def test_secret_without_username_context_is_kept():
+    """文脈が無い・username のブロックでないときの字下げした secret は、IOS-XR 以外では今までどおり伏せない"""
+    junos = f'radius-server {{\n    192.0.2.5 {{\n        secret "$9${SECRET}"; ## SECRET-DATA\n    }}\n}}\n'
+    assert redact_text(junos, "juniper_junos") == junos
+    assert redact_line(f" secret 10 $6${SECRET}", "cisco_ios") == f" secret 10 $6${SECRET}"  # 1 行だけ（文脈なし）
+    text = f"username user01 privilege 15 secret 9 $9${SECRET}\ninterface Gi1\n secret-x 1\n"
+    assert redact_text(text, "cisco_ios").split("\n")[1:] == ["interface Gi1", " secret-x 1", ""]
+
+
+# ---------------------------------------------------------------- コンプライアンスの例外のパターン
+
+PATTERN_CASES = [
+    # (機種, パターン, 伏せたあと)。画面が違反箇所から作る「^行$」（記号は \ でエスケープ）
+    ("cisco_ios", rf"^username user01 privilege 15 secret 9 \$9\${SECRET}$", rf"^username user01 privilege 15 secret {REDACTED}$"),
+    ("cisco_ios", rf"^enable secret 5 \$1\${SECRET}$|^ip http server$", rf"^enable secret {REDACTED}$|^ip http server$"),
+    ("cisco_ios", rf"^ password 7 {SECRET}$", rf"^ password {REDACTED}$"),
+    ("cisco_ios", rf"^username user01 password 7 ab\.c\(d\)\|{SECRET}$", rf"^username user01 password {REDACTED}$"),
+    (None, rf"^username\ user01\ secret\ 5\ {SECRET}$", rf"^username\ user01\ secret\ {REDACTED}$"),
+    ("dell_os10", rf"^system-user linuxadmin password \$6\${SECRET}$", rf"^system-user linuxadmin password {REDACTED}$"),
+    ("juniper_junos", rf'^set system root-authentication encrypted-password "\$6\${SECRET}"$',
+     rf"^set system root-authentication encrypted-password {REDACTED}$"),
+    ("mikrotik_routeros", rf"^add name=user01 password={SECRET} group=full$", rf"^add name=user01 password={REDACTED} group=full$"),
+    ("cisco_ios", rf"^username\s+user01\s+password\s+7\s+{SECRET}$", rf"^username\s+user01\s+password\s+{REDACTED}$"),
+    ("cisco_ios", rf"^username user01 password 7 {SECRET}.*$", rf"^username user01 password {REDACTED}$"),
+    # 行に戻せない書き方（グループ・文字クラス・途中の ^ $）でキーワードを含むものは、全体を伏せる
+    ("cisco_ios", rf"^(enable) secret {SECRET}$", REDACTED),
+    ("cisco_ios", rf"^enable secret [a-z]{SECRET}$|^ip http server$", rf"{REDACTED}|^ip http server$"),
+    ("cisco_ios", rf"^enable secret 5 ${SECRET}$", REDACTED),
+    ("cisco_ios", rf"^enable secret 5 \b{SECRET}$", REDACTED),
+    ("cisco_ios", rf"^username user01 pa\ss{SECRET}(x)$", REDACTED),
+    # 手で書いたパターンの途中の .* など（どこにでも一致する部分を 1 文字・空・空白の 3 とおりで行に戻して伏せる）
+    # （伏せた範囲の外の .* があり、その後ろにキーワードのあとの語（admin など）が残る形は、全体を伏せる側に倒す）
+    ("cisco_ios", rf"^username admin .*secret 9 \$9\${SECRET}$", REDACTED),
+    ("cisco_ios", rf"^username admin.*secret 9 \$9\${SECRET}$", REDACTED),
+    ("cisco_ios", rf"^.*enable secret 5 \$1\$abcd\${SECRET}$", rf"^.*enable secret {REDACTED}$"),
+    ("cisco_ios", rf"^enable.*secret.*5.*\$1\$abcd\${SECRET}$", rf"^enable.*secret.*{REDACTED}$"),
+    ("juniper_junos", rf'^\s*encrypted-password .* "\$6\${SECRET}";$', rf"^\s*encrypted-password {REDACTED};$"),
+    ("paloalto_panos", rf"^set mgt-config users admin phash \S+ \$5\${SECRET}$", rf"^set mgt-config users admin phash {REDACTED}$"),
+    # .* がキーワードの前の語・引用符をのみ込んで規則が当たらない形は、全体を伏せる
+    ("cisco_ios", rf"^.*secret.*5 \$1\$abcd\${SECRET}$", REDACTED),
+    ("juniper_junos", rf'^.*encrypted-password.*" : "\$6\${SECRET}",$', REDACTED),
+    # キーワードを正規表現で割った形は、読めない書き方として全体を伏せる
+    ("cisco_ios", rf"^username user01 p.ssword 7 {SECRET}$", REDACTED),
+    ("cisco_ios", rf"^enable s.cret 5 {SECRET}$", REDACTED),
+    ("cisco_ios", rf"^username user01 p[a]ssword 7 {SECRET}$", REDACTED),
+    ("cisco_ios", rf"^username user01 \x70assword 7 {SECRET}$", REDACTED),
+    ("cisco_ios", rf"^username user01 \u0070assword 7 {SECRET}$", REDACTED),
+    ("cisco_ios", rf"^username user01 (?:pass)word 7 {SECRET}$", REDACTED),
+    ("cisco_ios", rf"^username user01 pas{{2}}word 7 {SECRET}$", REDACTED),
+    ("cisco_ios", rf"^username user01 pa?ssword 7 {SECRET}$", REDACTED),
+    ("cisco_ios", rf"^enable p.{{3}}word 7 {SECRET}$", REDACTED),
+    ("cisco_ios", rf"^enable p...word 7 {SECRET}$", REDACTED),
+    ("cisco_ios", rf"^enable p\w+word 7 {SECRET}$", REDACTED),
+    ("cisco_ios", rf"^enable p\S{{3}}word 7 {SECRET}$", REDACTED),
+    ("cisco_ios", rf"^enable s\w+t 5 {SECRET}$", REDACTED),
+    ("cisco_ios", rf"^enable s.{{4}}t 5 {SECRET}$", REDACTED),
+    # | をまたぐキーワード・キーワードで終わるつなぎのあとのつなぎ
+    ("cisco_ios", rf"^enable pass|word 7 {SECRET}$", REDACTED),
+    ("cisco_ios", rf"^username admin password|7 {SECRET}$", REDACTED),
+    # 0 個でもよい空白（\s* \s? 「 *」）を、空と空白 1 つの両方で行に戻す
+    ("mikrotik_routeros", rf"^add name=netops password=\s*{SECRET} group=full$", rf"^add name=netops password={REDACTED} group=full$"),
+    (None, rf"^add name=netops password=\s*{SECRET} group=full$", rf"^add name=netops password={REDACTED} group=full$"),
+    ("cisco_ios", rf"password=\s?{SECRET}$", rf"password={REDACTED}$"),
+    ("mikrotik_routeros", rf"password= *{SECRET}$", rf"password={REDACTED}$"),
+    ("mikrotik_routeros", rf"^/user add\s*name=netops\s*password=\s*{SECRET}\s*$", REDACTED),
+    # 先頭の (?i) は読む
+    ("cisco_ios", rf"(?i)^username user01 password 7 {SECRET}$", rf"(?i)^username user01 password {REDACTED}$"),
+    # 語 1 つぶんのワイルドカード（利用者名を \S+ にした形）は、値をのみ込んだとみなさない（値の部分だけ伏せる）
+    ("cisco_ios", r"^username \S+ privilege 15 secret 9 .*$", rf"^username \S+ privilege 15 secret {REDACTED}$"),
+    ("cisco_ios", r"^username \S+ password 0 .*$", rf"^username \S+ password {REDACTED}$"),
+    ("yamaha", r"^login user \S+ encrypted .*$", rf"^login user \S+ {REDACTED}$"),
+    # どの戻し方でも規則が当たらないときは、語 1 つぶんのワイルドカードも規則の語（enable・add など）をのみ込んだとみなす
+    ("cisco_ios", rf"^\S+ secret 5 \$1\${SECRET}$", REDACTED),
+    ("cisco_wlc", rf"^config mgmtuser \S+ admin {SECRET} read-write$", REDACTED),
+    # （伏せすぎ: 値が無くても、規則の当たらないパターンで \S+ の後ろに語が残ると全体を伏せる）
+    ("juniper_junos", r"^set system login user \S+ class super-user$", REDACTED),
+    ("cisco_ios", r"^snmp-server user \S+ \S+ v3 auth sha .*$", REDACTED),
+]
+
+PATTERN_KEEP = [
+    ("cisco_ios", "^ip http server$"),
+    ("cisco_ios", r"^interface Gi0/2 \(a\.b\)$"),
+    ("cisco_ios", r"^username user01 privilege 15 secret .*$"),  # 値を .* にした例外（画面が提案する形）
+    ("cisco_ios", r"^username\s+user01\s+secret\s+\S+$"),
+    ("cisco_ios", r"^enable secret .+$|^ip http server$"),
+    ("mikrotik_routeros", r"^add name=user01 password=.* group=full$"),
+    ("cisco_ios", "^(no )?ip http server$"),  # 書き方は読めないが、キーワードを含まない
+    ("cisco_ios", "service password-encryption"),
+    (None, r"^\s*username user01 privilege 15 secret .*$"),  # 画面が提案する形（^\s* で始まる）
+    (None, r"^\s*password .*$"),
+    # キーワードと関係の無い普通のパターン（正規表現の書き方を含んでも伏せない）
+    (None, r"^ntp server .*$"),
+    (None, r"^snmp-server location .*$"),
+    (None, r"^logging host 192\.0\.2\.\d+$"),
+    (None, r"^interface .*\.\d+$"),
+    (None, r"^hostname [A-Z]+-\d{2}$"),
+    (None, r"^line vty \d+ \d+$"),
+    (None, r"^(.*)(.*)(.*)(.*)$"),
+    (None, r".{4}"),
+    (None, r"^ip access-list (standard|extended) .*$"),
+    ("mikrotik_routeros", r"^add name=\S+ password=.* group=full$"),  # 利用者名を \S+ にした手書きの形
+    (None, r"(?i)^username \S+ privilege 15 secret .*$"),
+    (None, r"^banner login \^C.*$"),  # 最後の .* は値の前の語・引用符をのみ込まない
+    (None, r"^username user01 password .*$|^ip http server$"),
+    (None, None),
+    (None, ""),
+]
+
+
+@pytest.mark.parametrize(("platform", "pattern", "expected"), PATTERN_CASES)
+def test_redact_pattern(platform, pattern, expected):
+    out = redact_pattern(pattern, platform)
+    assert out == expected
+    assert SECRET not in out
+
+
+@pytest.mark.parametrize(("platform", "pattern"), PATTERN_KEEP)
+def test_redact_pattern_keeps(platform, pattern):
+    assert redact_pattern(pattern, platform) == pattern
+
+
+def test_redact_pattern_from_suggestion_still_matches():
+    """画面の提案（伏せた違反箇所の伏せ字を .* にしたもの）は、元の行に一致し、閲覧者にもそのまま見せてよい"""
+    import re as _re
+
+    line = f"username user01 privilege 15 secret 9 $9${SECRET}"
+    masked = redact_detail(f"2行目: {line}", "cisco_ios")[len("2行目: "):]
+    suggestion = _suggest(masked)
+    assert _re.search(suggestion, line) and SECRET not in suggestion
+    assert redact_pattern(suggestion, "cisco_ios") == suggestion
+
+
+def _js_escape(text: str) -> str:
+    """画面の escapeRe（frontend/src/complianceFix.ts）と同じエスケープ"""
+    import re as _re
+    return _re.sub(r"[.*+?^${}()|[\]\\]", lambda m: "\\" + m.group(0), text)
+
+
+def _suggest(masked: str) -> str:
+    """画面の patternFromDetail と同じ形の提案（^\\s* で始め、伏せ字を .* にする）"""
+    return r"^\s*" + _js_escape(masked.strip()).replace(REDACTED, ".*") + "$"
+
+
+def test_suggestion_matches_indented_line_and_exempts():
+    """違反箇所は strip() した行。提案（^\\s* で始まる）は字下げした元の行に一致し、例外にすると違反が消える"""
+    from app.services.compliance import ExceptionSpec, RuleSpec, evaluate, evaluate_with_exceptions
+
+    config = f"hostname rd-sw9\nline vty 0 4\n password 7 {SECRET}\n login\n"
+    spec = RuleSpec("regex", "absent", r"^\s*password ")
+    ev = evaluate(spec, config)
+    assert ev.status == "fail" and ev.details == [f"3行目: password 7 {SECRET}"]
+    masked = redact_detail(ev.details[0], "cisco_ios")
+    suggestion = _suggest(masked[len("3行目: "):])
+    assert suggestion == r"^\s*password .*$" and SECRET not in suggestion
+    got = evaluate_with_exceptions(spec, config, [ExceptionSpec("rd", suggestion)])
+    assert got.status == "exempt" and got.ignored == [f"3行目: password 7 {SECRET}"]
+    # 以前の形（^行$）は字下げした行に一致しない（既存の例外の扱いは変えない）
+    assert evaluate_with_exceptions(spec, config, [ExceptionSpec("rd", r"^password .*$")]).status == "fail"
+
+
+# ---------------------------------------------------------------- 例外のパターンの機械的な確認
+# REDACT_CASES の各行（値を目印 3 種に差し替え）× 機種 3 とおり × 手で書きそうな書き方（1 つずつと、2〜4 個の組み合わせ）で、
+# 行そのものなら伏せる値の 6 文字以上の連続した部分が、パターンの伏せ字から漏れないこと。
+# 常時のテストは時間のため、書き方の種類ごとに件数を絞る（絞らない確認は 85,715 件で漏れ 0 件）
+
+_MARKERS = ("Qz7Kx9Wv4Mj2", "Qz7passWv4Mj2", "Qz7secretWv4Mj2")  # キーワードを含まない値・pass を含む値・secret を含む値
+_M_SEPS = (r"\s+", ".*", ".+", " +", r"\s*", ".*?", " .*", ".* ", r"\s", r"\ ", "[ ]+", r"\s{1,}", ".", r"\s?", " *",
+           r"\s{0,3}")
+_M_OWS = (r"\s*", r"\s?", " *", r"\s{0,2}")
+_M_WORD = (r"\S+", r"\w+", "[^ ]+", ".+?")
+_M_KWS = ("encrypted-password", "plaintext-password", "password=", "password", "passwd", "secret", "phash", "username",
+          "user", "hash", "login", "account", "encrypted")
+_M_SPLITS = {"password": ("p.{3}word", "p...word", r"p\w+word", r"p\S{3}word", "p.ssword", "p[a]ssword", r"\x70assword",
+                          "(?:pass)word", "pas{2}word", "pass|word"),
+             "secret": (r"s\w+t", "s.{4}t", "s.cret", "se[c]ret", "sec|ret", r"\x73ecret", "secre?t"),
+             "passwd": ("p.sswd", r"p\w+d"), "encrypted": ("encr.pted", r"e\w+d"), "phash": ("ph.sh",),
+             "username": (r"u\w+e", "us.rname"), "user": ("us.r",), "login": ("l.gin",)}
+
+
+class _Form:
+    """パターンの組み立て（語・区切り・両端・先頭のフラグ・| でつなぐ別の行）"""
+
+    def __init__(self, line: str):
+        self.words = line.split(" ")
+        self.esc = [_js_escape(w) for w in self.words]
+        self.seps = [" "] * (len(self.words) - 1)
+        self.head, self.tail, self.flags, self.alt = "^", "$", "", ""
+
+    def render(self) -> str:
+        body = self.esc[0] + "".join(sep + w for sep, w in zip(self.seps, self.esc[1:], strict=True))
+        p = self.head + body + self.tail
+        p = "^ip http server$|" + p if self.alt == "before" else p + "|^ip http server$" if self.alt == "after" else p
+        return self.flags + p
+
+
+def _form_steps(line: str, marker: str):
+    """（書き方の種類, _Form を変える関数）の一覧"""
+    import re as _re
+
+    words = line.split(" ")
+    gaps = [k for k in range(len(words) - 1) if words[k] and words[k + 1]]
+    steps = []
+
+    def set_sep(k, sep):
+        return lambda f: f.seps.__setitem__(k, sep)
+
+    def set_all(sep):
+        return lambda f: [f.seps.__setitem__(k, sep) for k in gaps]
+
+    def set_word(k, text):
+        return lambda f: f.esc.__setitem__(k, text)
+
+    for sep in _M_SEPS:
+        steps.append(("sep_all", set_all(sep)))
+        steps += [("sep_one", set_sep(k, sep)) for k in gaps]
+    for k, w in enumerate(words):
+        low = w.lower()
+        for kw in _M_KWS:
+            i = low.find(kw)
+            if i < 0:
+                continue
+            e = i + len(kw)
+            head, tail = _js_escape(w[:e]), _js_escape(w[e:])
+            steps += [("ows_after_keyword", set_word(k, head + o + tail)) for o in _M_OWS]
+            steps.append(("wild_after_keyword", set_word(k, head + ".*" + tail)))
+            steps.append(("wild_before_keyword", set_word(k, _js_escape(w[:i]) + ".*" + _js_escape(w[i:]))))
+            steps += [("keyword_split", set_word(k, _js_escape(w[:i]) + sp + tail)) for sp in _M_SPLITS.get(kw, ())]
+            break
+        if w and marker not in w and not _re.search("|".join(cr.TRIGGERS), low):
+            steps += [("word_wild", set_word(k, u)) for u in _M_WORD]
+        if marker in w:
+            steps.append(("value_mid_wild", set_word(k, _js_escape(w).replace(marker, marker[:6] + ".*" + marker[-6:]))))
+            steps.append(("value_head_wild", set_word(k, _js_escape(w).replace(marker, ".*" + marker[3:]))))
+    steps += [("alt_before", lambda f: setattr(f, "alt", "before")), ("alt_after", lambda f: setattr(f, "alt", "after")),
+              ("flags_i", lambda f: setattr(f, "flags", "(?i)")),
+              ("no_anchor", lambda f: (setattr(f, "head", ""), setattr(f, "tail", ""))),
+              ("tail_ws", lambda f: setattr(f, "tail", r"\s*$")), ("tail_wild", lambda f: setattr(f, "tail", ".*$")),
+              ("head_ws", lambda f: setattr(f, "head", r"^\s*")), ("head_wild", lambda f: setattr(f, "head", "^.*")),
+              ("head_wild_no_anchor", lambda f: setattr(f, "head", ".*"))]
+    return steps
+
+
+def _leaks(text: str, marker: str = SECRET) -> bool:
+    """値の 6 文字以上の連続した部分が残っているか（大文字小文字は区別しない）"""
+    low, m = text.lower(), marker.lower()
+    return any(m[i:i + 6] in low for i in range(len(m) - 5))
+
+
+def _mechanical(per_kind: int, combos: int, seed: int = 7):
+    """（種類ごとの件数, 種類ごとの漏れ, 漏れの例）。per_kind: 行・機種・目印ごとに種類から選ぶ数（0 は全部）"""
+    import random
+    from collections import Counter, defaultdict
+
+    rnd = random.Random(seed)
+    total, leaks, examples = Counter(), Counter(), []
+    for plat, line, _ in REDACT_CASES:
+        if SECRET not in line:
+            continue
+        for marker in _MARKERS:
+            text = line.replace(SECRET, marker)
+            for p in dict.fromkeys((plat, None, "cisco_ios" if plat != "cisco_ios" else "juniper_junos")):
+                if _leaks(redact_line(text, p), marker):
+                    continue  # 行そのものでも伏せない組（機種を取り違えた IOS-XR の 1 行の secret など）
+                steps = _form_steps(text, marker)
+                by_kind = defaultdict(list)
+                for step in steps:
+                    by_kind[step[0]].append(step)
+                plans = []
+                for group in by_kind.values():
+                    plans += [[x] for x in (rnd.sample(group, min(per_kind, len(group))) if per_kind else group)]
+                plans += [rnd.sample(steps, rnd.randint(2, min(4, len(steps)))) for _ in range(combos)]
+                for plan in plans:
+                    form = _Form(text)
+                    for _, fn in plan:
+                        fn(form)
+                    pattern = form.render()
+                    if len(pattern) > 500:
+                        continue
+                    kind = plan[0][0] if len(plan) == 1 else f"combo{len(plan)}"
+                    total[kind] += 1
+                    if _leaks(redact_pattern(pattern, p), marker):
+                        leaks[kind] += 1
+                        examples.append((p, pattern))
+    return total, leaks, examples
+
+
+def test_redact_pattern_mechanical():
+    """書き方の種類ごとの漏れが 0 件（限界として docs に書いた「キーワードそのものを .* などにした形」は書き方に含めない）"""
+    total, leaks, examples = _mechanical(per_kind=3, combos=6)
+    assert sum(total.values()) > 15000
+    assert set(total) >= {"sep_all", "sep_one", "ows_after_keyword", "wild_after_keyword", "wild_before_keyword",
+                          "keyword_split", "word_wild", "value_mid_wild", "alt_before", "flags_i", "no_anchor",
+                          "tail_ws", "head_wild", "combo2", "combo3", "combo4"}
+    assert not leaks, (dict(leaks), examples[:5])
+
+
+def test_suggestions_never_leak_and_rarely_over_redact():
+    """画面の提案（伏せた違反箇所 → .*）は値を含まず、閲覧者へ返すときに伏せすぎになるのは一部だけ"""
+    over = []
+    for plat, line, _ in REDACT_CASES:
+        masked = redact_detail(f"1行目: {line.strip()}", plat)[len("1行目: "):]
+        if REDACTED not in masked:
+            continue
+        suggestion = _suggest(masked)
+        got = redact_pattern(suggestion, plat)
+        assert not _leaks(suggestion) and not _leaks(got)
+        if got != suggestion:
+            over.append((suggestion, got))
+    # 例: ^\s*enable secret level 15 .*$ → ^\s*enable secret <伏せ字>$（level 15 も伏せる。閲覧者向けは伏せすぎの側）
+    assert len(over) <= 7, over
+
+
+def test_redact_pattern_failure_raises(monkeypatch):
+    monkeypatch.setattr(cr, "_apply", mock.Mock(side_effect=RuntimeError("boom")))
+    with pytest.raises(cr.RedactionError):
+        redact_pattern(rf"^enable secret 5 {SECRET}$", "cisco_ios")
+
+
+_SLOW_PATTERNS = ("\\" * 250, "a|" * 250, "secret " + "\\ " * 240, "^username " + ".*" * 245 + "$", "password=" * 55,
+                  "a?" * 250, "(" * 500, "[a]" * 166, "p.s" * 166, "x{3}" * 125, "s?" * 245 + "ecret", "p" + ".?" * 249,
+                  "^username " + r"\S+ " * 98 + "$", "^password=" + r"\s*" * 163, "^username " + "a.*" * 163,
+                  "^" + ". " * 249, "^" + "x\\s*" * 124 + "$", "^username " + "\\S+\\s*" * 60, "^" + "u.s.e.r." * 62,
+                  "^secret " + "(?:a)" * 98, "^enable s" + "\\w+" * 160 + "t")
+
+
+def test_redact_pattern_is_fast():
+    """500 文字以内の意地悪なパターンでも 1 件 100 ms 未満（いまは最悪で 10 ms 前後。余裕を 10 倍以上取る）。
+    長いパターン（保存の上限を超えるもの）でも例外にならない"""
+    for p in _SLOW_PATTERNS:
+        p = p[:500]
+        cr._split_trigger.cache_clear()
+        t0 = time.perf_counter()
+        redact_pattern(p, None)
+        assert time.perf_counter() - t0 < 0.1, p[:30]
+    t0 = time.perf_counter()
+    for k in range(200):
+        redact_pattern(_SLOW_PATTERNS[k % len(_SLOW_PATTERNS)][:495] + str(k), None)
+    assert time.perf_counter() - t0 < 10
+    for p in ("p.s" * 2000, "a?" * 5000, "(" * 5000, "^username " + ".*" * 3000):
+        redact_pattern(p, None)  # RecursionError などにならない
+
+
 # ---------------------------------------------------------------- 処理時間・失敗
 
 def test_large_and_adversarial_input_is_fast():
@@ -981,12 +1368,95 @@ def test_activity_csv_and_stored_records_unchanged(env, violation):
     assert SECRET in _db(stored)
 
 
+@pytest.fixture(scope="module")
+def exception_with_secret(env, violation):
+    """違反箇所から作った例外（パターンに平文のパスワードが入る）。いまの本文（…B）には一致しない値にして、違反は残す"""
+    c = env["c"]
+    pattern = rf"^enable secret 5 \$1\${SECRET}A$|^ip http server$"
+    r = c.post("/api/compliance/exceptions", params={"wait": "true"}, headers=env["operator"],
+               json={"rule_id": violation, "device_id": env["sw"], "ignore_pattern": pattern, "reason": "rd 検証"})
+    assert r.status_code == 201, r.text
+    assert r.json()["ignore_pattern"] == pattern  # 登録した本人（オペレーター）にはそのまま返す
+    yield r.json()["id"], pattern
+    c.delete(f"/api/compliance/exceptions/{r.json()['id']}", headers=env["operator"])
+
+
+@pytest.mark.parametrize("who", FULL + REDACTED_WHO)
+def test_exception_pattern_list(env, violation, exception_with_secret, who):
+    """例外の一覧のパターンは、閲覧者（閲覧者の API トークンも）には値を伏せ、オペレーター以上にはそのまま返す"""
+    xid, pattern = exception_with_secret
+    r = env["c"].get("/api/compliance/exceptions", params={"rule_id": violation}, headers=env[who])
+    assert r.status_code == 200, r.text
+    assert r.headers["cache-control"] == "no-store"
+    got = next(x for x in r.json() if x["id"] == xid)
+    if who in REDACTED_WHO:
+        assert SECRET not in r.text and r.headers["x-config-redacted"] == "true"
+        assert got["ignore_pattern"] == rf"^enable secret {REDACTED}$|^ip http server$"
+    else:
+        assert got["ignore_pattern"] == pattern and "x-config-redacted" not in r.headers
+
+
+@pytest.mark.parametrize("who", FULL + REDACTED_WHO)
+def test_results_masked_details_for_suggestions(env, violation, who):
+    """例外の提案用の masked_details: 例外を作れる利用者の違反にだけ、値を伏せた違反箇所を付ける（details は平文のまま）"""
+    res = env["c"].get("/api/compliance/results", params={"rule_id": violation, "device_id": env["sw"]},
+                       headers=env[who]).json()[0]
+    if who in ("operator", "admin"):
+        assert res["details"] == [f"2行目: enable secret 5 $1${SECRET}B"]
+        assert res["masked_details"] == [f"2行目: enable secret {REDACTED}"]
+    else:  # 閲覧だけのトークン（例外を作れない）・閲覧者（details が伏せてある）
+        assert res["masked_details"] is None
+
+
+def test_exception_expired_activity_is_redacted(env, violation):
+    """例外の期限切れのアクティビティ（detail の ignore_pattern）は、閲覧者には一覧・CSV とも伏せる。保存してある記録は変えない"""
+    from datetime import timedelta
+
+    from app.core.timeutil import utcnow
+    from app.models.compliance import ComplianceException
+    from app.services.compliance import recheck_expired_exceptions
+
+    c, sw = env["c"], env["sw"]
+    pattern = rf"^enable secret 5 \$1\${SECRET}E$"
+
+    async def add_and_expire(db):
+        db.add(ComplianceException(rule_id=violation, device_id=sw, ignore_pattern=pattern, reason="rd 期限切れ",
+                                   expires_at=utcnow() - timedelta(minutes=1), created_by="rd-op"))
+        await db.commit()
+        await recheck_expired_exceptions(db)
+    _db(add_and_expire)
+    try:
+        params = {"device_id": sw, "event": "compliance.exception_expired"}
+        for who in ("viewer", "viewer_tok", "operator"):
+            logs = c.get("/api/activity/logs", params=params, headers=env[who])
+            csv = c.get("/api/activity/logs/export", params=params, headers=env[who])
+            assert logs.status_code == 200 and csv.status_code == 200, (logs.text, csv.text)
+            detail = json.loads(logs.json()["items"][0]["detail"])
+            if who == "operator":
+                assert detail["ignore_pattern"] == pattern and SECRET in csv.text
+            else:
+                assert detail == {"rule": "rd-no-enable-secret", "ignore_pattern": rf"^enable secret {REDACTED}$"}
+                assert SECRET not in logs.text and SECRET not in csv.text and REDACTED in csv.text
+                assert logs.headers["x-config-redacted"] == "true" and csv.headers["x-config-redacted"] == "true"
+
+        async def stored(db):
+            return (await db.execute(select(ActivityLog.detail).where(
+                ActivityLog.device_id == sw, ActivityLog.event == "compliance.exception_expired"))).scalar()
+        assert SECRET in _db(stored)
+    finally:
+        async def cleanup(db):
+            await db.execute(delete(ComplianceException).where(ComplianceException.reason == "rd 期限切れ"))
+        _db(cleanup)
+
+
 def test_unreadable_activity_detail_is_hidden():
     from app.api.activity import UNREADABLE_DETAIL, _redact_detail_json
 
     cut = json.dumps({"matches": [f"2行目: enable secret 5 {SECRET}"]}, ensure_ascii=False)[:-5]
     assert _redact_detail_json(cut, "cisco_ios") == UNREADABLE_DETAIL
     assert _redact_detail_json('{"commit": "abc"}', "cisco_ios") == '{"commit": "abc"}'
+    cut = json.dumps({"rule": "r", "ignore_pattern": f"^enable secret 5 {SECRET}$"}, ensure_ascii=False)[:-5]
+    assert _redact_detail_json(cut, None) == UNREADABLE_DETAIL
 
 
 def test_me_lists_secret_permission_for_tokens(env):
@@ -998,7 +1468,7 @@ def test_me_lists_secret_permission_for_tokens(env):
     assert "config:read_secret" in roles["operator"] and "config:read_secret" not in roles["viewer"]
 
 
-def test_failure_returns_no_content(env, violation, monkeypatch):
+def test_failure_returns_no_content(env, violation, exception_with_secret, monkeypatch):
     """伏せる処理が失敗したら、本文を返さずに 500（閲覧者）。オペレーターは伏せないので影響しない"""
     monkeypatch.setattr(cr, "_apply", mock.Mock(side_effect=RuntimeError("boom")))
     c, sw = env["c"], env["sw"]
@@ -1012,6 +1482,7 @@ def test_failure_returns_no_content(env, violation, monkeypatch):
         _search(env, "viewer", "hostname", "history"),
         _search(env, "viewer", "hostname", export=True),
         c.get("/api/compliance/results", params={"rule_id": violation}, headers=env["viewer"]),
+        c.get("/api/compliance/exceptions", params={"rule_id": violation}, headers=env["viewer"]),
         c.get("/api/activity/logs", params={"device_id": sw}, headers=env["viewer"]),
         c.get("/api/activity/logs/export", params={"device_id": sw}, headers=env["viewer"]),
     ]

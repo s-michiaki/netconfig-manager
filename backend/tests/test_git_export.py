@@ -160,6 +160,12 @@ def test_helpers(tmp_path):
         assert "Zq" not in out and "ss-" not in out, out
         assert "'https://***@git.example.test/a.git/'" in out and "HTTPS://***@h2.example.test/b?x=1" in out
         assert "http://***@h3.example.test and ops@example.com\n" in out
+    # @ と一緒に ? # " ' <> を含む生のパスワードも、最後の @ までを伏せる（大文字のスキームも。エラー文の中でも）
+    for pw in ("p@ss?Zq1", "p@ss#Zq1", 'p@ss"Zq1', "p@ss'Zq1", "p@ss<Zq1>", "p@s?s#Zq1\"x"):
+        for scheme in ("https", "HTTPS"):
+            line = f"fatal: unable to access '{scheme}://u1:{pw}@git.example.test/a.git/': 403 ops@example.com"
+            for out in (git_export.mask_url(line), git_export.mask_error(line)):
+                assert out == f"fatal: unable to access '{scheme}://***@git.example.test/a.git/': 403 ops@example.com", out
     # パスの無い URL のクエリの @ でホスト名を消さない（以前の規則と同じ。大文字のスキームは以前の規則の対象外）
     assert git_export.mask_url("HTTP://h.example.test?q=a@b") == "HTTP://h.example.test?q=a@b"
     assert git_export.mask_url("https://h.example.test?q=a@b") == "https://***@b"

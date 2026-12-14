@@ -26,16 +26,34 @@ describe("コンプライアンス: 例外の正規表現", () => {
     expect(new RegExp(`^${escapeRe("a.c")}$`).test("abc")).toBe(false);
   });
 
-  it("patternFromDetail: 「N行目: 本文」から、その行だけに一致する ^…$ を作る", () => {
+  it("patternFromDetail: 「N行目: 本文」から、その行だけ（字下げは問わない）に一致する ^\\s*…$ を作る", () => {
     const r = rule({ scope: "config" });
-    expect(patternFromDetail(r, "4行目: ip http server")).toBe("^ip http server$");
-    expect(patternFromDetail(r, "10行目: interface Gi0/2 (a.b)")).toBe("^interface Gi0/2 \\(a\\.b\\)$");
+    expect(patternFromDetail(r, "4行目: ip http server")).toBe("^\\s*ip http server$");
+    expect(patternFromDetail(r, "10行目: interface Gi0/2 (a.b)")).toBe("^\\s*interface Gi0/2 \\(a\\.b\\)$");
+    // 違反箇所は strip() した行。字下げした元の行にも一致する
+    const p = patternFromDetail(r, "3行目: password 7 <伏せ字>") as string;
+    expect(new RegExp(p).test(" password 7 abc")).toBe(true);
+    expect(new RegExp(p).test("password 7 abc")).toBe(true);
+    expect(new RegExp(p).test(" no password 7 abc")).toBe(false);
   });
 
   it("patternFromDetail: セクションのルールでは「（一致する行がありません）」と「 → …」の説明を除く", () => {
     const r = rule({ scope: "section" });
-    expect(patternFromDetail(r, "10行目: interface Gi0/2（一致する行がありません）")).toBe("^interface Gi0/2$");
-    expect(patternFromDetail(r, "10行目: interface Gi0/2 → 期待: shutdown")).toBe("^interface Gi0/2$");
+    expect(patternFromDetail(r, "10行目: interface Gi0/2（一致する行がありません）")).toBe("^\\s*interface Gi0/2$");
+    expect(patternFromDetail(r, "10行目: interface Gi0/2 → 期待: shutdown")).toBe("^\\s*interface Gi0/2$");
+  });
+
+  it("patternFromDetail: サーバーが伏せた値（<伏せ字>）は .* にし、平文の値をパターンに残さない", () => {
+    const r = rule({ scope: "config" });
+    const p = patternFromDetail(r, "2行目: username user01 privilege 15 secret <伏せ字>");
+    expect(p).toBe("^\\s*username user01 privilege 15 secret .*$");
+    expect(new RegExp(p as string).test("username user01 privilege 15 secret 9 $9$abc")).toBe(true);
+    expect(patternFromDetail(r, "3行目: add name=user01 password=<伏せ字> group=full"))
+      .toBe("^\\s*add name=user01 password=.* group=full$");
+    expect(patternFromDetail(r, "4行目:   <伏せ字（長い行のため行ごと伏せました）>")).toBeNull(); // すべての行に一致してしまう
+    // セクションのルール: 見出しの伏せ字も .* にする
+    expect(patternFromDetail(rule({ scope: "section" }), "5行目: username user01 password <伏せ字> → 期待: x"))
+      .toBe("^\\s*username user01 password .*$");
   });
 
 });

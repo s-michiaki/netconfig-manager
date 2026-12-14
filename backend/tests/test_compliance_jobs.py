@@ -808,3 +808,31 @@ def test_wait_for_waits_briefly_for_result_after_idle(ctx, made):
         loop.call_later(0.3, fut.set_result, {"checked": 7})
         return await jobs.wait_for("t-late", [r["id"]], 5)  # ルールは idle（終わっている）
     assert asyncio.run(scenario()) == {"checked": 7}
+
+
+def test_wait_result_is_none_when_part_of_the_job_was_lost(ctx, monkeypatch):
+    """?wait=true: まとまりの 1 つでも予約を見失った（_Lost）ら、件数の一部だけを返さず None（応答は finished=false・
+    件数 null。続きはルールの check の状態で分かる）。全部終われば件数を返す"""
+    calls = []
+
+    async def fake_run_checks(db, device_ids=None, rule_ids=None, actor=None, progress=None):
+        calls.append(actor)
+        if actor == "lost":
+            raise jobs._Lost
+        return {"devices": 3, "rules": len(rule_ids), "checked": 3, "new_violations": 1, "resolved": 0}
+    monkeypatch.setattr(svc, "run_checks", fake_run_checks)
+
+    async def go(claimed):
+        token = f"tok-{uid()}"
+        loop = asyncio.get_running_loop()
+        fut = jobs._waiters.setdefault(token, loop.create_future())
+        try:
+            await jobs._execute(AsyncSessionLocal, token, utcnow(), claimed)
+            return fut.result() if fut.done() else "unset"
+        finally:
+            jobs._waiters.pop(token, None)
+
+    ok = asyncio.run(go([(str(uuid.uuid4()), None, "a"), (str(uuid.uuid4()), None, "b")]))
+    assert ok["checked"] == 6 and ok["new_violations"] == 2 and ok["error"] is None
+    partial = asyncio.run(go([(str(uuid.uuid4()), None, "a"), (str(uuid.uuid4()), None, "lost")]))
+    assert partial is None and calls[-2:] == ["a", "lost"]

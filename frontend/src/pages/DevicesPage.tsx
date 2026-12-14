@@ -14,7 +14,9 @@ import type { CredentialProfile } from "./CredentialProfilesPage";
 import HelpLink from "../components/HelpLink";
 
 import DeviceCard, { type CollectActive, type CollectLast, type Device } from "../components/DeviceCard";
-import { allocateRender, buildSections, filterDevices, mergeStatus, PAGE_SIZE, UNGROUPED } from "../devicesView";
+import {
+  allocateRender, BULK_LIMIT_MESSAGE, buildSections, filterDevices, MAX_BULK_DEVICES, mergeStatus, PAGE_SIZE, selectedOutside, UNGROUPED,
+} from "../devicesView";
 
 // ---- 収集の状態（GET /devices/collect-status）
 interface CollectStatus { active: Record<string, CollectActive>; last: Record<string, CollectLast>; available: boolean; }
@@ -596,6 +598,7 @@ export default function DevicesPage() {
   const [tagFilter, setTagFilter] = useState<string[]>([]); // 選んだタグ（すべてを持つ機器だけ＝AND）
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [groupsFailed, setGroupsFailed] = useState(false); // グループの一覧を取得できなかった（機器は表示する）
   const [moveTo, setMoveTo] = useState("");
 
   useEffect(() => writePref("devices:view", view), [view]);
@@ -604,7 +607,8 @@ export default function DevicesPage() {
 
   const load = useCallback(() => {
     api.get<Device[]>("/devices/").then((r) => setDevices(r.data)).catch((e) => setError(errorMessage(e)));
-    api.get<DeviceGroup[]>("/device-groups/").then((r) => setGroups(r.data)).catch(() => undefined);
+    api.get<DeviceGroup[]>("/device-groups/").then((r) => { setGroups(r.data); setGroupsFailed(false); })
+      .catch(() => setGroupsFailed(true)); // 機器の一覧とは別に読む（グループの失敗で機器まで消さない）
   }, []);
   useEffect(() => {
     load();
@@ -728,7 +732,7 @@ export default function DevicesPage() {
   const tagsOf = useCallback((id: string) => tagsById.get(id) ?? [], [tagsById]);
 
   const moveSelected = async () => {
-    if (!selected.size) return;
+    if (!selected.size || selected.size > MAX_BULK_DEVICES) return;
     setError("");
     try {
       const target = moveTo === UNGROUPED ? null : moveTo;
@@ -761,22 +765,29 @@ export default function DevicesPage() {
   const colorOf = useMemo(() => new Map(groups.map((g) => [g.id, g.color])), [groups]);
   // 検索の入力欄は遅らせず、全体の絞り込みだけを後回しにする（打つたびに全台を絞り込み直して固まらないように）
   const deferredQuery = useDeferredValue(query);
+  // グループの一覧を取得できていないときは、グループでの絞り込みを使わない（保存してあった絞り込みで機器が 0 台にならないように）
+  const effectiveGroupFilter = groupsFailed && groupFilter !== UNGROUPED ? "" : groupFilter;
   const narrowed = !!deferredQuery.trim() || tagFilter.length > 0;
   const visible = useMemo(
-    () => filterDevices(devices, { groupFilter, tagFilter, query: deferredQuery }),
-    [devices, groupFilter, tagFilter, deferredQuery],
+    () => filterDevices(devices, { groupFilter: effectiveGroupFilter, tagFilter, query: deferredQuery }),
+    [devices, effectiveGroupFilter, tagFilter, deferredQuery],
   );
   const ungroupedCount = useMemo(() => devices.filter((d) => !d.group_id).length, [devices]);
 
   // グループ別の表示: グループ → 未分類 の順。絞り込み中は該当するものだけ（1 回なでて振り分ける）
   const sections = useMemo(
-    () => buildSections(groups, visible, groupFilter, narrowed),
-    [groups, visible, groupFilter, narrowed],
+    () => buildSections(groups, visible, effectiveGroupFilter, narrowed, groupsFailed),
+    [groups, visible, effectiveGroupFilter, narrowed, groupsFailed],
   );
+
+  // 選択のうち、いまの絞り込みの外にある機器（見えないまま実行してしまわないよう、件数を出して外せるようにする）
+  const outsideIds = useMemo(() => selectedOutside(selected, visible), [selected, visible]);
+  const selectedIds = useMemo(() => [...selected], [selected]); // TagBulkBar に渡す配列は、選択が変わらない間は同じものにする
+  const overLimit = selected.size > MAX_BULK_DEVICES;
 
   // ---- 段階表示: 描くカードを先頭から PAGE_SIZE 台までにし、下までスクロールしたら続きを足す。
   // 絞り込み・選択・一括操作は visible（絞り込みの結果の全体）が対象で、描く台数には左右されない
-  const resetKey = `${view}|${groupFilter}|${tagFilter.join("\n")}|${deferredQuery.trim().toLowerCase()}`;
+  const resetKey = `${view}|${effectiveGroupFilter}|${tagFilter.join("\n")}|${deferredQuery.trim().toLowerCase()}`;
   const [renderLimit, setRenderLimit] = useState({ key: resetKey, limit: PAGE_SIZE });
   const limit = renderLimit.key === resetKey ? renderLimit.limit : PAGE_SIZE; // 絞り込みの条件が変わったら先頭に戻す
   const plan = useMemo(
@@ -855,6 +866,12 @@ export default function DevicesPage() {
 
       <div className="page-body">
         {error && <p className="form-error">{error}</p>}
+        {groupsFailed && (
+          <p className="form-error" role="status" data-testid="groups-failed">
+            グループの一覧を取得できませんでした。機器は表示していますが、グループ別の表示は「未分類」にまとめています。{" "}
+            <button className="link-btn" onClick={load}>再取得</button>
+          </p>
+        )}
         {message && <p style={{ fontSize: 12, color: "var(--color-success)", marginBottom: 12 }}>{message}</p>}
 
         <div className="dev-toolbar">
@@ -862,7 +879,7 @@ export default function DevicesPage() {
             <button role="tab" aria-selected={view === "group"} className={`seg-tab${view === "group" ? " active" : ""}`} onClick={() => setView("group")}>グループ別</button>
             <button role="tab" aria-selected={view === "list"} className={`seg-tab${view === "list" ? " active" : ""}`} onClick={() => setView("list")}>一覧</button>
           </div>
-          <select className="dev-filter" value={groupFilter} onChange={(e) => setGroupFilter(e.target.value)} aria-label="グループで絞り込み">
+          <select className="dev-filter" value={effectiveGroupFilter} onChange={(e) => setGroupFilter(e.target.value)} aria-label="グループで絞り込み">
             <option value="">すべてのグループ</option>
             {groups.map((g) => <option key={g.id} value={g.id}>{g.name}（{g.device_count}）</option>)}
             <option value={UNGROUPED}>未分類（{ungroupedCount}）</option>
@@ -915,6 +932,19 @@ export default function DevicesPage() {
         {selecting && (
           <div className="dev-selectbar">
             <span>{selected.size}台を選択中</span>
+            {outsideIds.length > 0 && (
+              <>
+                <span className="form-error" role="status" data-testid="selected-outside">
+                  （うち {outsideIds.length} 台はいまの絞り込みの外）
+                </span>
+                <button className="link-btn" onClick={() => {
+                  const out = new Set(outsideIds);
+                  setSelected((s) => new Set([...s].filter((id) => !out.has(id))));
+                }}>
+                  絞り込みの外の選択を外す
+                </button>
+              </>
+            )}
             <button className="link-btn" onClick={() => setSelected(new Set(visible.map((d) => d.id)))}>
               {visible.length > plan.rendered ? `絞り込みの結果をすべて選択（${visible.length}台）` : "表示中をすべて選択"}
             </button>
@@ -926,10 +956,10 @@ export default function DevicesPage() {
                   {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
                   <option value={UNGROUPED}>未分類に戻す</option>
                 </select>
-                <button className="btn btn-primary" onClick={moveSelected} disabled={!selected.size || !moveTo}>移動</button>
+                <button className="btn btn-primary" onClick={moveSelected} disabled={!selected.size || !moveTo || overLimit}>移動</button>
               </>
             )}
-            <TagBulkBar deviceIds={[...selected]} tagsOf={tagsOf}
+            <TagBulkBar deviceIds={selectedIds} tagsOf={tagsOf} disabledReason={overLimit ? BULK_LIMIT_MESSAGE : undefined}
               onDone={(m) => { setMessage(m); setSelected(new Set()); setSelecting(false); load(); }} />
           </div>
         )}

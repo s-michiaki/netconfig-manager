@@ -154,3 +154,56 @@ describe("デバイス管理: 段階表示（1000 台）", () => {
     expect(screen.queryByRole("button", { name: /さらに表示/ })).toBeNull();
   });
 });
+
+describe("デバイス管理: 一括操作の上限・絞り込みの外の選択・グループ取得の失敗", () => {
+  const startSelect = () => fireEvent.click(screen.getByRole("button", { name: "選択してグループ・タグを変更" }));
+
+  it("1000 台までは実行できる。1001 台を選ぶと移動・タグのボタンを無効にして理由を出す", async () => {
+    const many = makeDevices(1001);
+    apiGet.mockImplementation(async (url: string) => {
+      if (url === "/devices/") return { data: many };
+      if (url === "/device-groups/") return { data: GROUPS };
+      if (url === "/devices/collect-status") return { data: { active: {}, last: {}, available: true } };
+      if (url === "/maintenance-windows/active") return { data: { windows: [] } };
+      return { data: [] };
+    });
+    await open("list");
+    startSelect();
+    fireEvent.change(screen.getByLabelText("移動先のグループ"), { target: { value: "g1" } });
+    fireEvent.click(screen.getByRole("button", { name: /すべて選択/ }));
+    expect(screen.getByText("1001台を選択中")).toBeTruthy();
+    expect(screen.getAllByText("一度に操作できるのは 1000 台までです。絞り込んで分けてください").length).toBeGreaterThan(0);
+    expect((screen.getByRole("button", { name: "移動" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "解除" }));
+    expect(screen.queryByText("一度に操作できるのは 1000 台までです。絞り込んで分けてください")).toBeNull();
+  });
+
+  it("絞り込みを変えて選択が見えなくなったら「うち n 台はいまの絞り込みの外」を出し、外せる", async () => {
+    await open("list");
+    startSelect();
+    fireEvent.click(screen.getByRole("button", { name: /すべて選択/ }));
+    expect(screen.queryByTestId("selected-outside")).toBeNull();
+    fireEvent.change(screen.getByLabelText("名前・IP・モデル・S/N・設置場所・担当"), { target: { value: "sw-0001" } });
+    await waitFor(() => expect(screen.getByTestId("selected-outside").textContent).toContain("うち 999 台はいまの絞り込みの外"));
+    expect(screen.getByText("1000台を選択中")).toBeTruthy(); // 黙って対象を減らさない
+    fireEvent.click(screen.getByRole("button", { name: "絞り込みの外の選択を外す" }));
+    expect(screen.getByText("1台を選択中")).toBeTruthy();
+    expect(screen.queryByTestId("selected-outside")).toBeNull();
+  });
+
+  it("グループの一覧を取得できなくても機器は出し、失敗を知らせる（保存済みのグループ絞り込みがあっても 0 台にならない）", async () => {
+    localStorage.setItem("devices:group", JSON.stringify("g1"));
+    apiGet.mockImplementation(async (url: string) => {
+      if (url === "/devices/") return { data: devices };
+      if (url === "/device-groups/") throw new Error("boom");
+      if (url === "/devices/collect-status") return { data: { active: {}, last: {}, available: true } };
+      if (url === "/maintenance-windows/active") return { data: { windows: [] } };
+      return { data: [] };
+    });
+    await open("group");
+    expect(screen.getByTestId("groups-failed").textContent).toContain("グループの一覧を取得できませんでした");
+    expect(screen.getByText("1000 / 1000台")).toBeTruthy();
+    expect(sectionCounts()).toEqual([200]); // 「未分類」にまとめて表示
+    localStorage.removeItem("devices:group");
+  });
+});

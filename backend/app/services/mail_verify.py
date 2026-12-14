@@ -29,7 +29,7 @@ import urllib.parse
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,8 +44,15 @@ from app.services import mail
 logger = logging.getLogger(__name__)
 
 TOKEN_TTL = timedelta(hours=24)
-ADDRESS_INTERVAL = timedelta(minutes=10)  # 同じアドレスへ（利用者を問わず）10 分に 1 通
-ADDRESS_PER_DAY = 3  # 同じアドレスへ（利用者を問わず）24 時間に 3 通
+# 確認のメールの回数の枠は「利用者 × アドレス」と「アドレス全体」の 2 段にする。
+# 利用者 × アドレスだけで数えると 1 人が何人分も送れず、アドレス全体だけで数えると、閲覧者が同僚のアドレスを登録して
+# 再送を繰り返すだけで、本人がそのアドレスを最長 24 時間確かめられなくなる（12/14 のレビュー）
+ADDRESS_INTERVAL = timedelta(minutes=10)  # 1 人の利用者から同じアドレスへ 10 分に 1 通
+ADDRESS_PER_DAY = 3  # 1 人の利用者から同じアドレスへ 24 時間に 3 通
+# アドレス全体（利用者を問わず）。1 人が自分の枠（24 時間に 3 通）を使い切っても、本人の 3 通が残る 10 通にする。
+# 他人のアドレスへの大量送信を防ぐ上限としても残す（1 つのアドレスへは、何人で送っても 24 時間に 10 通・2 分に 1 通まで）
+ADDRESS_TOTAL_PER_DAY = 10
+ADDRESS_TOTAL_INTERVAL = timedelta(minutes=2)
 USER_PER_HOUR = 5  # 1 人の利用者が 1 時間に送らせられる数
 GLOBAL_PER_HOUR = 30  # システム全体で 1 時間に送る数
 MAX_FAILED = 5  # 誤ったトークンの回数（これでその利用者の確認待ちのトークンを無効にする）
@@ -71,16 +78,31 @@ def is_admin(user: User) -> bool:
     return Perm.USER_ADMIN in permissions_for(user.role)
 
 
-def limit_key(addr: str) -> str:
-    """回数・間隔の制限を数えるときのアドレス（ローカル部の `+` から後ろを除く。victim+1@・victim+2@ で制限を外させない）。
+GMAIL_DOMAINS = ("gmail.com", "googlemail.com")  # ローカル部のドットを無視して配送するドメイン（同じ受信箱に届く）
 
-    確認済みかどうかの判定は完全一致（norm）のままで、これは使わない
+
+def limit_key(addr: str) -> str:
+    """回数・間隔の制限を数えるときのアドレス（同じ受信箱に届く書き方の違いで、制限を外させない）。
+
+    受け取るのは mail.check_address を通ったあとの値（ASCII の形だけ。全角・末尾のドットは手前で弾かれる）。
+    - 前後の空白を除き、casefold（大文字小文字）でそろえる。NFKC（全角を半角に）・末尾のドットの除去は、check_address を
+      通らない呼び出しが将来できたときのための念のための処理で、いまの経路では効かない
+    - すべてのドメインで、ローカル部の `+` から後ろを除く（victim+1@・victim+2@ は victim@ と同じ）
+    - gmail.com・googlemail.com は、ローカル部のドットも除き、ドメインを gmail.com にそろえる
+      （a.b@gmail.com・ab@googlemail.com は ab@gmail.com と同じ。ほかのドメインのドットは別のアドレスのまま。
+      会社のメールでは first.last@ と firstlast@ が別人のことがあるため）
+    多めに同じとみなしても制限が厳しくなるだけで、外す方向には働かない。確認済みかどうかの判定は完全一致（norm）のままで、
+    これは使わない
     """
-    a = norm(addr)
+    a = unicodedata.normalize("NFKC", addr).strip().casefold()
     local, at, domain = a.rpartition("@")
     if not at:
         return a
-    return f"{local.split('+', 1)[0]}@{domain}"
+    domain = domain.rstrip(".")
+    local = local.split("+", 1)[0]
+    if domain in GMAIL_DOMAINS:
+        local, domain = local.replace(".", ""), GMAIL_DOMAINS[0]
+    return f"{local}@{domain}"
 
 
 def _hash(token: str) -> str:
@@ -240,22 +262,76 @@ async def status_list(db: AsyncSession, user_id: str, emails: list[str]) -> list
     return out
 
 
+async def approve_by_admin(db: AsyncSession, target: User, addr: str) -> tuple[str, bool]:
+    """管理者が、ほかの利用者の通知の宛先を確認済みにする（commit は呼び出し側）。
+    戻り値は（確認済みにしたアドレス（norm）, もともと確認済みだったか。そのときは何も変えない）
+
+    本人がそのアドレスを確かめられないとき（確認のメールが届かない・制限で送れない など）の逃げ道。宛先に登録されていない
+    アドレスは LookupError。確認の行が無ければ（MAIL_VERIFY_RECIPIENTS=false の間に登録した）作る。確認待ちのトークンは
+    使えなくする。verified_via は "admin_ok"（管理者が自分で登録した "admin" と区別する）
+    """
+    a = norm(addr)
+    # 宛先の確かめから確認の行の書き込みまでの間に、本人の保存（PUT /me）で宛先が変わらないよう、通知設定の行をロックする
+    # （PostgreSQL の SELECT … FOR UPDATE。本人の保存はこの行を書き換えるので待ち合わせになる。SQLite は書き込みが
+    # もともと直列なので、FOR UPDATE は付かない）
+    s = (await db.execute(select(NotificationSetting).where(
+        NotificationSetting.owner_type == "user", NotificationSetting.owner_id == target.id)
+        .with_for_update())).scalar_one_or_none()
+    if s is None or a not in {norm(x) for x in s.emails}:
+        raise LookupError(a)
+
+    async def _row() -> MailAddressVerification | None:
+        return (await db.execute(select(MailAddressVerification).where(
+            MailAddressVerification.user_id == target.id, MailAddressVerification.address == a)
+            .with_for_update())).scalar_one_or_none()
+    row = await _row()
+    if row is not None and row.status == "verified":
+        return a, True
+    now = utcnow()
+    if row is None:
+        row = MailAddressVerification(user_id=target.id, address=a, status="pending", created_at=now,
+                                      send_count=0, failed_attempts=0)
+        try:
+            async with db.begin_nested():
+                db.add(row)
+                await db.flush()
+        except IntegrityError:
+            # 同時に同じ行が作られた（本人の保存・ほかの管理者の操作）。500 にせず、先に入った行を使う
+            row = await _row()
+            if row is None:
+                raise
+            if row.status == "verified":
+                return a, True
+    row.status, row.verified_via, row.verified_at = "verified", "admin_ok", now
+    row.token_hash = row.expires_at = row.last_error = None
+    row.failed_attempts = 0
+    await db.flush()
+    return a, False
+
+
 # ---------------------------------------------------------------- 確認のメール
 
 
 async def _limit(db: AsyncSession, user_id: str, addr: str, now: datetime) -> int:
-    """送ってよければ 0、制限中なら待つ秒数。addr は limit_key の値（記録の address も同じ形）"""
+    """送ってよければ 0、制限中なら待つ秒数。addr は limit_key の値（記録の address も同じ形）
+
+    数えるのは送信の記録（MailVerifySend。送れなかった回も含む）。枠は 利用者 × アドレス（10 分に 1 通・24 時間に 3 通）、
+    アドレス全体（2 分に 1 通・24 時間に 10 通）、利用者（1 時間に 5 通）、全体（1 時間に 30 通）
+    """
     global _global_warned_at
     waits = []
-    q = select(func.max(MailVerifySend.sent_at)).where(MailVerifySend.address == addr)
-    last = (await db.execute(q)).scalar()
-    if last and now - last < ADDRESS_INTERVAL:
-        waits.append(ADDRESS_INTERVAL - (now - last))
-    day = (await db.execute(select(MailVerifySend.sent_at).where(
+
+    def _rate(times: list[datetime], interval: timedelta, per_day: int) -> None:
+        if times and now - times[-1] < interval:
+            waits.append(interval - (now - times[-1]))
+        if len(times) >= per_day:
+            waits.append(times[-per_day] + timedelta(days=1) - now)
+
+    day = (await db.execute(select(MailVerifySend.user_id, MailVerifySend.sent_at).where(
         MailVerifySend.address == addr, MailVerifySend.sent_at > now - timedelta(days=1))
-        .order_by(MailVerifySend.sent_at))).scalars().all()
-    if len(day) >= ADDRESS_PER_DAY:
-        waits.append(day[-ADDRESS_PER_DAY] + timedelta(days=1) - now)
+        .order_by(MailVerifySend.sent_at))).all()
+    _rate([t for u, t in day if u == user_id], ADDRESS_INTERVAL, ADDRESS_PER_DAY)
+    _rate([t for _, t in day], ADDRESS_TOTAL_INTERVAL, ADDRESS_TOTAL_PER_DAY)
     hour = now - timedelta(hours=1)
     mine = (await db.execute(select(MailVerifySend.sent_at).where(
         MailVerifySend.user_id == user_id, MailVerifySend.sent_at > hour).order_by(MailVerifySend.sent_at))).scalars().all()

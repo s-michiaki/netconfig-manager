@@ -237,7 +237,7 @@ test("選んだ機器にタグをまとめて付ける・外す。上限を超�
     await bar.getByLabel("選んだ機器からタグを外す").fill(`${PREFIX}old`);
     await bar.getByLabel("選んだ機器からタグを外す").press("Enter");
     await bar.getByRole("button", { name: "外す", exact: true }).click();
-    await expect(page.getByText(`1台にタグ「${PREFIX}old」を外しました`)).toBeVisible();
+    await expect(page.getByText(`1台からタグ「${PREFIX}old」を外しました`)).toBeVisible();
     await expect(cards.filter({ hasText: `${PREFIX}a` }).locator(".tag-chip", { hasText: `${PREFIX}old` })).toHaveCount(0);
     await expect(cards.filter({ hasText: `${PREFIX}b` }).locator(".tag-chip", { hasText: `${PREFIX}old` })).toBeVisible();
   } finally {

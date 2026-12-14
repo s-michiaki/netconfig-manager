@@ -6,10 +6,14 @@
 - 同一視の鍵（name_key）: NFKC(name).casefold()（全角と半角・大文字と小文字を同じタグとみなす。表示は最初の表記）。
   NFKC で文字が増えることがある（U+FDFA は 18 文字）ので、鍵も 30 文字まで。超えるタグ・鍵に使えない文字が
   出るタグ（U+037E が ; になるなど）はエラー
-- 1 台 10 個まで・全体 200 種類まで（1 回の入力の個数は 50 個まで。api/devices.py のスキーマ）
+- 1 台 10 個まで・全体 200 種類まで（1 回の入力の個数は 50 個まで。api/devices.py のスキーマ）。全体の種類は
+  **機器に付いているタグだけ**を数える（設定からの参照だけで残っているタグは数えない。閲覧者も自分の通知設定の対象に
+  タグを選べるので、参照だけで上限を埋めて、管理者がタグを足せなくする、をさせない。12/14 のレビュー）
 - どの機器にも付いていないタグは、保存のたびに消す。ただし、メンテナンス時間帯・スケジュール・通知設定の対象として
-  参照されているタグは消さない（消すと設定が黙って「対象なし」になるため。参照が無くなったときに消える）。タグの名前の変更・統合（rename_tag）、複数の機器への付け外し
-  （bulk_change_tags）、一覧の絞り込み（match_tags）もこのファイルに置く
+  参照されているタグは消さない（消すと設定が黙って「対象なし」になるため。参照が無くなったときに消える）。
+  設定からの参照は ID で持ち、存在するタグだけを選べる（check_tag_ids。設定の側からタグを新しく作ることはない）。
+  参照だけで残っているタグは、管理者が「タグの管理」で参照元を見て消せる（delete_unattached_tag。参照している設定から外れる）。
+  タグの名前の変更・統合（rename_tag）、複数の機器への付け外し（bulk_change_tags）、一覧の絞り込み（match_tags）もこのファイルに置く
 - 同時に同じ新しいタグを作っても一意制約で 500 にならないよう、INSERT ... ON CONFLICT DO NOTHING で作って引き直す。
   PostgreSQL では、タグを書く操作をアドバイザリロックで直列にする（「付いていないタグを消す」と
   「既存のタグを付ける」が行き違って外部キー違反になるのを防ぐ）
@@ -101,9 +105,20 @@ class TagLimitError(ValueError):
 
 
 def _limit_message(limit: int) -> str:
-    return (f"タグの種類が上限（{limit} 種類）を超えます。使っていないタグを機器から外してください。"
-            "設定（メンテナンス時間帯・スケジュール・通知設定）から参照されているタグも数えます。"
-            "「タグの管理」で確かめてください")
+    return (f"タグの種類が上限（{limit} 種類）を超えます。使っていないタグを機器から外してください"
+            "（機器に付いているタグの種類を数えます。「タグの管理」で確かめられます）")
+
+
+async def attached_count(db: AsyncSession) -> int:
+    """全体の上限に数えるタグの種類（どれかの機器に付いているタグの数）"""
+    return (await db.execute(select(func.count(func.distinct(DeviceTag.tag_id))))).scalar_one()
+
+
+async def _attached_ids(db: AsyncSession, tag_ids: set[str]) -> set[str]:
+    """tag_ids のうち、どれかの機器に付いているもの"""
+    if not tag_ids:
+        return set()
+    return set((await db.execute(select(DeviceTag.tag_id).where(DeviceTag.tag_id.in_(list(tag_ids))).distinct())).scalars())
 
 
 async def set_device_tags(db: AsyncSession, device_id: str, names: list[str], max_total: int | None = None) -> None:
@@ -123,10 +138,11 @@ async def set_device_tags(db: AsyncSession, device_id: str, names: list[str], ma
                                                  DeviceTag.tag_id.in_(current - wanted)))
         await prune_unused(db)  # 外した結果、どこにも付いていないタグを先に消してから、上限を数える
     missing = [k for k in keys if k not in existing]
+    # 種類が増える = まだ無いタグ（missing）と、あるが機器に付いていないタグ（設定からの参照だけで残っているもの）
+    unattached = (wanted - current) - await _attached_ids(db, wanted - current)
+    if (missing or unattached) and await attached_count(db) + len(missing) + len(unattached) > limit:
+        raise TagLimitError(_limit_message(limit))
     if missing:
-        total = (await db.execute(select(func.count()).select_from(Tag))).scalar_one()
-        if total + len(missing) > limit:
-            raise TagLimitError(_limit_message(limit))
         ins = pg_insert if _is_postgres(db) else sqlite_insert
         # 同時に同じタグを作る要求があっても一意制約の違反にならないよう、衝突したら何もせず、引き直す
         await db.execute(ins(Tag).values([{"id": str(uuid.uuid4()), "name": keys[k], "name_key": k} for k in missing])
@@ -355,6 +371,8 @@ async def bulk_change_tags(db: AsyncSession, device_ids: list[str], add: list[st
                                 f"（上限を超える機器が {len(over)} 台あります）", over)
     existing = await _find(db, list(add_keys))
     new_keys = [k for k in add_keys if k not in existing]
+    # 種類が増える操作か（まだ無いタグ、または機器に付いていないタグを付ける）。増えるときだけ全体の上限を検査する
+    grows = bool(new_keys) or bool({t.id for t in existing.values()} - await _attached_ids(db, {t.id for t in existing.values()}))
     if new_keys:
         ins = pg_insert if _is_postgres(db) else sqlite_insert
         await db.execute(ins(Tag).values([{"id": str(uuid.uuid4()), "name": add_keys[k], "name_key": k}
@@ -376,10 +394,9 @@ async def bulk_change_tags(db: AsyncSession, device_ids: list[str], add: list[st
         await db.execute(delete(DeviceTag).where(tuple_(DeviceTag.device_id, DeviceTag.tag_id).in_(pairs[i:i + 400])))
     await db.flush()
     await prune_unused(db)
-    if new_keys:  # 種類が増える操作のときだけ全体の上限を検査する（外すだけなら、既に超えていても通す）
-        total = (await db.execute(select(func.count()).select_from(Tag))).scalar_one()
-        if total > limit:
-            raise TagLimitError(_limit_message(limit))
+    # 種類が増える操作のときだけ全体の上限を検査する（外すだけなら、既に超えていても通す）
+    if grows and await attached_count(db) > limit:
+        raise TagLimitError(_limit_message(limit))
     return {"devices": len(ids), "changed": changed, "removed": [tag_names[k] for k in sorted(removed_keys)],
             "device_names": [devices[i].name for i in ids]}
 
@@ -428,3 +445,41 @@ async def rename_tag(db: AsyncSession, tag_id: str, new_name: str) -> dict:
     count = (await db.execute(select(func.count()).select_from(DeviceTag).where(DeviceTag.tag_id == keep.id))).scalar_one()
     return {"id": keep.id, "name": keep.name, "merged": other is not None, "device_count": count,
             "from": old_name, "moved": moved, "settings_moved": settings_moved}
+
+
+# ---------------------------------------------------------------- 設定からの参照だけで残っているタグ（管理者）
+
+REF_KINDS = (("maintenance", MaintenanceWindowTag), ("schedule", ScheduleTag), ("notification", NotificationSettingTag))
+
+
+class TagInUse(ValueError):
+    """機器に付いているタグは消せない（機器から外すと自動で消える）"""
+
+
+async def unattached_tags(db: AsyncSession) -> list[dict]:
+    """どの機器にも付いていないが、設定から参照されているタグと、参照元の種類ごとの件数（名前の順）。
+    [{"id", "name", "refs": {"maintenance": n, "schedule": n, "notification": n}}]"""
+    def _count(model):
+        return select(func.count()).select_from(model).where(model.tag_id == Tag.id).correlate(Tag).scalar_subquery()
+    q = select(Tag.id, Tag.name, *[_count(m) for _, m in REF_KINDS]).where(
+        ~exists().where(DeviceTag.tag_id == Tag.id)).order_by(Tag.name_key)
+    return [{"id": row[0], "name": row[1], "refs": {k: n for (k, _), n in zip(REF_KINDS, row[2:], strict=True)}}
+            for row in (await db.execute(q)).all()]
+
+
+async def delete_unattached_tag(db: AsyncSession, tag_id: str) -> dict:
+    """設定からの参照だけで残っているタグを消す（参照している設定の対象から外す）。呼ぶ前に lock_tag_writes を取る。
+    無ければ TagNotFound、機器に付いていれば TagInUse。返り値: {"name", "refs": {種類: 外した設定の数}}"""
+    tag = (await db.execute(select(Tag).where(Tag.id == tag_id))).scalar_one_or_none()
+    if tag is None:
+        raise TagNotFound(tag_id)
+    if (await db.execute(select(DeviceTag.tag_id).where(DeviceTag.tag_id == tag_id).limit(1))).first():
+        raise TagInUse(tag.name)
+    refs = {}
+    for kind, model in REF_KINDS:
+        refs[kind] = (await db.execute(delete(model).where(model.tag_id == tag_id))).rowcount or 0
+    await db.flush()
+    name = tag.name
+    await db.delete(tag)
+    await db.flush()
+    return {"name": name, "refs": refs}

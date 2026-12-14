@@ -11,7 +11,8 @@
   --stdin のときだけ標準入力から読む（端末なら 2 回入力）。アプリのパスワードの決まり（app/api/auth.py の NewPassword）を通す
 - 次のログインでパスワードの変更を求める（must_change_password）。既存のログイン（JWT）は token_version を上げて無効にし、
   API トークンは失効させる（app/api/users.py の管理者によるパスワードのリセット・2 段階認証の解除と同じ）
-- 監査ログ（user.password_reset_cli など）を、変更と同じトランザクションで残す。書けなければ変更もしない
+- 監査ログ（user.password_reset_cli など）を、変更と同じトランザクションで残す。書けなければ変更もしない。
+  --unlock（Redis の制限を外すだけ）は、監査ログを先にコミットしてから外し、外せなければ失敗の 1 行を足す
 - 実行の前に確認する（--yes で省略）。標準入力が端末でなく --yes も無いときは何もせずに止まる
 - Web からは呼べない（API にはつながっていない）。動きを変える環境変数は無い（DB・Redis の接続先はアプリと同じ設定）。
   サーバーの root（podman exec できる人）はもともと DB も暗号鍵も触れるので、権限の境界は変わらない（docs/security.md）
@@ -54,6 +55,16 @@ OK, CANCELLED, INVALID, UNREACHABLE = 0, 1, 2, 3
 ACTOR = "サーバー上のコマンド"
 ACTION_RESET = "user.password_reset_cli"
 ACTION_UNLOCK = "user.login_unlock_cli"
+
+
+async def _audit_unlock_failed(engine: AsyncEngine, uid: str, uname: str, detail: dict) -> None:
+    """--unlock で、先に監査ログを残したあとに Redis の制限を外せなかったときの 1 行（失敗）。書けなくても止めない"""
+    try:
+        async with AsyncSession(engine) as db, db.begin():
+            db.add(make_log(ACTION_UNLOCK, username=ACTOR, target_type="user", target_id=uid, target_name=uname,
+                            detail={**detail, "step": "解除に失敗"}, success=False))
+    except Exception as e:  # noqa: BLE001 - 解除の失敗はすでに表示した。記録の失敗も表示だけ
+        print(f"⚠ 解除に失敗したことを監査ログに残せませんでした（{type(e).__name__}）")
 CONNECT_TIMEOUT_SEC = 5
 PASSWORD_BYTES = 18  # 乱数のパスワード（token_urlsafe で 24 文字）
 
@@ -286,14 +297,9 @@ async def reset(engine: AsyncEngine, args: argparse.Namespace) -> int:
             return INVALID
         if unlock_only:
             action = ACTION_UNLOCK
-            # 解除できてから監査に残す（解除に失敗したら、監査ログも書かずに止める）
-            try:
-                unlocked = await unlock_user(uname)
-            except (RedisError, OSError) as e:
-                print(f"❌ Redis に届かないため、ログインの制限を外せません（{type(e).__name__}）。何も変えていません"
-                      "（Redis が止まっている間は、アプリは制限せずにログインを通します）")
-                return UNREACHABLE
-            detail["unlocked"] = unlocked
+            # 監査ログを先にコミットしてから、Redis の制限を外す（外したあとに DB のコミットが失敗すると、監査ログの無い解除が
+            # 残るため）。解除に失敗したら、その旨をもう 1 行残す（下）
+            detail["step"] = "解除の前の記録"
         else:
             action = ACTION_RESET
             user.hashed_password = hash_password(password)
@@ -317,7 +323,14 @@ async def reset(engine: AsyncEngine, args: argparse.Namespace) -> int:
                         detail=detail))
 
     if unlock_only:
-        print(f"✅ ログインの制限を外しました（{detail['unlocked']} か所の接続元の分）")
+        try:
+            unlocked = await unlock_user(uname)
+        except (RedisError, OSError) as e:
+            print(f"❌ Redis に届かないため、ログインの制限を外せません（{type(e).__name__}）"
+                  "（Redis が止まっている間は、アプリは制限せずにログインを通します）")
+            await _audit_unlock_failed(engine, uid, uname, {**os_actor(), "error": type(e).__name__})
+            return UNREACHABLE
+        print(f"✅ ログインの制限を外しました（{unlocked} か所の接続元の分）")
         return OK
     # ここからはコミットのあと（Redis の制限・通知は、失敗しても変更は戻さない）
     unlocked = None

@@ -63,10 +63,13 @@ describe("buildSplitRows: 左右に並べた差分の組み立て", () => {
     expect(last.right.no).toBe(50);
   });
 
-  it("\\ No newline at end of file は区切りの行にして、対にしている塊を先に出し切る", () => {
+  it("両側とも末尾に改行が無い置き換えは 1 行の対のままで、注記は塊のあとに側つきの区切りの行で出す", () => {
     const rows = buildSplitRows("@@ -1,1 +1,1 @@\n-end\n\\ No newline at end of file\n+end\n\\ No newline at end of file\n");
-    expect(rows.map((r) => r.type)).toEqual(["meta", "line", "meta", "line", "meta"]);
-    expect(rows[2]).toEqual({ type: "meta", text: "\\ No newline at end of file" });
+    expect(rows.map((r) => r.type)).toEqual(["meta", "line", "meta", "meta"]);
+    expect(rows.slice(2)).toEqual([
+      { type: "meta", text: "\\ No newline at end of file（A・古い側）" },
+      { type: "meta", text: "\\ No newline at end of file（B・新しい側）" },
+    ]);
   });
 
   it("伏せ字の行もそのまま出し、追加・削除の印を残す", () => {
@@ -90,5 +93,24 @@ describe("buildSplitRows: 左右に並べた差分の組み立て", () => {
   it("compare の差分の見出し（diff 行）の後は、次の @@ まで見出しとして扱う", () => {
     const rows = buildSplitRows("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n");
     expect(rows.map((r) => r.type)).toEqual(["meta", "meta", "meta", "meta", "line"]);
+  });
+
+  it("削除と追加の間に注記があっても対応は崩れず、注記は塊が終わった直後に出る", () => {
+    const rows = buildSplitRows("@@ -1,2 +1,2 @@\n ctx\n-end old\n\\ No newline at end of file\n+end new\n+extra\n tail\n");
+    expect(rows.map((r) => r.type)).toEqual(["meta", "line", "line", "line", "meta", "line"]);
+    const [, , pair, rest] = rows;
+    if (pair.type !== "line" || rest.type !== "line") throw new Error("line ではない");
+    expect([pair.left.text, pair.right.text]).toEqual(["end old", "end new"]);
+    expect([rest.left.kind, rest.right.text]).toEqual(["empty", "extra"]);
+    expect(rows[4]).toEqual({ type: "meta", text: "\\ No newline at end of file（A・古い側）" });
+  });
+
+  it("変わらない行の注記は、その行の直後の区切りの行（追加側の注記は B と分かる）", () => {
+    const ctx = buildSplitRows("@@ -1 +1 @@\n same\n\\ No newline at end of file\n");
+    expect(ctx.map((r) => r.type)).toEqual(["meta", "line", "meta"]);
+    expect(ctx[2]).toEqual({ type: "meta", text: "\\ No newline at end of file" });
+    const add = buildSplitRows("@@ -1 +1,2 @@\n a\n+b\n\\ No newline at end of file\n");
+    expect(add.map((r) => r.type)).toEqual(["meta", "line", "line", "meta"]);
+    expect(add[3]).toEqual({ type: "meta", text: "\\ No newline at end of file（B・新しい側）" });
   });
 });

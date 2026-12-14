@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { allocateRender, buildSections, filterDevices, mergeStatus, PAGE_SIZE, UNGROUPED } from "../devicesView";
+import { allocateRender, buildSections, filterDevices, mergeStatus, PAGE_SIZE, selectedOutside, UNGROUPED } from "../devicesView";
 
 const dev = (id: string, group: string | null, extra: Partial<Parameters<typeof filterDevices>[0][number]> = {}) => ({
   id, name: id, hostname: `192.0.2.${id.length}`, description: null, model: null, serial_number: null, os_version: null,
@@ -118,5 +118,24 @@ describe("mergeStatus: 収集の状態の使い回し", () => {
     expect(Object.keys(mergeStatus(p, st({})).active)).toEqual([]);
     expect(Object.keys(mergeStatus(p, st({ a: { state: "queued", seconds: 0 }, c: { state: "queued", seconds: 0 } })).active)).toEqual(["a", "c"]);
     expect(mergeStatus(p, { ...p, available: false }).available).toBe(false);
+  });
+});
+
+describe("selectedOutside: 選択のうち、いまの絞り込みの外の機器", () => {
+  it("見えている機器は含めず、見えていない選択だけを返す", () => {
+    expect(selectedOutside(new Set(["a", "b", "z"]), [{ id: "a" }, { id: "b" }, { id: "c" }])).toEqual(["z"]);
+    expect(selectedOutside(new Set(), [{ id: "a" }])).toEqual([]);
+    expect(selectedOutside(new Set(["a"]), [])).toEqual(["a"]);
+  });
+});
+
+describe("buildSections: 一覧に無いグループの機器", () => {
+  it("既定では出さない（削除済みのグループの機器など）", () => {
+    expect(buildSections([], [{ group_id: "gone" }], "", false).flatMap((x) => x.devices)).toEqual([]);
+  });
+
+  it("グループの一覧を取得できなかったとき（orphansToUngrouped）は、機器は未分類に入れて消さない", () => {
+    const s = buildSections([], [{ group_id: "gone" }, { group_id: null }], "", false, true);
+    expect(s.map((x) => [x.key, x.devices.length])).toEqual([[UNGROUPED, 2]]);
   });
 });

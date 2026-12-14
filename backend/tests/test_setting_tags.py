@@ -651,7 +651,7 @@ def test_deleting_settings_removes_rows_and_orphan_tags(env):
 
 
 def test_referenced_only_tag_is_listed_counted_and_mergeable(env):
-    """機器 0 台で設定だけが参照しているタグも一覧に出る（設定の参照の数つき）。上限に数え、文言で分かる。統合できる"""
+    """機器 0 台で設定だけが参照しているタグも一覧に出る（設定の参照の数つき）。上限には数えない。統合できる"""
     c, admin, (_, _, d3) = env["c"], env["admin"], env["devs"]
     env["mk_window"](scope="tags", tag_ids=[env["stg_id"]])
     env["mk_schedule"](target="tags", tag_ids=[env["stg_id"]])
@@ -675,13 +675,12 @@ def test_referenced_only_tag_is_listed_counted_and_mergeable(env):
     finally:
         assert c.delete(f"/api/auth/tokens/{tok.json()['id']}", headers=admin).status_code == 204
 
-    # 上限に数える（いまの種類の数を上限にして、新しいタグを付けようとすると断られ、文言に設定のことが出る）
-    from app.models.device import Tag
+    # 上限には数えない（12/14 のレビュー。機器に付いているタグの種類だけを数える）。いま付いている種類の数を上限にすると、
+    # 新しいタグは断られ、文言は機器に付いているタグを数えることを示す
     from app.services import device_tags
 
     async def over(db):
-        from sqlalchemy import func, select
-        total = (await db.execute(select(func.count()).select_from(Tag))).scalar_one()
+        total = await device_tags.attached_count(db)
         try:
             await device_tags.set_device_tags(db, d3["id"], [f"st-{env['t']}-新しいタグ"], max_total=total)
         except device_tags.TagLimitError as e:
@@ -689,7 +688,7 @@ def test_referenced_only_tag_is_listed_counted_and_mergeable(env):
         finally:
             await db.rollback()
     msg = run(over)
-    assert msg and "設定（メンテナンス時間帯・スケジュール・通知設定）から参照されているタグも数えます" in msg
+    assert msg and "機器に付いているタグの種類を数えます" in msg
 
     # 機器 0 台のタグを、別のタグへ統合できる（参照は付け替わる）
     r = c.patch(f"/api/devices/tags/{env['stg_id']}", json={"name": env["prod"]}, headers=admin)
@@ -712,3 +711,118 @@ def test_notification_all_devices_drops_tags(env):
     # all_devices のときに送ったタグも使わない（存在しない ID でも 422 にしない）
     r = c.put("/api/notifications/me", json={**base, "all_devices": True, "tag_ids": [str(uuid.uuid4())]}, headers=vh)
     assert r.status_code == 200 and r.json()["tag_ids"] == []
+
+
+# ---------------------------------------------------------------- 12/14 のレビュー: 上限の数え方・参照だけのタグの削除
+
+
+def test_limit_counts_only_tags_attached_to_devices(env):
+    """全体の上限は機器に付いているタグだけを数える。参照だけのタグを付け直すのは「増える」側に数える"""
+    from app.services import device_tags
+    c, (d1, _, d3) = env["c"], env["devs"]
+    _, vh = env["mk_user"]("viewer")
+    # 閲覧者の通知設定が「検証」を参照したまま、機器から外す → 参照だけのタグ
+    assert c.put("/api/notifications/me", json={
+        "mode": "custom", "discord_webhook": HOOK.format(974, env["t"]), "all_devices": False,
+        "tag_ids": [env["stg_id"]], "on_change": True}, headers=vh).status_code == 200
+    env["set_tags"](d3, [])
+    assert env["stg_id"] in tag_ids_in_db()
+
+    async def attached(db):
+        return await device_tags.attached_count(db)
+    n = run(attached)
+
+    # 上限ちょうど（いま付いている種類 = n）でも、参照だけのタグは数えないので 1 つ足せる（以前は数えて弾いていた）
+    assert run_set(d3["id"], [f"st-{env['t']}-新規"], n + 1)
+    assert not run_set(d3["id"], [f"st-{env['t']}-新規1", f"st-{env['t']}-新規2"], n + 1)
+    # 参照だけのタグを機器に付け直すのは、種類が増える（上限に当たる）
+    assert not run_set(d3["id"], [env["stg"]], n)
+    assert run_set(d3["id"], [env["stg"]], n + 1)
+    # 既に付いているタグを付けるだけなら増えない
+    assert run_set(d3["id"], [env["prod"]], n)
+    # まとめての付け外しも同じ数え方
+    assert run_bulk([d1["id"]], [env["stg"]], n) is False
+    assert run_bulk([d1["id"]], [env["stg"]], n + 1) is True
+
+
+def run_set(device_id, names, limit) -> bool:
+    from app.services import device_tags
+
+    async def go(db):
+        await device_tags.lock_tag_writes(db)
+        try:
+            await device_tags.set_device_tags(db, device_id, names, max_total=limit)
+            return True
+        except device_tags.TagLimitError:
+            return False
+        finally:
+            await db.rollback()  # 試すだけ（保存しない）
+    return run(go)
+
+
+def run_bulk(device_ids, add, limit) -> bool:
+    from app.services import device_tags
+
+    async def go(db):
+        await device_tags.lock_tag_writes(db)
+        try:
+            await device_tags.bulk_change_tags(db, device_ids, add, [], max_total=limit)
+            return True
+        except device_tags.TagLimitError:
+            return False
+        finally:
+            await db.rollback()
+    return run(go)
+
+
+def test_settings_cannot_reference_missing_tags(env):
+    """通知設定（閲覧者も作れる）・時間帯・スケジュールは、存在するタグだけを指定できる（タグを新しく作らない）"""
+    c, admin = env["c"], env["admin"]
+    _, vh = env["mk_user"]("viewer")
+    before = tag_ids_in_db()
+    bogus = str(uuid.uuid4())
+    r = c.put("/api/notifications/me", json={"mode": "custom", "discord_webhook": HOOK.format(975, env["t"]),
+                                             "all_devices": False, "tag_ids": [bogus], "on_change": True}, headers=vh)
+    assert r.status_code == 422
+    r = c.post("/api/maintenance-windows/", json={"name": f"st-{uid()}", "scope": "tags", "kind": "once",
+                                                  "tag_ids": [bogus], **window(-60, 60)}, headers=admin)
+    assert r.status_code == 422
+    r = c.post("/api/schedules/", json={"name": f"st-{uid()}", "cron_expression": "13 3 * * *", "target": "tags",
+                                        "tag_ids": [bogus]}, headers=admin)
+    assert r.status_code == 422
+    assert tag_ids_in_db() == before
+
+
+def test_admin_deletes_tag_only_referenced_by_settings(env):
+    """どの機器にも付いていないが設定が参照しているタグを、管理者が参照元を見て消せる（設定からは外れる。監査ログに残る）"""
+    c, admin, (d1, _, d3) = env["c"], env["admin"], env["devs"]
+    _, oph = env["mk_user"]("operator")
+    w = env["mk_window"](scope="tags", tag_ids=[env["stg_id"], env["prod_id"]])
+    s = env["mk_schedule"](target="tags", tag_ids=[env["stg_id"]])
+    assert c.put("/api/notifications/me", json={
+        "mode": "custom", "discord_webhook": HOOK.format(976, env["t"]), "all_devices": False,
+        "tag_ids": [env["stg_id"]], "on_change": True}, headers=oph).status_code == 200
+    # 機器に付いている間は一覧に出ず、消せない（409）
+    assert env["stg_id"] not in [x["id"] for x in c.get("/api/tags/unattached", headers=admin).json()]
+    assert c.delete(f"/api/tags/{env['stg_id']}", headers=admin).status_code == 409
+    env["set_tags"](d3, [])
+    rows = {x["id"]: x for x in c.get("/api/tags/unattached", headers=admin).json()}
+    assert rows[env["stg_id"]] == {"id": env["stg_id"], "name": env["stg"],
+                                   "refs": {"maintenance": 1, "schedule": 1, "notification": 1}}
+    # 管理者以外は見られない・消せない（タグの名前の変更ができるオペレーターも）
+    for h in (oph,):
+        assert c.get("/api/tags/unattached", headers=h).status_code == 403
+        assert c.delete(f"/api/tags/{env['stg_id']}", headers=h).status_code == 403
+    r = c.delete(f"/api/tags/{env['stg_id']}", headers=admin)
+    assert r.status_code == 200 and r.json()["refs"] == {"maintenance": 1, "schedule": 1, "notification": 1}
+    assert env["stg_id"] not in tag_ids_in_db()
+    assert c.delete(f"/api/tags/{env['stg_id']}", headers=admin).status_code == 404
+    # 参照していた設定からは外れる（ほかの対象はそのまま）
+    wins = {x["id"]: x for x in c.get("/api/maintenance-windows/", headers=admin).json()}
+    assert wins[w["id"]]["tag_ids"] == [env["prod_id"]]
+    assert next(x for x in c.get("/api/schedules/", headers=admin).json() if x["id"] == s["id"])["tag_ids"] == []
+    assert c.get("/api/notifications/me", headers=oph).json()["tag_ids"] == []
+    logs = c.get("/api/audit/logs", params={"action": "device.tag_delete"}, headers=admin).json()["items"]
+    assert any(x["target_id"] == env["stg_id"] and x["target_name"] == env["stg"] for x in logs)
+    assert d1  # 機器のタグは変わらない
+    assert env["prod"] in next(x for x in c.get("/api/devices/", headers=admin).json() if x["id"] == d1["id"])["tags"]

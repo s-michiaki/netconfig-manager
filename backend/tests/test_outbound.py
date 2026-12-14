@@ -226,6 +226,10 @@ def test_scrub_hides_url_credentials_and_header(monkeypatch):
     for line, secret in MASTER_MASKED:
         out = outbound.scrub(f"x {line} y")
         assert secret not in out and "***@" in out, (line, out)
+    # @ と一緒に ? # " ' <> を含むパスワード（生のまま）も、最後の @ までを伏せる（以前は ? などの後ろが残った）
+    for pw in ("p@ss?Zq1", "p@ss#Zq1", 'p@ss"Zq1', "p@ss'Zq1", "p@ss<Zq1>", "p@s?s#Zq1\"x"):
+        out = outbound.scrub(f"x http://u1:{pw}@h.example.test:3128/ y ops@example.com")
+        assert out == "x http://***@h.example.test:3128/ y ops@example.com", (pw, out)
     # パスの無い URL のクエリの @ は、以前の規則と同じ結果のまま
     assert outbound.scrub("x HTTP://h.example.test?q=a@b y") == "x HTTP://***@b y"
     assert outbound.scrub("x https://h.example.test#a@b y") == "x https://***@b y"
@@ -560,10 +564,12 @@ def test_scrub_url_userinfo_is_linear_and_same_as_regex(monkeypatch):
         outbound.scrub(text)
     assert time.monotonic() - t < 5  # 正規表現のままでは 20 秒以上かかった
     first = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]*@")
-    last = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s\"'<>?#]*@")
+    last = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)(?:[^/\s@]*+@[^/\s]*|[^/\s\"'<>?#]*)@")
     samples = ["x http://u:p@h y", "_http://u@h", "1http://u@h", "-http://u@h", ".a+b://u@h", "\u212ahttp://u@h",
                "\u0661http://u@h", "a://b://u@h", "a:///u@h", "x ://u@h", "http://a@b?c@d#e@f", "HTTP://u'x\"@h@i",
-               "ftp://u:p@h/x@y https://a@b@c", "s3://@h", "http://u:p\u3000x@h", "é.http://u@h", "a-b-://u@h"]
+               "ftp://u:p@h/x@y https://a@b@c", "s3://@h", "http://u:p\u3000x@h", "é.http://u@h", "a-b-://u@h",
+               "http://u:p@s?s@h y", "http://u:p@s#s@h", 'http://u:p@s"s@h', "http://u:p@s'<s>@h", "HTTP://h?q=a@b",
+               "http://h#a@b?c"]
     for text in samples:
         assert outbound._mask_url_userinfo(text, outbound._URL_USERINFO_FIRST_AT) == first.sub(r"\1***@", text), text
         assert outbound._mask_url_userinfo(text, outbound._URL_USERINFO_LAST_AT) == last.sub(r"\1***@", text), text

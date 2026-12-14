@@ -141,6 +141,8 @@ def test_使っている機器の一覧_ページ分けと上限(ctx):
     assert {x["id"] for x in first["items"] + second["items"]} == set(ids)
     assert c.get(url, params={"limit": 501}, headers=ctx["viewer"]).status_code == 422
     assert c.get(url, params={"limit": 0}, headers=ctx["viewer"]).status_code == 422
+    assert c.get(url, params={"offset": 100_001}, headers=ctx["viewer"]).status_code == 422
+    assert c.get(url, params={"offset": 100_000}, headers=ctx["viewer"]).status_code == 200
     assert c.get(url, params={"offset": -1}, headers=ctx["viewer"]).status_code == 422
     assert c.get("/api/credential-profiles/none/devices", headers=ctx["viewer"]).status_code == 404
 

@@ -330,7 +330,7 @@ function EmailVerifyPanel({ items, sending, onChanged }: {
         <>
           <button className="btn btn-sm" style={{ marginTop: 6 }} onClick={() => { setMsg(""); setError(""); onChanged().catch((e) => setError(errorMessage(e))); }}>再読み込み</button>
           <p className="ntf-muted" style={{ marginTop: 6 }}>
-            確認待ちのアドレスには、確認のメール以外（通知・テスト通知・定期レポート）を送りません。届いたメールのリンクを開くか、メールの確認コードを入力してください（期限は 24 時間。続けて再送できるのは 10 分おき・1 日 3 回まで）
+            確認待ちのアドレスには、確認のメール以外（通知・テスト通知・定期レポート）を送りません。届いたメールのリンクを開くか、メールの確認コードを入力してください（期限は 24 時間。続けて再送できるのは 10 分おき・1 日 3 回まで）。確認のメールが届かないときは、管理者に「ユーザー管理 → 通知の宛先」で確認済みにしてもらえます
           </p>
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
             <input value={code} onChange={(e) => setCode(e.target.value)} placeholder="確認コード（XXXX-XXXX-…）" aria-label="確認コード"

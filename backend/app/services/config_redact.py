@@ -20,6 +20,8 @@
 """
 import re
 from dataclasses import dataclass
+from functools import lru_cache
+from itertools import pairwise
 
 from app.services.config_service import PLATFORMS
 
@@ -149,6 +151,9 @@ RULES: tuple[Rule, ...] = (
           "config account 利用者名 encrypt … / create account 種類 利用者名 encrypt …（D-Link。実機未確認）"),
     _rest("wlc", rf"{_LEAD}config{_S}mgmtuser{_S}(?:add|password){_S}\S++{_S}",
           "config mgmtuser add / password 利用者名 …（Cisco WLC）"),
+    # Dell OS10 の OS の利用者（linuxadmin など。root 相当）。語が OS10 に固有なので、機種を絞らずに当てる
+    _rest("system_user", rf"{_LEAD}system-user{_S}{_NAME}{_S}(?:[^\n]*?[ \t])??password{_S}",
+          "system-user 利用者名 password …（Dell OS10 の linuxadmin など）"),
     # ---------------------------------------------------------------- 行の中の値（値だけ伏せ、後ろは残す）
     _value("keyword", rf"((?<![\w-])(?:encrypted-password|plain-text-password|plaintext-password|phash|"
                       rf"expert-password-hash|password-hash){_S})({_VAL})",
@@ -231,6 +236,32 @@ def _apply(line: str, rules: tuple[Rule, ...]) -> str:
         if m:
             return m.group(1) + REDACTED
     return line
+
+
+# ---------------------------------------------------------------- username のブロックの下の secret（文脈つき）
+# 行頭の secret は IOS-XR だけの規則（Junos の RADIUS の secret は伏せない仕様）だが、IOS-XR の機器を別の機種
+# （cisco_ios など）で登録していると、username のブロックの下の「 secret 10 $6$…」が伏せられない。
+# そこで、前後の行が分かる経路（本文・本文で作った差分・行ごとの差分のハンクの中）では、
+# 字下げしない「username 利用者名」の行のあとに続く、字下げした「secret …」の行を、機種に関係なく伏せる
+# （コンプライアンスの「見出し → 行」は行を strip() してあるので、redact_detail が全体に当てる username の規則で伏せる）。
+# 字下げしない行（「!」など）が来たらブロックは終わり。1 行だけの入力（redact_line）では文脈が無いので当てない
+_SECRET_RULES = tuple(r for r in RULES if r.name == "secret")  # 規則の組（_split の控えに使い回す）
+_USERNAME_HEAD = re.compile(r"username[ \t]++\S", _I)
+_INDENTED_SECRET = re.compile(r"[ \t]++secret[ \t]++\S", _I)
+
+
+def _next_user_block(line: str, in_block: bool) -> bool:
+    """この行のあと、username のブロックの中か（空の行はそのまま。字下げした行は続き。字下げしない行で決まる）"""
+    if not line.strip() or line[0] in " \t":
+        return in_block
+    return _USERNAME_HEAD.match(line) is not None
+
+
+def _user_block_secret(line: str, done: str, in_block: bool) -> str:
+    """username のブロックの中の、字下げした secret の行を伏せる（done はほかの規則で伏せたあとの行）"""
+    if in_block and _INDENTED_SECRET.match(line) and len(done) <= MAX_LINE_LENGTH:
+        return _apply(done, _SECRET_RULES)
+    return done
 
 
 _NO_MIKROTIK: dict[str | None, tuple[Rule, ...]] = {}
@@ -358,6 +389,7 @@ def _redact_bodies(bodies: list[str], platform: str | None,
     line_ctx: str | None = None  # 折り返した行の、最初の行の文脈
     cont_redact = False  # 前の行を伏せて、その行が「\\」で続く
     cont_raw = False  # 前の行が「\\」で続く（伏せたかどうかに関係なく）
+    in_user = False  # username のブロックの中（_user_block_secret）
     for body in bodies:
         if cont_redact:
             done, cont_redact = _whole(body)
@@ -376,6 +408,8 @@ def _redact_bodies(bodies: list[str], platform: str | None,
         done = memo.get(key)
         if done is None:
             done = memo[key] = _redact_in(body, platform, line_ctx)
+        done = _user_block_secret(body, done, in_user)  # 前の行で決まるので memo に入れない
+        in_user = _next_user_block(body, in_user)
         cont_redact = _continued(body, done)
         cont_raw = body.rstrip().endswith("\\")
         out.append(done)
@@ -422,6 +456,7 @@ def redact_diff(diff_text: str, platform: str | None, new_platform: str | None =
         out: list[str] = []
         in_hunk = False
         cont_old = cont_new = False  # 元（- と空白）・先（+ と空白）の側で、前の行の続きを伏せる途中か
+        user_old = user_new = False  # 元・先の側で、username のブロックの中か（ハンクの先頭では分からないので False）
         for raw in diff_text.splitlines(keepends=True):
             body = raw.rstrip("\r\n")
             eol = raw[len(body):]
@@ -430,7 +465,7 @@ def redact_diff(diff_text: str, platform: str | None, new_platform: str | None =
             if m:
                 in_hunk = True
                 out.append(m.group(1) + eol)  # 後ろの文脈の行は捨てる（git の版・設定・切り詰めに左右されないように）
-                cont_old = cont_new = False
+                cont_old = cont_new = user_old = user_new = False
             elif in_hunk and mark in ("-", "+", " "):  # ハンクの中の「---」「+++」で始まる行も本文の行
                 content = body[1:]
                 follow = (cont_old if mark == "-" else cont_new if mark == "+" else cont_old or cont_new)
@@ -438,7 +473,13 @@ def redact_diff(diff_text: str, platform: str | None, new_platform: str | None =
                     done, more = _whole(content)
                 else:
                     done = redact_line(content, platform) if mark == "-" else plus(content) if mark == "+" else both(content)
+                    in_user = user_old if mark == "-" else user_new if mark == "+" else user_old or user_new
+                    done = _user_block_secret(content, done, in_user)
                     more = _continued(content, done)
+                if mark in ("-", " "):
+                    user_old = _next_user_block(content, user_old)
+                if mark in ("+", " "):
+                    user_new = _next_user_block(content, user_new)
                 if mark in ("-", " "):
                     cont_old = more
                 if mark in ("+", " "):
@@ -560,16 +601,464 @@ def redact_diff_texts(diff_text: str, old_text: str | None, new_text: str | None
 
 
 _DETAIL_PREFIX = re.compile(r"^((?:除外: )?\d++行目: )")
+_DETAIL_SEP = " → "
+
+
+def _ends_redacted(original: str, done: str) -> bool:
+    """伏せた結果が伏せ字で終わる（値から行末まで伏せた・値が区切りの手前で終わった）か"""
+    return done != original and (done.endswith(REDACTED) or done.endswith(REDACTED_LONG_LINE))
 
 
 def redact_detail(detail: str, platform: str | None) -> str:
-    """コンプライアンスの違反箇所（「12行目: 行の内容」「12行目: 見出し → 行」）を伏せる"""
+    """コンプライアンスの違反箇所（「12行目: 行の内容」「12行目: 見出し → 行」）を伏せる
+
+    「 → 」で分けた各部分を伏せるだけだと、パスワードそのものに「 → 」を含むとき、後ろの部分が残る。そこで:
+    - 前から順に伏せ、ある部分が伏せ字で終わったら（値が区切りの先へ続くかもしれないので）、そのあとの部分は捨てる
+    - 分けた結果をつないだ全体にも、もう一度規則を当てる（区切りをまたいで一致する規則のため。
+      「username 利用者名 → secret 10 …」（行は strip() してある）も、全体に当てた username の規則で伏せる）
+    """
     try:
         m = _DETAIL_PREFIX.match(detail)
         if not m:  # 「例外（機器単位）: …」「ほか 3 行」など。念のため行として伏せる
             return redact_line(detail, platform)
-        rest = detail[m.end():]
-        parts = rest.split(" → ")
-        return m.group(1) + " → ".join(redact_line(p, platform) for p in parts)
+        parts = detail[m.end():].split(_DETAIL_SEP)
+        out: list[str] = []
+        for part in parts:
+            done = redact_line(part, platform)
+            out.append(done)
+            if _ends_redacted(part, done):
+                break
+        return m.group(1) + redact_line(_DETAIL_SEP.join(out), platform)
+    except Exception as e:  # noqa: BLE001
+        raise RedactionError(str(e)) from e
+
+
+# ---------------------------------------------------------------- コンプライアンスの例外のパターン（正規表現）
+# 違反箇所から作った例外は、その行が「^行$」の正規表現（記号は \ でエスケープ）として保存される。
+# 閲覧者に返すときは、パターンを「行」に戻して規則を当て、伏せた範囲に当たる部分だけを伏せ字にする。
+# 行に戻せる書き方だけを読む（文字・\ でエスケープした記号・両端の ^ $・空白の \s+ など・どこにでも一致する .* など）。
+# それ以外の書き方（( ) [ ] | の入れ子・\b など）を含み、規則のキーワードを含むものは、パターン全体を伏せる（安全側）
+
+_P_QUANT = re.compile(r"(?:[*+?]|\{\d*+(?:,\d*+)?\})[?+]?")  # 量指定子（最短一致の ?・所有的な + も）
+_P_OPTIONAL = re.compile(r"[*?]|\{0*+(?:,|\})|\{,")  # 0 回でもよい量指定子
+_P_WILD = "\x00"  # 行に戻すときの「どこにでも一致する部分」（空白以外の 1 文字として規則に当てる）
+_P_META = frozenset("*+?{}()[]|^$")
+_P_CLASS = re.compile(r"\[\^?\]?(?:\\.|[^\]\\])*+\]")
+_P_SPACE_CLASSES = frozenset(("[ ]", "[\\s]", "[ \\t]", "[\\t ]"))  # 空白だけの文字クラス
+_P_NONSPACE_CLASSES = frozenset(("[^ ]", "[^\\s]", "[^ \\t]", "[^\\t ]"))  # 空白以外の文字クラス
+_P_FLAGS = re.compile(r"\(\?[aiLmsux]++\)")  # 先頭の (?i) など（行の内容は変えない）
+
+
+def _space_kind(quant: str) -> str:
+    r"""空白の書き方の種類: ws（1 つ以上）/ ows（0 個でもよい: \s* \s? 「 *」\s{0,3} など）"""
+    return "ows" if quant and _P_OPTIONAL.match(quant) else "ws"
+
+
+def _pattern_tokens(pattern: str) -> list[tuple[str, str, str]] | None:
+    r"""パターンを（元の書き方, 行での文字, 種類）に分ける。種類: lit（文字）/ ws（空白）/ ows（0 個でもよい空白）/
+    wild（どこにでも一致する部分）/ word（前後を空白などで区切った \S+ \w+ [^ ]+。語 1 つぶん）/ anchor（^ $）。
+    行に戻せない書き方を含むときは None"""
+    out: list[tuple[str, str, str]] = []
+    i, n = 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch in "\n\r":
+            return None
+        if (ch == "^" and i == 0) or (ch == "$" and i == n - 1):
+            out.append((ch, "", "anchor"))
+            i += 1
+            continue
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            nx = pattern[i + 1]
+            j = i + 2
+            q = _P_QUANT.match(pattern, j)
+            quant = q.group(0) if q else ""
+            if nx.isascii() and nx.isalnum():  # \s \S \d \w など
+                if nx in "st":
+                    kind, char = _space_kind(quant), " "
+                elif nx in "SdDwW":
+                    kind, char = "wild", _P_WILD
+                else:
+                    return None
+                out.append((pattern[i:j + len(quant)], char, kind))
+                i = j + len(quant)
+                continue
+            if nx in "\n\r":
+                return None
+            if q:  # エスケープした記号に量指定子（「\ +」は空白とみなす）
+                if nx not in " \t":
+                    return None
+                out.append((pattern[i:q.end()], " ", _space_kind(quant)))
+                i = q.end()
+                continue
+            out.append((pattern[i:j], nx, "lit"))
+            i = j
+            continue
+        if ch == "[":
+            m = _P_CLASS.match(pattern, i)
+            if not m or (m.group(0) not in _P_SPACE_CLASSES and m.group(0) not in _P_NONSPACE_CLASSES):
+                return None
+            q = _P_QUANT.match(pattern, m.end())
+            quant = q.group(0) if q else ""
+            space = m.group(0) in _P_SPACE_CLASSES
+            out.append((pattern[i:m.end() + len(quant)], " " if space else _P_WILD,
+                        _space_kind(quant) if space else "wild"))
+            i = m.end() + len(quant)
+            continue
+        if ch == ".":
+            q = _P_QUANT.match(pattern, i + 1)
+            j = q.end() if q else i + 1
+            out.append((pattern[i:j], _P_WILD, "wild"))
+            i = j
+            continue
+        if ch in _P_META:
+            return None
+        q = _P_QUANT.match(pattern, i + 1)
+        if q:  # 文字に量指定子（「 +」は空白とみなす）
+            if ch not in " \t":
+                return None
+            out.append((pattern[i:q.end()], " ", _space_kind(q.group(0))))
+            i = q.end()
+            continue
+        out.append((ch, ch, "lit"))
+        i += 1
+    # 続いたどこにでも一致する部分（.*.*・.*\S+ など）は 1 つにまとめる（行に戻す数を減らし、時間がかからないように）
+    merged: list[tuple[str, str, str]] = []
+    for tok in out:
+        if tok[2] == "wild" and merged and merged[-1][2] == "wild":
+            merged[-1] = (merged[-1][0] + tok[0], _P_WILD, "wild")
+        else:
+            merged.append(tok)
+    # 語 1 つぶんのワイルドカード（\S+ \w+ [^ ]+ で、前が空白・行頭・「=」、後ろが空白・行末）
+    for k, (text, char, kind) in enumerate(merged):
+        if kind != "wild" or text.startswith(".") or "." in text.replace("\\.", ""):
+            continue
+        prev = merged[k - 1] if k else None
+        nxt = merged[k + 1] if k + 1 < len(merged) else None
+        before = prev is None or prev[2] in ("ws", "ows", "anchor") or (prev[2] == "lit" and prev[1] in " \t=")
+        after = nxt is None or nxt[2] in ("ws", "ows", "anchor") or (nxt[2] == "lit" and nxt[1] in " \t")
+        if before and after:
+            merged[k] = (text, char, "word")
+    return merged
+
+
+def _alternatives(pattern: str) -> list[str] | None:
+    """一番外側の | で分ける（画面は複数の行を「^行$|^行$」でつなぐ）。( を含むとき（| がどこに掛かるか分からない）は None"""
+    parts, cur, i = [], [], 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < len(pattern):
+            cur.append(pattern[i:i + 2])
+            i += 2
+            continue
+        if ch == "[" and (m := _P_CLASS.match(pattern, i)):  # 文字クラスの中の | は区切りではない
+            cur.append(m.group(0))
+            i = m.end()
+            continue
+        if ch in "([":
+            return None
+        if ch == "|":
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    parts.append("".join(cur))
+    return parts
+
+
+# ---------------------------------------------------------------- キーワードの判定
+_ANY = ""  # 任意の文字（. \S [ab] など）
+_NOISE = None  # 文字を表さない書き方（( ) (?: | ^ $ \b など）
+_P_GROUP = re.compile(r"\(\?(?:[:>=!]|<[=!]|P?<\w*+>|[a-zA-Z-]*+[:)])?|\(|\)|\|")
+_P_HEX = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|x\{([0-9a-fA-F]{1,6})\}|0([0-7]{1,2}))")
+_P_COUNT = re.compile(r"\{(\d{1,3})(?:(,)(\d{0,3}))?\}[?+]?")
+# 割った形を探す語。規則のキーワード（TRIGGERS）に加えて、長い語の全体（p.{3}word・s\w+t のように、短い語では
+# そのまま書いた文字が足りなくなる形のため）
+_SPLIT_WORDS = tuple(dict.fromkeys((*TRIGGERS, "password", "passwd", "secret", "encrypted", "username")))
+_WORDS_RE = re.compile("|".join(sorted(map(re.escape, _SPLIT_WORDS), key=len, reverse=True)))
+_MAX_UNITS = 2000  # これより長いパターンは調べずに「キーワードあり」とみなす（伏せすぎの側。保存の上限は 500 文字）
+
+
+@dataclass
+class _Unit:
+    char: str | None  # 文字（小文字）/ _ANY / _NOISE
+    syntax: bool  # 正規表現の書き方から作った（そのまま書いた文字でない）
+    optional: bool = False  # 無くてもよい（? * の付いた文字、+ {n,m} で増やした分）
+    repeat: bool = False  # 何文字にでも当たる（.* .+ \w+ .{2,} など）
+
+
+def _units(pattern: str) -> list[_Unit]:
+    """キーワードの判定用に、パターンを 1 文字ずつの単位に分ける。続いた任意の文字・文字を表さない書き方はまとめる"""
+    out: list[_Unit] = []
+    i, n = 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if (m := _P_COUNT.match(pattern, i)) or ch in "*+?":  # 量指定子: 直前の文字を、無くてもよい・繰り返す形にする
+            prev = out[-1] if out and out[-1].char is not _NOISE else None
+            if m:
+                low, comma, high = int(m.group(1)), m.group(2), m.group(3)
+                unbounded = bool(comma) and not high
+                extra = min(low, 8) - 1 if low else 0
+                more = 1 if comma and (not high or int(high) > low) else 0
+                zero = low == 0
+                i = m.end()
+            else:
+                unbounded, extra, more, zero = ch in "*+", 0, 1 if ch in "*+" else 0, ch in "?*"
+                i += 2 if i + 1 < n and pattern[i + 1] in "?+" else 1
+            if prev is None:
+                out.append(_Unit(_NOISE, True))
+                continue
+            if zero:
+                prev.optional = prev.syntax = True
+            if prev.char == _ANY:  # 任意の文字の繰り返し
+                if unbounded or extra or more:
+                    prev.repeat = True
+                continue
+            out.extend(_Unit(prev.char, True) for _ in range(max(extra, 0)))
+            out.extend(_Unit(prev.char, True, True) for _ in range(more))
+            continue
+        if m := _P_HEX.match(pattern, i):  # \x70 \u0070 \x{70} \0160
+            code = int(m.group(1) or m.group(2) or m.group(3) or m.group(4), 8 if m.group(4) else 16)
+            out.append(_Unit(_fold(chr(code)) if code < 0x110000 else _ANY, True))
+            i = m.end()
+        elif ch == "\\" and i + 1 < n:
+            nx = pattern[i + 1]
+            if nx.isascii() and nx.isalpha():
+                out.append(_Unit(" " if nx in "stnrfv" else _NOISE if nx in "bBAZGzQE" else _ANY, True))
+            else:
+                out.append(_Unit(_fold(nx), False))
+            i += 2
+        elif ch == "[" and (m := _P_CLASS.match(pattern, i)):  # [a]・[aA] は 1 文字、それ以外は任意の 1 文字
+            body = m.group(0)[1:-1].replace("\\", "")
+            letters = {_fold(c) for c in body}
+            out.append(_Unit(letters.pop() if len(letters) == 1 and not body.startswith("^") else _ANY, True))
+            i = m.end()
+        elif m := _P_GROUP.match(pattern, i):
+            out.append(_Unit(_NOISE, True))
+            i = m.end()
+        elif ch in "^$":
+            out.append(_Unit(_NOISE, True))
+            i += 1
+        else:
+            out.append(_Unit(_ANY if ch == "." else _fold(ch), ch == "."))
+            i += 1
+    # 続いた任意の文字・文字を表さない書き方をまとめる（「.*.*.*」は「.*」と同じ。調べる時間を入力の長さに比例させる）
+    packed: list[_Unit] = []
+    for u in out:
+        last = packed[-1] if packed else None
+        if last is not None and u.char in (_ANY, _NOISE) and last.char in (_ANY, _NOISE):
+            if u.char == _ANY or last.char == _ANY:
+                packed[-1] = _Unit(_ANY, True, last.optional and u.optional,
+                                   (last.char == _ANY and u.char == _ANY) or last.repeat or u.repeat)
+            continue
+        packed.append(u)
+    return packed
+
+
+def _word_found(word: str, units: list[_Unit]) -> bool:
+    """units の中に、word を正規表現の書き方で割った形があるか（左から右へ、状態の集合を進める。再帰しない）
+
+    成り立つ条件: 正規表現の書き方（任意の文字・文字クラス・エスケープ・量指定子・( ) など）を 1 つ以上含み、
+    そのまま書いた文字が語の半分以上、または 6 文字以上の語で最初と最後の文字をそのまま書いてあり 2 文字以上
+    """
+    size = len(word)
+    half = (size + 1) // 2
+    # 状態: (語の何文字目まで当てたか, 書き方で割ったか, 最初の文字をそのまま書いたか) → そのまま書いた文字の数（最大）
+    states: dict[tuple[int, bool, bool], int] = {}
+
+    def done(lit: int, split: bool, first: bool, last: bool) -> bool:
+        return split and (lit >= half or (size >= 6 and first and last and lit >= 2))
+
+    for u in units:
+        cur = dict(states)
+        if u.char is not _NOISE:
+            cur.setdefault((0, False, False), 0)  # ここから当て始める
+        nxt: dict[tuple[int, bool, bool], int] = {}
+
+        def put(key: tuple[int, bool, bool], lit: int, nxt: dict = nxt) -> None:
+            if nxt.get(key, -1) < lit:
+                nxt[key] = lit
+
+        for (i, split, first), lit in cur.items():
+            if u.char is _NOISE:
+                if i > 0:
+                    put((i, True, first), lit)
+                continue
+            if u.optional and i > 0:  # 無くてもよい単位を飛ばす
+                put((i, True, first), lit)
+            if u.char == _ANY:
+                # 任意の文字: 1 文字（repeat なら何文字でも）に当てる
+                for j in range(i + 1, (size if u.repeat else i + 1) + 1):
+                    if j == size:
+                        if done(lit, True, first, False):
+                            return True
+                    else:
+                        put((j, True, first), lit)
+            elif u.char == word[i]:
+                plain = not u.syntax
+                lit2, split2, first2 = lit + 1, split or not plain, first or (i == 0 and plain)
+                if i + 1 == size:
+                    if done(lit2, split2, first2, plain):
+                        return True
+                else:
+                    put((i + 1, split2, first2), lit2)
+        states = nxt
+    return False
+
+
+@lru_cache(maxsize=512)
+def _split_trigger(pattern: str) -> bool:
+    """キーワードを正規表現の書き方で割った形（p.ss・s.cret・p[a]ssword・\\x70ass・(?:pass)word・pas{2}word・p.{3}word・
+    s\\w+t など）を含むか。条件は _word_found"""
+    if not any(c in pattern for c in ".\\[](){}?*+|^$"):
+        return False
+    units = _units(pattern)
+    if len(units) > _MAX_UNITS:
+        return True
+    return any(_word_found(word, units) for word in _SPLIT_WORDS)
+
+
+def _has_trigger(pattern: str) -> bool:
+    """規則のキーワードを含むか（\\ を除いた形・キーワードを正規表現で割った形も含む）"""
+    return _TRIGGERS_RE.search(_fold(pattern.replace("\\", ""))) is not None or _split_trigger(pattern)
+
+
+def _plain(alt: str) -> str:
+    """つなぎ（| で分けた 1 つ）を、キーワードを探すための文字にする（\\ と両端の ^ $ を除き、小文字にする）"""
+    return _fold(alt.replace("\\", "")).removeprefix("^").removesuffix("$")
+
+
+def _keyword_across(alts: list[str], done: list[str]) -> bool:
+    """| をまたいでキーワードがある（「^enable pass|word 7 値$」）、または伏せる所の無かったつなぎがキーワードで終わり、
+    そのあとに別のつなぎが続く（「^username admin password|7 値$」）か。どちらも、つなぎごとには値と分からない。
+    done: つなぎごとに伏せた結果"""
+    for k, (left, right) in enumerate(pairwise(alts)):
+        lp, rp = _plain(left), _plain(right)
+        tail, head = lp[-12:], rp[:12]
+        for m in _WORDS_RE.finditer(tail + head):
+            if m.start() < len(tail) < m.end():
+                return True
+        words = lp.split()
+        if done[k] == left and words and _TRIGGERS_RE.search(words[-1]):
+            return True
+    return False
+
+
+# どこにでも一致する部分（.* \S+ など）を行に戻すときの 3 とおり: 空白以外の 1 文字・空・空白 1 つ。
+# 0 個でもよい空白（\s* など）は、空・空白 1 つの 2 とおり。
+# 1 とおりだけだと、「username admin.*secret 9 値」（.* が空白の代わり）・「^.*enable secret 5 値」（.* が空）・
+# 「phash \S+ 値」（\S+ を値とみなして本当の値を残す）・「password=\s*値」（空白を挟むと値が空になる）のように、
+# 規則が当たらない・別の所に当たることがある。どれかで伏せた範囲にかかる部分を、すべて伏せる（伏せすぎの側に倒す）
+_P_WILD_VARIANTS = (_P_WILD, "", " ")
+_P_OWS_VARIANTS = ("", " ")
+
+
+def _span(line: str, done: str) -> tuple[int, int] | None:
+    """伏せた範囲（行の上の [lo, hi)）。前後の同じ部分を除いた残り。伏せ字の位置より内側には縮めない。
+    伏せ字が無い・長い行として行ごと伏せたときは None（全体を伏せる）"""
+    start, end = done.find(REDACTED), done.rfind(REDACTED)
+    if start < 0 or REDACTED_LONG_LINE in done:
+        return None
+    end += len(REDACTED)
+    lo = 0
+    while lo < min(len(line), len(done)) and line[lo] == done[lo]:
+        lo += 1
+    lo = min(lo, start)
+    tail = 0
+    while tail < min(len(line), len(done)) - lo and line[-1 - tail] == done[-1 - tail]:
+        tail += 1
+    tail = min(tail, len(done) - end)
+    return lo, len(line) - tail
+
+
+def _trigger_then_value(tokens: list[tuple[str, str, str]], covered: range) -> bool:
+    """最初のキーワードを含む語より後ろに、値になりうる文字（空白・どこにでも一致する部分・^ $ 以外）が、
+    伏せる範囲（covered。tokens の位置）の外に残っているか"""
+    pos, starts = 0, []
+    chars = [" " if kind in ("wild", "word", "ows") else char for _, char, kind in tokens]
+    for c in chars:
+        starts.append(pos)
+        pos += len(c)
+    line = "".join(chars)
+    low = _fold(line)
+    if len(low) != len(line):  # 小文字にして長さが変わる文字を含む（位置が合わないので安全側）
+        return _TRIGGERS_RE.search(low) is not None
+    m = _TRIGGERS_RE.search(low)  # 最初のキーワード（値そのものに pass などを含むことがあるので、最後ではなく最初）
+    if m is None:
+        return False
+    j = m.end()
+    while j < len(line) and not line[j].isspace():  # キーワードを含む語の終わりまで
+        j += 1
+    return any(kind == "lit" and not char.isspace() and starts[i] >= j and i not in covered
+               for i, (_, char, kind) in enumerate(tokens))
+
+
+def _redact_alternative(pattern: str, platform: str | None) -> str:
+    tokens = _pattern_tokens(pattern)
+    if tokens is None or _split_trigger(pattern):
+        return REDACTED if _has_trigger(pattern) else pattern
+    kinds = {kind for _, _, kind in tokens}
+    wilds = _P_WILD_VARIANTS if kinds & {"wild", "word"} else _P_WILD_VARIANTS[:1]
+    owss = _P_OWS_VARIANTS if "ows" in kinds else _P_OWS_VARIANTS[1:]
+    hit: set[int] = set()  # どれかの戻し方で、伏せた範囲にかかった部分（tokens の位置）
+    for wild in wilds:
+        for ows in owss:
+            chars = [wild if kind in ("wild", "word") else ows if kind == "ows" else char for _, char, kind in tokens]
+            line = "".join(chars)
+            done = redact_line(line, platform)
+            if done == line:
+                continue
+            span = _span(line, done)
+            if span is None:
+                return REDACTED
+            lo, hi = span
+            pos = 0
+            for i, ((_, _, kind), char) in enumerate(zip(tokens, chars, strict=True)):
+                if kind != "anchor" and ((pos < hi and pos + len(char) > lo) or (not char and lo <= pos < hi)):
+                    hit.add(i)
+                pos += len(char)
+    # どこにでも一致する部分・0 個でもよい空白のうち、どの戻し方でも伏せた範囲にかからなかったものがあるときは、
+    # それが規則の当たり方を変えた（「^.*secret.*5 値$」で .* が enable をのみ込んだ・「encrypted-password.*" : "値"」で
+    # .* が引用符をのみ込んだ・「/user add\s*name=…\s*password=\s*値」で空白の有無で規則が当たらない）かもしれない。
+    # 最初のキーワードより後ろに、伏せる範囲の外の文字が残っていれば、パターン全体を伏せる。
+    # 語 1 つぶんのワイルドカード（\S+ など）・最後の文字より後ろのワイルドカード・最初の文字より前の 0 個でもよい空白は、
+    # 値や、値の前の語・引用符をのみ込まないので除く
+    # 語 1 つぶんのワイルドカードも、どの戻し方でも規則が当たらなかったとき（「^\S+ secret 5 値$」で enable を、
+    # 「^config mgmtuser \S+ admin 値 …$」で add を \S+ にした形）は、規則の語をのみ込んだかもしれないので含める
+    lits = [i for i, (_, _, kind) in enumerate(tokens) if kind == "lit"]
+    first_lit, last_lit = (lits[0], lits[-1]) if lits else (len(tokens), -1)
+    suspects = [i for i, (_, _, kind) in enumerate(tokens) if i not in hit and i < last_lit
+                and (kind == "wild" or (kind == "ows" and i > first_lit) or (kind == "word" and not hit))]
+    covered = range(min(hit), max(hit) + 1) if hit else range(0)
+    if suspects and _trigger_then_value(tokens, covered):
+        return REDACTED
+    if not any(tokens[i][2] == "lit" for i in hit):  # 伏せた範囲が、どこにでも一致する部分・空白だけ（値を .* にした例外）
+        return pattern
+    first, last = min(hit), max(hit)
+    return "".join(t[0] for t in tokens[:first]) + REDACTED + "".join(t[0] for t in tokens[last + 1:])
+
+
+def redact_pattern(pattern: str | None, platform: str | None) -> str | None:
+    """コンプライアンスの例外のパターン（正規表現）のうち、パスワード・ハッシュに当たる部分を伏せる（閲覧者に返すとき）
+
+    platform: 例外の対象の機器の機種（全機器の例外・機器が分からないときは None ＝ すべての規則）。失敗したら RedactionError
+    """
+    if not pattern:
+        return pattern
+    try:
+        if not _has_trigger(pattern):
+            return pattern
+        flags = _P_FLAGS.match(pattern)  # 先頭の (?i) などは、行の内容を変えないので外して読む
+        prefix, body = (flags.group(0), pattern[flags.end():]) if flags else ("", pattern)
+        alts = _alternatives(body)
+        if alts is None:
+            return REDACTED
+        done = [_redact_alternative(a, platform) for a in alts]
+        if len(alts) > 1 and _keyword_across(alts, done):
+            return REDACTED
+        return prefix + "|".join(done)
     except Exception as e:  # noqa: BLE001
         raise RedactionError(str(e)) from e

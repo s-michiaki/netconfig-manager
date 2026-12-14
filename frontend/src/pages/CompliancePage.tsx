@@ -91,6 +91,8 @@ interface Result {
   severity: Severity;
   status: Status;
   details: string[];
+  /** 例外の提案用に、details のパスワード・ハッシュの値を伏せたもの（例外を作れる利用者の違反にだけ付く） */
+  masked_details?: string[] | null;
   commit_hash: string | null;
   checked_at: string;
 }
@@ -950,7 +952,7 @@ export default function CompliancePage() {
                           <>
                             {" "}
                             <button className="btn btn-sm" title="承認済みの逸脱として除外する"
-                              onClick={() => setExcepting({ rule, device: { id: x.device_id, name: x.device_name }, details: x.details })}>
+                              onClick={() => setExcepting({ rule, device: { id: x.device_id, name: x.device_name }, details: x.masked_details ?? [] })}>
                               例外にする
                             </button>
                           </>

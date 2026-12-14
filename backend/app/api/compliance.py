@@ -17,7 +17,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import can_read_secrets, get_current_user, redact_or_fail, require
+from app.api.deps import can_read_secrets, effective_permissions, get_current_user, redact_or_fail, require
 from app.api.devices import Platform
 from app.core.database import get_db
 from app.core.permissions import Perm
@@ -42,7 +42,7 @@ from app.services.compliance import (
     validate_ignore_pattern,
     validate_spec,
 )
-from app.services.config_redact import REDACTED_HEADER, redact_detail
+from app.services.config_redact import REDACTED_HEADER, RedactionError, redact_detail, redact_pattern
 
 router = APIRouter()
 
@@ -146,6 +146,10 @@ class ResultItem(BaseModel):
     details: list[str]
     commit_hash: str | None
     checked_at: datetime
+    # 例外を作るときの提案用に、details のパスワード・ハッシュの値を伏せたもの（同じ順・同じ数）。
+    # 違反を例外にできる利用者（compliance:write）の違反（fail）にだけ付ける。画面は伏せ字の部分を .* にしたパターンを提案する
+    # （平文の値をパターンに残さないため。値がどこかは伏せ字の規則（services/config_redact.py）だけが知っている）
+    masked_details: list[str] | None = None
 
 
 class DeviceSummary(BaseModel):
@@ -430,9 +434,27 @@ async def _names(db: AsyncSession) -> tuple[dict[str, str], dict[str, str]]:
     return rules, devices
 
 
+async def _redact_exceptions(db: AsyncSession, items: list[ExceptionOut], response: Response) -> None:
+    """閲覧者（config:read_secret なし）に返す例外の、パターンの中のパスワード・ハッシュを伏せる
+
+    違反箇所から作った例外は、行がそのまま「^行$」のパターンになる（パスワードの行なら値も入る）。
+    違反箇所（_redact_results）と同じく、保存してある例外は変えずに、返すときだけ対象の機器の機種の規則で伏せる
+    （全機器の例外・削除済みの機器は機種が分からないので、すべての規則）
+    """
+    platforms = dict((await db.execute(select(Device.id, Device.platform))).all()) if items else {}
+
+    def run() -> None:
+        for it in items:
+            it.ignore_pattern = redact_pattern(it.ignore_pattern, platforms.get(it.device_id) if it.device_id else None)
+
+    await redact_or_fail(run)
+    response.headers[REDACTED_HEADER] = "true"
+
+
 @router.get("/exceptions", response_model=list[ExceptionOut], dependencies=[Depends(require(Perm.COMPLIANCE_READ))])
-async def list_exceptions(rule_id: str | None = None, device_id: str | None = None,
-                          db: AsyncSession = Depends(get_db)):
+async def list_exceptions(response: Response, rule_id: str | None = None, device_id: str | None = None,
+                          db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """例外の一覧。閲覧者には、パターンの中のパスワード・ハッシュを伏せて返す（ヘッダー X-Config-Redacted: true）"""
     q = select(ComplianceException).order_by(ComplianceException.created_at.desc())
     if rule_id:
         q = q.where(ComplianceException.rule_id == rule_id)
@@ -440,12 +462,17 @@ async def list_exceptions(rule_id: str | None = None, device_id: str | None = No
         q = q.where((ComplianceException.device_id == device_id) | ComplianceException.device_id.is_(None))
     rows = (await db.execute(q)).scalars().all()
     rules, devices = await _names(db)
-    return [_exception_out(e, rules, devices) for e in rows]
+    items = [_exception_out(e, rules, devices) for e in rows]
+    response.headers["Cache-Control"] = "no-store"  # パターンに行の内容が入る（違反箇所の応答とそろえる）
+    if not can_read_secrets(user):
+        await _redact_exceptions(db, items, response)
+    return items
 
 
 @router.post("/exceptions", response_model=ExceptionOut, status_code=status.HTTP_201_CREATED)
 async def create_exception(
     payload: ExceptionIn,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require(Perm.COMPLIANCE_WRITE)),
     audit: Audit = Depends(get_audit),
@@ -485,7 +512,11 @@ async def create_exception(
     await _schedule(db, [rule.id], [device.id] if device else None, user.username, wait)
     await db.refresh(e)
     rules, devices = await _names(db)
-    return _exception_out(e, rules, devices)
+    out = _exception_out(e, rules, devices)
+    response.headers["Cache-Control"] = "no-store"
+    if not can_read_secrets(user):  # 登録できるロールは伏せない閲覧の権限も持つ（念のため一覧と同じにする）
+        await _redact_exceptions(db, [out], response)
+    return out
 
 
 @router.delete("/exceptions/{exception_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -582,12 +613,25 @@ async def list_results(
     if not can_read_secrets(user):
         await redact_or_fail(_redact_results, items)
         response.headers[REDACTED_HEADER] = "true"
+    elif Perm.COMPLIANCE_WRITE in effective_permissions(user):
+        await run_in_threadpool(_mask_for_suggestions, items)
     return items
 
 
 def _redact_results(items: list[ResultItem]) -> None:
     for it in items:
         it.details = [redact_detail(x, it.platform) for x in it.details]
+
+
+def _mask_for_suggestions(items: list[ResultItem]) -> None:
+    """例外の提案用の masked_details を付ける。伏せる処理が失敗した項目は付けない（画面は提案を出さない）"""
+    for it in items:
+        if it.status != "fail" or not it.details:
+            continue
+        try:
+            it.masked_details = [redact_detail(x, it.platform) for x in it.details]
+        except RedactionError:
+            it.masked_details = None
 
 
 @router.get("/summary", response_model=Summary, dependencies=[Depends(require(Perm.COMPLIANCE_READ))])

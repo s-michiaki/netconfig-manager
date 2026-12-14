@@ -32,6 +32,7 @@ from app.api import (
     ping,
     schedules,
     system,
+    tags,
     tasks,
     terminal,
     topology,
@@ -47,7 +48,7 @@ from app.core.database import AsyncSessionLocal, engine
 from app.core.migrate import run_migrations
 from app.core.permissions import Perm
 from app.models import Device
-from app.services import compliance_jobs, idle
+from app.services import compliance_jobs, idle, terminal_end
 from app.services import metrics as metrics_service
 from app.services import system as system_service
 from app.services.config_service import migrate_legacy_repo
@@ -116,6 +117,9 @@ async def _migrate_legacy_repos() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # 停止の合図（SIGTERM・SIGINT）で「停止の処理に入った」印を立てる（ターミナルの終了の理由の server_shutdown を、
+    # クライアントが送った 1012 で記録させない。services/terminal_end.py）
+    terminal_end.install_shutdown_marker()
     # 外部への接続の設定（プロキシはホスト:ポートと認証の有無だけ）。廃止した VULN_HTTPS_PROXY が残っていれば知らせる
     outbound.startup_log(logger)
     # 無操作でのログアウトの時間が、ログインの期限以上なら知らせる
@@ -134,6 +138,9 @@ async def lifespan(app: FastAPI):
     # コンプライアンスの再検査: 前のプロセスが残した予約（停止のときに戻したもの・止まったもの）を拾う
     compliance_jobs.kick()
     yield
+    # 停止の合図の受け手を包めなかった環境のための印（包めていれば合図の時点で立っている）。uvicorn は WebSocket を
+    # 閉じたあとで lifespan の終わりを動かすので、ここで立てても間に合わないことがある（services/terminal_end.py）
+    terminal_end.mark_server_stopping()
     if watchdog:
         watchdog.cancel()
     # 検査の途中なら止めて、取っていた予約を pending に戻す（次の起動・worker がすぐ拾える。DB を閉じる前に）。
@@ -146,7 +153,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="NetConfig Manager API",
     description="ネットワーク機器のコンフィグ収集・世代管理システム",
-    version="1.80.0",
+    version="1.81.0",
     lifespan=lifespan,
     # Swagger UI・ReDoc（CDN のスクリプトを読む）は使わない。API の一覧は DOCS_ENABLED のときだけ、外部のスクリプトを
     # 使わない /docs と /openapi.json を出す（下の install_api_docs）。本番では python -m app.tools.api_list で見る
@@ -209,6 +216,8 @@ app.include_router(vulns.router, prefix="/api/vulns", tags=["vulns"], dependenci
 app.include_router(
     notifications.router, prefix="/api/notifications", tags=["notifications"], dependencies=protected
 )
+# 設定からの参照だけで残っているタグの管理（管理者・ログインのセッションのみ。api/tags.py）
+app.include_router(tags.router, prefix="/api/tags", tags=["devices"], dependencies=protected)
 app.include_router(
     users.router, prefix="/api/users", tags=["users"], dependencies=[Depends(require(Perm.USER_ADMIN)), *session_only]
 )
