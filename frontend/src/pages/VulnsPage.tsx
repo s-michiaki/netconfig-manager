@@ -2,8 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
-import { CsvButton, downloadCsv } from "../components/CsvButton";
+import { CsvButton } from "../components/CsvButton";
+import { downloadCsv } from "../fileDownload";
 import HelpLink from "../components/HelpLink";
+import { useModalA11y } from "../useModal";
 
 /**
  * 脆弱性・サポート期限: 機器の OS バージョンを、ベンダーの勧告（Palo Alto・Fortinet）・悪用確認済み一覧（CISA KEV）・
@@ -119,6 +121,7 @@ function DaysBadge({ days }: { days: number | null }) {
 function AckModal({ match, onClose, onDone }: { match: Match; onClose: () => void; onDone: () => void }) {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy);
   const [error, setError] = useState("");
   const submit = async () => {
     setBusy(true);
@@ -133,7 +136,7 @@ function AckModal({ match, onClose, onDone }: { match: Match; onClose: () => voi
   };
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" role="dialog" aria-label="確認済みにする" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" role="dialog" aria-label="確認済みにする" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">確認済みにする</p>
         <p className="hist-note">
           <b>{match.device_name}</b>（{match.os_version ?? "—"}）の <span className="mono">{match.advisory.ext_id}</span> を、
@@ -392,6 +395,7 @@ function EolModal({ edit, onClose, onDone }: { edit: EolEdit; onClose: () => voi
   const [eos, setEos] = useState(cur?.eos_date ?? "");
   const [note, setNote] = useState(cur?.source === "manual" ? (cur.note ?? "") : "");
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy);
   const [error, setError] = useState("");
   const submit = async () => {
     setBusy(true);
@@ -409,7 +413,7 @@ function EolModal({ edit, onClose, onDone }: { edit: EolEdit; onClose: () => voi
   };
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" role="dialog" aria-label="サポート終了日の手入力" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" role="dialog" aria-label="サポート終了日の手入力" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">サポート終了日を手入力する（{edit.kind === "os" ? "OS" : "ハードウェア"}）</p>
         <p className="hist-note">
           手入力した日付は、自動取得した日付より優先します（同じ機種・{edit.kind === "os" ? "リリース系列" : "モデル"}の機器すべてに使います）。

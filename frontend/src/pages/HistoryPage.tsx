@@ -2,7 +2,7 @@ import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties } fr
 import { useSearchParams } from "react-router-dom";
 import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
-import { downloadFile } from "../components/CsvButton";
+import { downloadFile } from "../fileDownload";
 import { buildSplitRows, type SplitCell } from "../diffSplit";
 import BaselineModal, { BaselineBadge, type Baseline } from "../components/BaselineModal";
 import { driftOf, isUnknown } from "../baselineDrift";
@@ -10,6 +10,7 @@ import ReviewModal, { ReviewBadge, type Review } from "../components/ReviewModal
 import HelpLink from "../components/HelpLink";
 import ConfigExportModal from "../components/ConfigExportModal";
 import RedactedNote from "../components/RedactedNote";
+import { useModalA11y } from "../useModal";
 
 interface Device { id: string; name: string; group_name: string | null; }
 /** 世代へのコメント（作業内容のメモ） */
@@ -175,6 +176,7 @@ function CommentModal({ deviceId, commit, editable, onClose, onSaved }: {
 }) {
   const [body, setBody] = useState(commit.comment?.body ?? "");
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy);
   const [error, setError] = useState("");
   const url = `/configs/${encodeURIComponent(deviceId)}/comments/${commit.full_hash}`;
   const run = async (f: () => Promise<Comment | null>) => {
@@ -197,7 +199,7 @@ function CommentModal({ deviceId, commit, editable, onClose, onSaved }: {
   };
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">変更へのコメント</p>
         <p className="hist-note">
           世代 <span className="mono">{commit.hash}</span>（{fmt(commit.date)}）に、作業内容や依頼番号など、後から見て意図した変更か分かるメモを残します。
@@ -495,7 +497,7 @@ export default function HistoryPage() {
         <span className="page-title">世代管理 (Git)<HelpLink topic="history" /></span>
         <div style={{ display: "flex", gap: 8 }}>
           <DeviceSelect devices={devices} groupOrder={groupOrder} value={selectedDevice} onChange={setSelectedDevice}
-            placeholder="デバイスを選択..." style={{ width: 200 }} />
+            placeholder="デバイスを選択..." label="対象の機器" style={{ width: 200 }} />
           <button className="btn" title="最新のコンフィグを機器ごとに 1 ファイルにして、ZIP でまとめて保存します（監査ログに残ります）"
             onClick={() => setExporting(true)}>まとめて保存（ZIP）</button>
         </div>

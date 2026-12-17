@@ -5,6 +5,7 @@ import { PERM, useAuth } from "../auth";
 import HelpLink from "../components/HelpLink";
 import { SavedTagSelector, type TagCount, type TagRef } from "../components/TagSelector";
 import { fmt, periodText, WEEKDAYS, type MonthMode } from "../maintenancePeriod";
+import { useModalA11y } from "../useModal";
 
 type Scope = "all" | "groups" | "devices" | "tags";
 type Kind = "once" | "weekly" | "monthly";
@@ -77,6 +78,7 @@ function WindowModal({ win, groups, devices, tags, timezone, onClose, onSaved }:
   const [q, setQ] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy);
   const tz = timezone;
   const emptied = !!win?.target_empty; // 対象の機器・グループがすべて削除されている
   const set = <K extends keyof Form>(k: K, v: Form[K]) => setForm((f) => ({ ...f, [k]: v }));
@@ -108,7 +110,7 @@ function WindowModal({ win, groups, devices, tags, timezone, onClose, onSaved }:
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal cmp-modal" role="dialog" aria-label={win ? "メンテナンス時間帯の編集" : "メンテナンス時間帯の追加"} onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal cmp-modal" role="dialog" aria-label={win ? "メンテナンス時間帯の編集" : "メンテナンス時間帯の追加"} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{win ? "メンテナンス時間帯の編集" : "メンテナンス時間帯の追加"}</p>
         {emptied && <p className="form-error" role="alert">対象が削除されています。選び直してください</p>}
         <div className="form-group">

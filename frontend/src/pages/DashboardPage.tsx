@@ -5,7 +5,8 @@ import { PERM, useAuth } from "../auth";
 import { ReviewBadge, type Review } from "../components/ReviewModal";
 import DashboardClock from "../components/DashboardClock";
 import HelpLink from "../components/HelpLink";
-import { MaintenanceBanner, useMaintenanceActive } from "../components/MaintenanceActive";
+import { MaintenanceBanner } from "../components/MaintenanceActive";
+import { useMaintenanceActive } from "../maintenanceActive";
 import { ago, date } from "../dashboardFormat";
 
 /**

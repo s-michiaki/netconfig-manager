@@ -4,6 +4,7 @@
 import js from "@eslint/js";
 import globals from "globals";
 import reactHooks from "eslint-plugin-react-hooks";
+import reactRefresh from "eslint-plugin-react-refresh";
 import tseslint from "typescript-eslint";
 
 export default tseslint.config(
@@ -24,6 +25,13 @@ export default tseslint.config(
       // 全角空白（U+3000）・NBSP を、画面の文言（文字列・テンプレート・JSX の文字）にわざと使っている。コードの位置にあるものだけ検出する
       "no-irregular-whitespace": ["error", { skipStrings: true, skipTemplates: true, skipJSXText: true, skipComments: true, skipRegExps: true }],
     },
+  },
+  {
+    // ページ・部品のファイルからはコンポーネント以外（関数・フック・定数）を export しない（Fast Refresh のため。型の export は対象外）。
+    // auth.tsx・idle.tsx・topology/ は Context・フックを持つ別の作りなので対象にしない
+    files: ["src/pages/**/*.tsx", "src/components/**/*.tsx"],
+    plugins: { "react-refresh": reactRefresh },
+    rules: { "react-refresh/only-export-components": "error" },
   },
   {
     // 設定ファイル・画面テスト（Playwright）は Node で動く。ゆるめに見る

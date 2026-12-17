@@ -162,6 +162,46 @@ test("CSV 取り込み: 事前確認で更新と作られるグループを見�
   }
 });
 
+test("CSV 取り込み: タブ区切り（TSV）を中身で読み、(なし) で担当を外す。確認結果の間は Esc で閉じず、登録のあとは閉じる", async ({ page }) => {
+  await login(page);
+  const prefix = "E2E-IMPTSV-";
+  const token = await page.evaluate(() => localStorage.getItem("access_token"));
+  const headers = { Authorization: `Bearer ${token}` };
+  await deleteImported(page, prefix);
+  try {
+    const seed = await page.request.post("/api/devices/", {
+      headers, data: { name: `${prefix}A`, hostname: "192.0.2.80", platform: "cisco_ios", username: "admin", password: "pw-old", owner: "旧担当", location: "3F ラック" },
+    });
+    expect(seed.status()).toBe(201);
+    const seeded: { id: string } = await seed.json();
+    await page.reload();
+    await page.getByRole("button", { name: "CSV 取り込み" }).click();
+    const modal = page.locator(".imp-modal");
+    const tsv = "名前\tホスト / IP\t機種\tユーザー名\tパスワード\t担当\t設置場所\r\n"
+      + `${prefix}A\t192.0.2.81\t\t\t\t(なし)\t\r\n`;
+    await modal.locator('input[type="file"]').setInputFiles({ name: "devices.tsv", mimeType: "text/tab-separated-values", buffer: Buffer.from(tsv) });
+    await modal.getByLabel(/更新する/).check();
+    await modal.getByRole("button", { name: "内容を確認" }).click();
+    await expect(modal.locator(".imp-summary")).toContainText("更新 1 件");
+    await expect(modal).toContainText("タブ区切り（TSV）として読みました");
+    await expect(modal.locator(".imp-row-update")).toContainText("担当（外す）");
+    // 確認結果が出ている間は、Esc を押してもモーダルが残る
+    await page.keyboard.press("Escape");
+    await expect(modal).toBeVisible();
+    await modal.getByRole("button", { name: "1 台を登録・更新する" }).click();
+    await expect(modal.locator(".imp-summary")).toContainText("1 台を更新しました");
+    // 登録が終わった画面では Esc で閉じる
+    await page.keyboard.press("Escape");
+    await expect(modal).toHaveCount(0);
+    const after = await (await page.request.get(`/api/devices/${seeded.id}`, { headers })).json();
+    expect(after.hostname).toBe("192.0.2.81");
+    expect(after.owner).toBeFalsy(); // (なし) で外れた
+    expect(after.location).toBe("3F ラック"); // 空の欄は変えない
+  } finally {
+    await deleteImported(page, prefix);
+  }
+});
+
 test("CSV 取り込みは管理者だけに表示する", async ({ browser }) => {
   for (const user of [USERS.op, USERS.viewer]) {
     // ユーザーごとに新しいコンテキストを使う（古い画面のポーリングが 401 でログイン画面へ移動し、次のログインと重なるのを防ぐ）

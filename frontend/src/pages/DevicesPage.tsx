@@ -2,9 +2,9 @@ import { ChangeEvent, useCallback, useDeferredValue, useEffect, useMemo, useRef,
 import { useNavigate } from "react-router-dom";
 import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
-import { downloadCsv } from "../components/CsvButton";
+import { downloadCsv } from "../fileDownload";
 import DeviceImportModal from "../components/DeviceImportModal";
-import { useMaintenanceActive, windowFor } from "../components/MaintenanceActive";
+import { useMaintenanceActive, windowFor } from "../maintenanceActive";
 import StartupDiffModal from "../components/StartupDiffModal";
 import TagInput from "../components/TagInput";
 import TagBulkBar from "../components/TagBulkBar";
@@ -17,6 +17,7 @@ import DeviceCard, { type CollectActive, type CollectLast, type Device } from ".
 import {
   allocateRender, BULK_LIMIT_MESSAGE, buildSections, filterDevices, MAX_BULK_DEVICES, mergeStatus, PAGE_SIZE, selectedOutside, UNGROUPED,
 } from "../devicesView";
+import { useModalA11y } from "../useModal";
 
 // ---- 収集の状態（GET /devices/collect-status）
 interface CollectStatus { active: Record<string, CollectActive>; last: Record<string, CollectLast>; available: boolean; }
@@ -71,6 +72,7 @@ function DeviceModal({
   );
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const dlg = useModalA11y(onClose, saving);
   const [reach, setReach] = useState<{ ok: boolean; message: string } | null>(null);
   const [testing, setTesting] = useState(false);
   const [defaultTimeout, setDefaultTimeout] = useState<number | null>(null);
@@ -188,7 +190,7 @@ function DeviceModal({
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{isEdit ? "デバイス編集" : "デバイス追加"}</p>
         {lockTarget && (
           <p className="form-hint platform-note" style={{ margin: "0 0 12px" }}>
@@ -426,6 +428,7 @@ function GroupManagerModal({
   const [editing, setEditing] = useState<{ id: string | null; name: string; description: string; color: string | null } | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy);
 
   const save = async () => {
     if (!editing) return;
@@ -477,7 +480,7 @@ function GroupManagerModal({
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal grp-modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal grp-modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">グループの管理</p>
         {groups.length === 0 && !editing && (
           <p className="topo-muted" style={{ marginBottom: 12 }}>グループはまだありません。拠点や用途ごとに作ると、機器をまとめて表示できます。</p>

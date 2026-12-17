@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, errorMessage } from "../api/client";
-import { CsvButton, downloadFilePost } from "../components/CsvButton";
+import { CsvButton } from "../components/CsvButton";
+import { downloadFilePost } from "../fileDownload";
 import { usePlatforms } from "../platforms";
 import HelpLink from "../components/HelpLink";
 import RedactedNote from "../components/RedactedNote";

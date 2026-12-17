@@ -3,6 +3,7 @@ import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
 import HelpLink from "../components/HelpLink";
 import ProfileDevicesModal from "../components/ProfileDevicesModal";
+import { useModalA11y } from "../useModal";
 
 export interface CredentialProfile {
   id: string;
@@ -70,6 +71,7 @@ function ProfileModal({ profile, options, onClose, onSaved }: {
   const [ownerId, setOwnerId] = useState(profile?.owner_id ?? "");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const dlg = useModalA11y(onClose, saving);
   const set = <K extends keyof typeof form>(k: K, v: (typeof form)[K]) => setForm((f) => ({ ...f, [k]: v }));
 
   // 秘密鍵ファイルを読み込んでテキスト欄に入れる（ブラウザ内で読むだけで、送信は「保存」時のみ）
@@ -121,7 +123,7 @@ function ProfileModal({ profile, options, onClose, onSaved }: {
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" style={{ width: 520 }} onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" style={{ width: 520 }} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{isEdit ? `認証情報プロファイル編集: ${profile.name}` : "認証情報プロファイル追加"}</p>
         {isEdit && profile.device_count > 0 && (
           <p className="form-hint platform-note" style={{ margin: "0 0 12px" }}>

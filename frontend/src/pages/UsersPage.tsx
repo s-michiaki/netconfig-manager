@@ -4,6 +4,7 @@ import { useAuth } from "../auth";
 import { fmtDateTime } from "../dateTimeFormat";
 import HelpLink from "../components/HelpLink";
 import UserMailVerifyModal from "../components/UserMailVerifyModal";
+import { useModalA11y } from "../useModal";
 
 interface User {
   id: string;
@@ -64,6 +65,7 @@ function UserModal({
   const [confirmPw, setConfirmPw] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const dlg = useModalA11y(onClose, saving);
   // 重い操作（管理者のユーザーの作成・管理者への変更・無効な管理者の有効化・パスワードのリセット）は、
   // 操作する管理者のパスワードを入れ直す
   const needConfirm = isEdit
@@ -94,17 +96,17 @@ function UserModal({
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{isEdit ? `ユーザー編集: ${user.username}` : "ユーザー追加"}</p>
         {!isEdit && (
           <div className="form-group">
-            <label className="form-label">ユーザー名（英数字と . _ @ -）</label>
-            <input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="off" />
+            <label className="form-label" htmlFor="user-username">ユーザー名（英数字と . _ @ -）</label>
+            <input id="user-username" value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="off" />
           </div>
         )}
         <div className="form-group">
-          <label className="form-label">ロール</label>
-          <select value={role} onChange={(e) => setRole(e.target.value)}>
+          <label className="form-label" htmlFor="user-role">ロール</label>
+          <select id="user-role" value={role} onChange={(e) => setRole(e.target.value)}>
             {roles.map((r) => <option key={r.role} value={r.role}>{r.label}</option>)}
           </select>
           {selected && (
@@ -119,10 +121,10 @@ function UserModal({
           )}
         </div>
         <div className="form-group">
-          <label className="form-label">
+          <label className="form-label" htmlFor="user-password">
             {isEdit ? "パスワードをリセット（変更時のみ・10文字以上）" : "初期パスワード（10文字以上）"}
           </label>
-          <input type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+          <input id="user-password" type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
           {isEdit && password && (
             <p style={{ fontSize: 11, color: "var(--color-warning)", marginTop: 4 }}>
               リセットすると、このユーザーはログアウトされ、API トークンもすべて失効します。
@@ -161,6 +163,7 @@ function MfaResetModal({ user, onClose, onDone }: { user: User; onClose: () => v
   const [pw, setPw] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy);
   const submit = async () => {
     setBusy(true);
     setError("");
@@ -176,7 +179,7 @@ function MfaResetModal({ user, onClose, onDone }: { user: User; onClose: () => v
   };
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">2 段階認証の解除: {user.username}</p>
         <p style={{ marginTop: 0, fontSize: 13 }}>
           本人が認証アプリを無くしたときに使います。本人であることを確かめてから解除し、再設定を案内してください。

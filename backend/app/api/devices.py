@@ -1,8 +1,10 @@
 import hashlib
+import logging
 import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
@@ -59,7 +61,7 @@ from app.services import (
     profile_access,
     startup_check,
 )
-from app.services.audit import Audit, changed_fields, get_audit
+from app.services.audit import Audit, changed_fields, get_audit, make_log
 from app.services.compliance import lock_result_writes
 from app.services.config_redact import REDACTED_HEADER, redact_diff
 from app.services.config_service import PLATFORMS
@@ -69,6 +71,7 @@ from app.services.vuln_service import lock_vuln_writes
 from app.worker import collect_all_devices, collect_device_config, mark_collect_queued
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 # 機器側の認証情報の項目（認証情報プロファイルを使う機器では、どれも保存しない）
 CREDENTIAL_FIELDS = ("username", "password", "private_key", "key_passphrase", "enable_secret")
@@ -534,6 +537,29 @@ async def import_devices(
         raise HTTPException(status_code=422, detail=str(e)) from e
     csv_sha256 = hashlib.sha256(raw).hexdigest()
     del raw, text
+    # 本登録が止まったときに残す失敗の記録。rollback の前に作る（まだセッションには足さない）
+    # （rollback のあとは利用者の属性が読めないので、必要な値を先に取っておく）
+    _tok = getattr(audit.user, "api_token", None)
+    actor = SimpleNamespace(id=audit.user.id, username=audit.user.username,
+                            api_token=SimpleNamespace(name=_tok.name) if _tok is not None else None)
+    actor_ip = audit.ip
+
+    async def fail(results_count: int, cause: str, status_code: int) -> None:
+        """本登録を止めたことを、失敗として監査ログに 1 件残す（CSV の中身・パスワード・照合の値は入れない）。
+        取り込みの途中の変更は破棄してから書く"""
+        await db.rollback()
+        reason = ("確認のあとで状況が変わった" if cause != "error" else "取り込みの途中で検証に失敗した")
+        fail_log = make_log(  # via_token（API トークン経由）も make_log が付ける
+            "device.import", user=actor, ip=actor_ip, success=False,
+            detail={"reason": reason, "cause": cause, "status": status_code, "rows": results_count,
+                    "on_duplicate": on_duplicate, "create_groups": create_groups, "skip_errors": skip_errors,
+                    "encoding": encoding})
+        try:
+            db.add(fail_log)
+            await db.commit()
+        except Exception:  # 記録できなくても、元のエラー（409 など）をそのまま返す
+            await db.rollback()
+            logger.warning("CSV 一括登録の失敗の記録を保存できませんでした", exc_info=True)
     access = await profile_access.load(db, audit.user)
     all_profiles = (await db.execute(select(CredentialProfile))).scalars().all()
     usable = {p.id for p in all_profiles if access.can_use(p)}
@@ -541,6 +567,7 @@ async def import_devices(
     counts = {s: sum(r.status == s for r in results) for s in ("ok", "update", "error", "skip")}
     digest = device_import.plan_digest(results, csv_sha256, on_duplicate, create_groups)
     if not dry_run and expected_plan is not None and expected_plan != digest:
+        await fail(len(results), "plan_changed", 409)
         raise HTTPException(
             status_code=409,
             detail="確認のあとで機器の登録状況が変わったので、何も登録していません。もう一度「内容を確認」からやり直してください")
@@ -557,106 +584,112 @@ async def import_devices(
     retargeted: list[tuple[CredentialProfile, str]] = []
     changed_rows = counts["ok"] + counts["update"]
     if not dry_run and changed_rows and (skip_errors or not counts["error"]):
-        if any(r.data and r.data.get("tags") for r in results):
-            await device_tags.lock_tag_writes(db)
-        if new_groups:
-            last = (await db.execute(select(func.max(DeviceGroup.sort_order)))).scalar() or 0
-            for i, (key, gname) in enumerate(new_groups.items(), 1):
-                g = DeviceGroup(id=str(uuid.uuid4()), name=gname, description=None, color=None, sort_order=last + i)
-                db.add(g)
-                made_groups[key] = g
-                audit("device_group.create", target_type="device_group", target_id=g.id, target_name=g.name,
-                      detail={"via": "csv"})
-        for r in results:
-            if r.status != "ok" or r.data is None:
-                continue
-            data = {**r.data, "private_key": None, "key_passphrase": None}
-            if r.new_group:
-                data["group_id"] = made_groups[device_import._norm(r.new_group)].id
-            row_tags = data.pop("tags", None) or []
-            data["enable_secret"] = data.get("enable_secret") or None
-            if data.get("credential_profile_id"):
-                for f in CREDENTIAL_FIELDS:
-                    data[f] = None  # プロファイルを使う行は、機器側の認証情報を保存しない
-            device = Device(id=str(uuid.uuid4()), **data)
-            db.add(device)
-            created.append(device)
-            if row_tags:
-                tags_to_set.append((device.id, row_tags))
-            auth = ({"credential_profile": r.credential_profile, "auth": ["credential_profile"]}
-                    if device.credential_profile_id else {"auth": ["password"]})
-            audit("device.create", target_type="device", target_id=device.id, target_name=device.name,
-                  detail={"hostname": device.hostname, "platform": device.platform, "port": device.port,
-                          "username": device.username, "jump_host_id": device.jump_host_id,
-                          "group_id": device.group_id, **auth, "via": "csv",
-                          **{k: v for k, v in (("location", device.location), ("owner", device.owner),
-                                               ("tags", row_tags)) if v}})
-        retry = ("ほかの操作で同じ名前の機器・グループが登録されました。"
-                 "もう一度「内容を確認」からやり直してください")
-        stale = "ほかの操作で機器が変更・削除されました。もう一度「内容を確認」からやり直してください"
         try:
-            await db.flush()  # グループ・新規の機器を先に書く（同時の操作との衝突をここで 409 にする）
-        except IntegrityError as e:
-            await db.rollback()
-            raise HTTPException(status_code=409, detail=retry) from e
-        for r in results:
-            if r.status != "update" or r.data is None or r.device_id is None:
-                continue
-            fields = dict(r.data)
-            if r.new_group:
-                fields["group_id"] = made_groups[device_import._norm(r.new_group)].id
+            if any(r.data and r.data.get("tags") for r in results):
+                await device_tags.lock_tag_writes(db)
+            if new_groups:
+                last = (await db.execute(select(func.max(DeviceGroup.sort_order)))).scalar() or 0
+                for i, (key, gname) in enumerate(new_groups.items(), 1):
+                    g = DeviceGroup(id=str(uuid.uuid4()), name=gname, description=None, color=None, sort_order=last + i)
+                    db.add(g)
+                    made_groups[key] = g
+                    audit("device_group.create", target_type="device_group", target_id=g.id, target_name=g.name,
+                          detail={"via": "csv"})
+            for r in results:
+                if r.status != "ok" or r.data is None:
+                    continue
+                data = {**r.data, "private_key": None, "key_passphrase": None}
+                if r.new_group:
+                    data["group_id"] = made_groups[device_import._norm(r.new_group)].id
+                row_tags = data.pop("tags", None) or []
+                data["enable_secret"] = data.get("enable_secret") or None
+                if data.get("credential_profile_id"):
+                    for f in CREDENTIAL_FIELDS:
+                        data[f] = None  # プロファイルを使う行は、機器側の認証情報を保存しない
+                device = Device(id=str(uuid.uuid4()), **data)
+                db.add(device)
+                created.append(device)
+                if row_tags:
+                    tags_to_set.append((device.id, row_tags))
+                auth = ({"credential_profile": r.credential_profile, "auth": ["credential_profile"]}
+                        if device.credential_profile_id else {"auth": ["password"]})
+                audit("device.create", target_type="device", target_id=device.id, target_name=device.name,
+                      detail={"hostname": device.hostname, "platform": device.platform, "port": device.port,
+                              "username": device.username, "jump_host_id": device.jump_host_id,
+                              "group_id": device.group_id, **auth, "via": "csv",
+                              **{k: v for k, v in (("location", device.location), ("owner", device.owner),
+                                                   ("tags", row_tags)) if v}})
+            retry = ("ほかの操作で同じ名前の機器・グループが登録されました。"
+                     "もう一度「内容を確認」からやり直してください")
+            stale = "ほかの操作で機器が変更・削除されました。もう一度「内容を確認」からやり直してください"
             try:
-                # 1 台ずつの編集（PUT）と同じ処理。パスワードが空の行は変えない
-                device, assigned_profile, kept_profile = await _apply_device_update(
-                    db, r.device_id, DeviceUpdate.model_validate(fields), audit, extra_audit={"via": "csv"},
-                    access=access)
-                await db.flush()  # 失敗を、この行の適用の中で受ける（次の行や最後の commit に持ち越さない）
+                await db.flush()  # グループ・新規の機器を先に書く（同時の操作との衝突をここで 409 にする）
             except IntegrityError as e:
                 await db.rollback()
                 raise HTTPException(status_code=409, detail=retry) from e
-            except StaleDataError as e:  # 更新する機器が、ほかの操作で変更・削除された
+            for r in results:
+                if r.status != "update" or r.data is None or r.device_id is None:
+                    continue
+                fields = dict(r.data)
+                if r.new_group:
+                    fields["group_id"] = made_groups[device_import._norm(r.new_group)].id
+                try:
+                    # 1 台ずつの編集（PUT）と同じ処理。パスワードが空の行は変えない
+                    device, assigned_profile, kept_profile = await _apply_device_update(
+                        db, r.device_id, DeviceUpdate.model_validate(fields), audit, extra_audit={"via": "csv"},
+                        access=access)
+                    await db.flush()  # 失敗を、この行の適用の中で受ける（次の行や最後の commit に持ち越さない）
+                except IntegrityError as e:
+                    await db.rollback()
+                    raise HTTPException(status_code=409, detail=retry) from e
+                except StaleDataError as e:  # 更新する機器が、ほかの操作で変更・削除された
+                    await db.rollback()
+                    raise HTTPException(status_code=409, detail=stale) from e
+                except HTTPException as e:
+                    await db.rollback()
+                    if e.status_code == 409:  # 同時の操作との衝突（_flush_or_409 など）。更新の行のせいではない
+                        raise HTTPException(status_code=409, detail=retry) from e
+                    if e.status_code == 404:  # 更新する機器が、確認のあとに削除された
+                        raise HTTPException(status_code=409, detail=stale) from e
+                    raise HTTPException(status_code=e.status_code,
+                                        detail=f"{r.line} 行目（{r.name}）: {e.detail}。何も変更していません") from e
+                updated.append(device)
+                if assigned_profile is not None:
+                    assigned.append((assigned_profile, device.name))
+                elif kept_profile is not None:
+                    retargeted.append((kept_profile, device.name))
+            audit("device.import", detail={"rows": len(results), "created": len(created), "updated": len(updated),
+                                           "skipped": counts["skip"], "errors": counts["error"],
+                                           "skip_errors": skip_errors, "on_duplicate": on_duplicate,
+                                           "create_groups": create_groups,
+                                           "groups": [g.name for g in made_groups.values()][:30], "encoding": encoding,
+                                           "names": [d.name for d in created[:30]],
+                                           "updated_names": [d.name for d in updated[:30]]})
+            try:
+                for device_id, row_tags in tags_to_set:
+                    await device_tags.set_device_tags(db, device_id, row_tags)
+            except device_tags.TagLimitError as e:
+                await db.rollback()
+                raise HTTPException(status_code=422, detail=f"{e}。もう一度「内容を確認」からやり直してください") from e
+            except IntegrityError as e:
+                await db.rollback()
+                raise HTTPException(status_code=409, detail=retry) from e
+            except StaleDataError as e:
                 await db.rollback()
                 raise HTTPException(status_code=409, detail=stale) from e
-            except HTTPException as e:
+            try:
+                await db.commit()
+            except IntegrityError as e:
                 await db.rollback()
-                if e.status_code == 409:  # 同時の操作との衝突（_flush_or_409 など）。更新の行のせいではない
-                    raise HTTPException(status_code=409, detail=retry) from e
-                if e.status_code == 404:  # 更新する機器が、確認のあとに削除された
-                    raise HTTPException(status_code=409, detail=stale) from e
-                raise HTTPException(status_code=e.status_code,
-                                    detail=f"{r.line} 行目（{r.name}）: {e.detail}。何も変更していません") from e
-            updated.append(device)
-            if assigned_profile is not None:
-                assigned.append((assigned_profile, device.name))
-            elif kept_profile is not None:
-                retargeted.append((kept_profile, device.name))
-        audit("device.import", detail={"rows": len(results), "created": len(created), "updated": len(updated),
-                                       "skipped": counts["skip"], "errors": counts["error"],
-                                       "skip_errors": skip_errors, "on_duplicate": on_duplicate,
-                                       "create_groups": create_groups,
-                                       "groups": [g.name for g in made_groups.values()][:30], "encoding": encoding,
-                                       "names": [d.name for d in created[:30]],
-                                       "updated_names": [d.name for d in updated[:30]]})
-        try:
-            for device_id, row_tags in tags_to_set:
-                await device_tags.set_device_tags(db, device_id, row_tags)
-        except device_tags.TagLimitError as e:
-            await db.rollback()
-            raise HTTPException(status_code=422, detail=f"{e}。もう一度「内容を確認」からやり直してください") from e
-        except IntegrityError as e:
-            await db.rollback()
-            raise HTTPException(status_code=409, detail=retry) from e
-        except StaleDataError as e:
-            await db.rollback()
-            raise HTTPException(status_code=409, detail=stale) from e
-        try:
-            await db.commit()
-        except IntegrityError as e:
-            await db.rollback()
-            raise HTTPException(status_code=409, detail=retry) from e
-        except StaleDataError as e:
-            await db.rollback()
-            raise HTTPException(status_code=409, detail=stale) from e
+                raise HTTPException(status_code=409, detail=retry) from e
+            except StaleDataError as e:
+                await db.rollback()
+                raise HTTPException(status_code=409, detail=stale) from e
+        # try の範囲は commit まで。止まったのが HTTPException（409・422 など）のときだけ、失敗として残してから返す。
+        # commit のあとの通知の失敗や、HTTPException 以外の例外（500 系）では、失敗の記録は残さない
+        except HTTPException as e:
+            await fail(len(results), "conflict" if e.status_code == 409 else "error", e.status_code)
+            raise
         for p in all_profiles:  # ほかの人のプロファイルを割り当てたら、所有者へ知らせる
             names = [d.name for d in created if d.credential_profile_id == p.id]
             names += [n for pr, n in assigned if pr.id == p.id]
@@ -670,6 +703,7 @@ async def import_devices(
         "created": len(created), "updated": len(updated), "registered": bool(created or updated),
         "groups_to_create": list(new_groups.values()), "groups_created": len(made_groups),
         "ignored_columns": parsed.ignored_columns, "plan_digest": digest,
+        "format": "tsv" if parsed.delimiter == "\t" else "csv",
         "rows": [r.public() for r in results],
     }
 

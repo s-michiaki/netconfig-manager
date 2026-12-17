@@ -21,6 +21,7 @@ import {
 import { DeviceIconSvg, TopologyContext, nodeTypes } from "../topology/nodes";
 import { edgeTypes } from "../topology/LinkEdge";
 import HelpLink from "../components/HelpLink";
+import { useModalA11y } from "../useModal";
 
 interface DeviceItem { id: string; name: string; hostname: string; platform: string; group_id: string | null; group_name: string | null; }
 
@@ -187,6 +188,7 @@ function MapFormModal({
   const [description, setDescription] = useState(initial.description);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy);
   const submit = async () => {
     setBusy(true);
     setError("");
@@ -201,7 +203,7 @@ function MapFormModal({
   };
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{title}</p>
         <div className="form-group">
           <label className="form-label" htmlFor="map-name">名前</label>

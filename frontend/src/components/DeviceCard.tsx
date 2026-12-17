@@ -1,5 +1,5 @@
 import { memo } from "react";
-import type { ActiveWindow } from "./MaintenanceActive";
+import type { ActiveWindow } from "../maintenanceActive";
 
 export interface Device {
   id: string;

@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, errorMessage } from "../api/client";
 import HelpLink from "../components/HelpLink";
+import { useModalA11y } from "../useModal";
 
 interface Target {
   type: "device" | "jump_host"; id: string; name: string; legacy: boolean; jump_id: string | null; jump_name: string | null; active: boolean;
@@ -31,6 +32,7 @@ function DeleteDialog({ entry, items, policy, onClose, onDone }: {
   const [onlyThisType, setOnlyThisType] = useState(false);
   const [withLegacy, setWithLegacy] = useState(true);
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy);
   const [error, setError] = useState("");
   const run = async () => {
     setBusy(true); setError("");
@@ -44,7 +46,7 @@ function DeleteDialog({ entry, items, policy, onClose, onDone }: {
   };
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" role="dialog" aria-label="SSH ホスト鍵の削除" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" role="dialog" aria-label="SSH ホスト鍵の削除" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">SSH ホスト鍵の削除</p>
         <p className="hist-note">
           {entry.target_name ?? "（登録機器なし）"}　<span className="mono">{hostText(entry)}</span>

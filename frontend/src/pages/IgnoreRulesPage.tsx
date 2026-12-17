@@ -4,6 +4,7 @@ import axios from "axios";
 import { api, errorMessage } from "../api/client";
 import { usePlatforms } from "../platforms";
 import HelpLink from "../components/HelpLink";
+import { useModalA11y } from "../useModal";
 
 interface Rule {
   id: string; scope: "platform" | "device"; platform: string | null; platform_label: string | null;
@@ -58,6 +59,7 @@ function RuleModal({ rule, devices, onClose, onSaved }: {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy);
   const set = <K extends keyof Form>(k: K, v: Form[K]) => { setForm((f) => ({ ...f, [k]: v })); setPreview(null); };
   const targetOk = form.scope === "platform" ? !!form.platform : !!form.device_id;
   const body = () => ({
@@ -82,7 +84,7 @@ function RuleModal({ rule, devices, onClose, onSaved }: {
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal cmp-modal" role="dialog" aria-label={rule ? "ルールの編集" : "ルールの追加"} onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal cmp-modal" role="dialog" aria-label={rule ? "ルールの編集" : "ルールの追加"} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{rule ? "無視する行の編集" : "無視する行の追加"}</p>
         <div className="cmp-row3" style={{ gridTemplateColumns: "0.7fr 1.3fr" }}>
           <div className="form-group">

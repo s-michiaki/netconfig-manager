@@ -2,8 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
-import BaselineModal, { LATEST, type Baseline } from "../components/BaselineModal";
-import ReviewModal, { ReviewBadge, bulkMessage, bulkReview, clearReview, reviewError, setReview, type Review, type ReviewTarget } from "../components/ReviewModal";
+import BaselineModal from "../components/BaselineModal";
+import { LATEST, type Baseline } from "../baseline";
+import ReviewModal, { ReviewBadge } from "../components/ReviewModal";
+import { bulkMessage, bulkReview, clearReview, reviewError, setReview, type Review, type ReviewTarget } from "../review";
 import HelpLink from "../components/HelpLink";
 
 /**

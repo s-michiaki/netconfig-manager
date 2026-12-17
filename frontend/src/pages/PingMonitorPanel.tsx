@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, errorMessage } from "../api/client";
+import { useModalA11y } from "../useModal";
 
 /**
  * Ping監視の「常時監視」: 画面を開いていなくても worker が一定間隔で PING し、
@@ -104,6 +105,7 @@ function HistoryChart({ h }: { h: History }) {
 }
 
 function HistoryModal({ m, maxHours, onClose }: { m: Monitor; maxHours: number; onClose: () => void }) {
+  const dlg = useModalA11y(onClose);
   const [hours, setHours] = useState(24);
   const [h, setH] = useState<History | null>(null);
   const [error, setError] = useState("");
@@ -114,7 +116,7 @@ function HistoryModal({ m, maxHours, onClose }: { m: Monitor; maxHours: number; 
   }, [m.key, hours]);
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal pmon-modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal pmon-modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{m.name} <span className="topo-muted mono" style={{ fontWeight: 400 }}>{m.address}</span></p>
         <div className="pmon-head">
           <div className="seg-tabs" role="tablist" aria-label="期間">

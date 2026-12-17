@@ -4,6 +4,7 @@ import { PERM, useAuth } from "../auth";
 import { useIdlePingHold } from "../idle";
 import PingMonitorPanel from "./PingMonitorPanel";
 import HelpLink from "../components/HelpLink";
+import { useModalA11y } from "../useModal";
 
 /**
  * Ping監視（deadman 風）
@@ -110,6 +111,7 @@ function TargetModal({
   const [description, setDescription] = useState(target?.description ?? "");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy);
 
   const save = async () => {
     setBusy(true);
@@ -128,7 +130,7 @@ function TargetModal({
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{target ? "監視対象の編集" : "監視対象の追加"}</p>
         <div className="form-group">
           <label className="form-label">名前</label>
@@ -163,6 +165,7 @@ function TargetModal({
 function CustomManager({
   groups, targets, onClose, onChanged,
 }: { groups: Group[]; targets: Target[]; onClose: () => void; onChanged: () => void }) {
+  const dlg = useModalA11y(onClose);
   const [editing, setEditing] = useState<Target | null | "new">(null);
   const [error, setError] = useState("");
   const groupName = (id: string | null) => groups.find((g) => g.id === id)?.name ?? "その他";
@@ -179,7 +182,7 @@ function CustomManager({
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" style={{ width: 720, maxWidth: "95vw" }} onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" style={{ width: 720, maxWidth: "95vw" }} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">追加した監視対象（登録機器以外の IP）</p>
         {editing && (
           <TargetModal
@@ -225,6 +228,7 @@ function CustomManager({
 function SelectModal({
   data, selected, onClose, onApply,
 }: { data: TargetList; selected: Set<string>; onClose: () => void; onApply: (keys: Set<string>) => void }) {
+  const dlg = useModalA11y(onClose);
   const [sel, setSel] = useState(() => new Set(selected));
   const [q, setQ] = useState("");
   const sections = useMemo(() => groupTargets(data, data.targets), [data]);
@@ -242,7 +246,7 @@ function SelectModal({
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" style={{ width: 640, maxWidth: "95vw" }} onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" style={{ width: 640, maxWidth: "95vw" }} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">監視する対象を選ぶ</p>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
           <input placeholder="名前・アドレスで絞り込み" value={q} onChange={(e) => setQ(e.target.value)} style={{ flex: 1, minWidth: 180 }} />

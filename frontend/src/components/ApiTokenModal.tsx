@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { api, errorMessage } from "../api/client";
 import { fmtDateTime } from "../dateTimeFormat";
+import { useModalA11y } from "../useModal";
+import { SCOPE_LABELS } from "../apiTokenLabels";
 
 /**
  * API トークン（スクリプト・ほかのシステムから API を使うための、本人が発行するトークン）
@@ -24,10 +26,6 @@ export interface ApiTokenInfo {
 
 interface TokenList { items: ApiTokenInfo[]; max_days: number; default_days: number; max_tokens: number; enabled: boolean; }
 
-export const SCOPE_LABELS: Record<string, string> = {
-  read: "閲覧だけ（read）",
-  full: "ロールの権限（full）",
-};
 const STATUS_LABELS: Record<string, [string, string]> = {
   active: ["有効", "badge-success"],
   expired: ["期限切れ", "badge-neutral"],
@@ -118,6 +116,7 @@ export default function ApiTokenModal({ onClose }: { onClose: () => void }) {
   const [created, setCreated] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy || created != null);
 
   const load = (first = false) => api.get<TokenList>("/auth/tokens").then((r) => {
     setItems(r.data.items);
@@ -158,7 +157,7 @@ export default function ApiTokenModal({ onClose }: { onClose: () => void }) {
 
   return (
     <div className="modal-overlay" onClick={created ? undefined : onClose}>
-      <div className="modal apitok-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="API トークン">
+      <div ref={dlg} className="modal apitok-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="API トークン">
         <p className="modal-title">API トークン</p>
         {created ? (
           <CreatedToken token={created} onDone={() => setCreated(null)} />

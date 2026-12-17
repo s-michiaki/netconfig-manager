@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import axios from "axios";
 import { api, errorMessage } from "../api/client";
-import { downloadFile } from "../components/CsvButton";
+import { downloadFile } from "../fileDownload";
 import { usePlatforms } from "../platforms";
 import HelpLink from "../components/HelpLink";
 import TagSelector from "../components/TagSelector";

@@ -4,10 +4,12 @@ import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { Link } from "react-router-dom";
 import { api, errorMessage } from "../api/client";
-import { CsvButton, downloadCsv, downloadFile } from "../components/CsvButton";
+import { CsvButton } from "../components/CsvButton";
+import { downloadCsv, downloadFile } from "../fileDownload";
 import HelpLink from "../components/HelpLink";
 import { END_KIND_NONE, endKindLabel, TERMINAL_END_LABELS } from "../terminalEnd";
 import { type CastEvent, duration, fmtBytes, fmtClock, fmtDate, fmtDetailValue, fmtValue, parseCast } from "../auditFormat";
+import { useModalA11y } from "../useModal";
 
 interface AuditLog {
   id: string;
@@ -254,6 +256,7 @@ function LogsTab({ actions }: { actions: Record<string, string> }) {
 const MAX_IDLE = 1.0; // 「待ち時間を短縮」時の最大の待ち（秒）
 
 function Player({ session, onClose }: { session: TerminalSessionItem; onClose: () => void }) {
+  const dlg = useModalA11y(onClose);
   const mountRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const castRef = useRef<{ events: CastEvent[]; text: string } | null>(null);
@@ -388,7 +391,7 @@ function Player({ session, onClose }: { session: TerminalSessionItem; onClose: (
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal audit-player" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal audit-player" onClick={(e) => e.stopPropagation()}>
         <div className="audit-player-head">
           <div>
             <p className="modal-title" style={{ marginBottom: 2 }}>
@@ -451,6 +454,7 @@ function Marked({ text, ranges }: { text: string; ranges: [number, number][] }) 
 
 /** テキストを読む画面。色や制御文字、打ち直しの跡を除いた、画面に最終的に出た文字を上から読める */
 function TextViewer({ session, line, onClose }: { session: TerminalSessionItem; line?: number; onClose: () => void }) {
+  const dlg = useModalA11y(onClose);
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState("");
   const target = useRef<HTMLDivElement | null>(null);
@@ -467,7 +471,7 @@ function TextViewer({ session, line, onClose }: { session: TerminalSessionItem; 
     `terminal_${session.device_name ?? "device"}.txt`).catch((e) => setError(errorMessage(e)));
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal audit-player" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal audit-player" onClick={(e) => e.stopPropagation()}>
         <div className="audit-player-head">
           <div>
             <p className="modal-title" style={{ marginBottom: 2 }}>{session.username}@{session.device_name} のテキスト</p>

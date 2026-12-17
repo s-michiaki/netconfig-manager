@@ -76,7 +76,7 @@ log() { echo "$(date '+%T') $*"; }
 #   規則は 2 つのロケールで 2 回通す: (1) 今のロケール（以前と同じ） (2) LC_ALL=C（UTF-8 として正しくないバイトを
 #   含む行も、バイトとして一致させて伏せる）。(2) は (1) の結果をさらに伏せるだけなので、(1) より漏れることはない。
 #   引数には sed の規則の文字列だけを渡す（関数の中で -e を付ける。空の引数は無視）。以前からの規則の後ろ・最後の規則の前に足す（.env の一覧用）
-#   どちらかの sed が失敗したときは、出力が途中で切れる（平文は出ない）。0 以外（1）を返す（呼び出し側が redact_note で記録する。
+#   どれかの sed（下の more を通す 3・4 段目も）が失敗したときは、出力が途中で切れる（平文は出ない）。0 以外（1）を返す（呼び出し側が redact_note で記録する。
 #   伏せ字に失敗したとき、平文を出す側には倒さない）
 redact() {
   local extra=() a ps
@@ -96,9 +96,135 @@ redact() {
     # 引用符・<>・クエリ（?）・フラグメント（#）の手前で止まる（パスの無い URL のクエリの @ でホスト名まで消さない）
     -e 's#([A-Za-z][A-Za-z0-9+.-]*://)[^/[:space:]"'"'"'<>?\#]*@#\1***@#g'
   )
-  sed -E "${rules[@]}" | LC_ALL=C sed -E "${rules[@]}"
-  ps=("${PIPESTATUS[@]}")   # 2 段のどちらが失敗しても分かるように、両方を見る
-  [ "${ps[0]}" -eq 0 ] && [ "${ps[1]}" -eq 0 ]
+  # さらに伏せるだけの規則（v1.82.0）。上の規則（今のロケール → LC_ALL=C）を全部通した「あと」に、別の sed で通す。
+  #   上の規則の結果を伏せ字に置き換えるだけなので、上の規則で伏せていたものが伏せられなくなることはない
+  #   （同じ sed の中で混ぜると、目印の password= などを先に消して上の規則が働かなくなる。v1.80.0・v1.81.0 の退行の原因）。
+  #   キー名（kc）: *password*・*passwd*・*passphrase*・*secret*・*token*・api[_-]key・*authorization*・*cookie*・
+  #   private[_-]key・sessionid・pwd（大文字・小文字を問わない。I より速いので [Pp] の形で書く）。pass・session_id は足さない
+  #   （pass は passed・bypass などの誤りが多い。session_id はこのアプリでは端末の記録を見分ける番号で、秘密ではない）。
+  #   キー名は「語」（英数字・_・- の並び）の頭から読む（$b: 直前が語の文字でない）。語の途中から読み始めないので、
+  #   secret_secret_… のような長い語でも 1 つの語を 1 回しか読まない（LC_ALL=C では時間が行の長さに比例する）。
+  #   引用符の無い値の規則では、キー名の後ろは _・- でつながる語だけ（InvalidTokenError: などの例外の名前は対象にしない）。
+  #   空白（$bl）は、空白・タブに加えて全角の空白（U+3000）・NBSP（U+00A0）・U+2000〜U+200A・U+205F・U+1680 のバイト列も含む
+  #   （1 文字ずつ並べて書く。バイトの範囲 [\x80-\x8a] は UTF-8 の段で意図どおりに働かない）。LC_ALL=C の段でも
+  #   今のロケール（UTF-8）の段と同じように、これらを区切りとして読む（今のロケールの段を飛ばした行もほぼ同じ結果になる。
+  #   U+2007・U+202F・U+2028・U+0085 などは区切りとして読まない）。
+  #   後方参照の番号: \1 は $b、\2 はキー名（と区切り）。秘密でない値の印のあとの番号は、括弧の数から数えたもの
+  local b='(^|[^A-Za-z0-9_-])'                     # 語の頭
+  local bt='(^|[^A-Za-z0-9_-]|%[0-9A-Fa-f]{2})'   # トークンの形の頭（URL エンコードした文字のすぐ後ろも）
+  local w='[A-Za-z0-9_-]*'                         # キー名の前後の部分（db_・X-Auth-・secretKey の Key など）
+  local bl='([[:blank:]]|\xe3\x80\x80|\xc2\xa0|\xe2\x80\x80|\xe2\x80\x81|\xe2\x80\x82|\xe2\x80\x83|\xe2\x80\x84|\xe2\x80\x85|\xe2\x80\x86|\xe2\x80\x87|\xe2\x80\x88|\xe2\x80\x89|\xe2\x80\x8a|\xe2\x81\x9f|\xe1\x9a\x80)'
+  local kc='([Pp][Aa][Ss][Ss]([Ww][Oo]?[Rr]?[Dd]|[Pp][Hh][Rr][Aa][Ss][Ee])|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee][_-]?[Kk][Ee][Yy]|[Ss][Ee][Ss][Ss][Ii][Oo][Nn][Ii][Dd]|[Pp][Ww][Dd]|[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]|[Cc][Oo][Oo][Kk][Ii][Ee])'
+  local kp='([Pp][Aa][Ss][Ss]([Ww][Oo]?[Rr]?[Dd]|[Pp][Hh][Rr][Aa][Ss][Ee])|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee][_-]?[Kk][Ee][Yy]|[Ss][Ee][Ss][Ss][Ii][Oo][Nn][Ii][Dd]|[Pp][Ww][Dd])'
+  local pwk='([Pp][Aa][Ss][Ss]([Ww][Oo]?[Rr]?[Dd]|[Pp][Hh][Rr][Aa][Ss][Ee])|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Ww][Dd])'
+  local tl='([_-][A-Za-z0-9]+)*'                  # 引用符の無い値の規則: キー名の後ろ（_・- でつながる語）
+  local sep=''"$bl"'*(=|%3[Dd]|:'"$bl"'+|\t)'"$bl"'*'
+  local q="'"     # 単一引用符（規則の文字列は単一引用符で囲むため、変数で差し込む）
+  local meta='([Ll][Ee][Nn][Gg][Tt][Hh]|[Ll][Ee][Nn]|[Mm][Ii][Nn]|[Mm][Aa][Xx]|[Tt][Tt][Ll]|[Mm][Ii][Nn][Uu][Tt][Ee][Ss]|[Ss][Ee][Cc][Oo][Nn][Dd][Ss]|[Ss][Ee][Cc][Ss]|[Hh][Oo][Uu][Rr][Ss]|[Dd][Aa][Yy][Ss]|[Cc][Oo][Uu][Nn][Tt]|[Vv][Ee][Rr][Ss][Ii][Oo][Nn]|[Ee][Xx][Pp][Ii][Rr][Ee][Ss]|[Ee][Xx][Pp][Ii][Rr][Yy]|[Aa][Gg][Ee]|[Ss][Ii][Zz][Ee]|[Ll][Ii][Mm][Ii][Tt]|[Tt][Ii][Mm][Ee][Oo][Uu][Tt]|[Ii][Nn][Tt][Ee][Rr][Vv][Aa][Ll]|[Rr][Ee][Tt][Rr][Ii][Ee][Ss]|[Aa][Tt][Tt][Ee][Mm][Pp][Tt][Ss]|[Hh][Ii][Ss][Tt][Oo][Rr][Yy]|[Rr][Oo][Uu][Nn][Dd][Ss]|[Bb][Ii][Tt][Ss]|[Ee][Nn][Aa][Bb][Ll][Ee][Dd]|[Rr][Ee][Qq][Uu][Ii][Rr][Ee][Dd]|[Cc][Hh][Aa][Nn][Gg][Ee][Dd])'
+  local fpd='([Ff][Ii][Ll][Ee]|[Pp][Aa][Tt][Hh]|[Dd][Ii][Rr])'
+  local term='($|[,;]([[:space:]]|$)|[])}]([[:space:],;)}]|]|$))'
+  local more=(
+    # 目印を含まない行は、以下の規則を飛ばす（ログの大半の行。時間を抑えるため）
+    -e '/[Pp][Aa][Ss][Ss]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee][_-]?[Kk][Ee][Yy]|[Ss][Ee][Ss][Ss][Ii][Oo][Nn][Ii][Dd]|[Pp][Ww][Dd]|[Bb][Ee][Aa][Rr][Ee][Rr]|ncm_|eyJ|xox[abposr]-|xapp-|gh[pousr]_|github_pat_|[Dd][Ii][Ss][Cc][Oo][Rr][Dd]|[Ss][Ll][Aa][Cc][Kk]|[Oo][Ff][Ff][Ii][Cc][Ee]|[Aa][Zz][Uu][Rr][Ee]|[Pp][Oo][Ww][Ee][Rr][Pp][Ll][Aa][Tt]|[Ss][Ii][Gg]([Nn][Aa][Tt][Uu][Rr][Ee])?=/!b'
+    # .env の一覧で値を伏せ済みの行（KEY=***（12 文字）・KEY=（空））はそのまま（長さ・空かどうかは切り分けに使う）
+    -e '/^[A-Za-z0-9_]+=(\*\*\*（[0-9]+ (文字|件)）|（空）)$/b'
+    # ---- Webhook・署名つきの URL（discord・slack・office・azure・powerplatform・sig を含む行だけ）
+    -e '/[Dd][Ii][Ss][Cc][Oo][Rr][Dd]|[Ss][Ll][Aa][Cc][Kk]|[Oo][Ff][Ff][Ii][Cc][Ee]|[Aa][Zz][Uu][Rr][Ee]|[Pp][Oo][Ww][Ee][Rr][Pp][Ll][Aa][Tt]|[Ss][Ii][Gg]([Nn][Aa][Tt][Uu][Rr][Ee])?=/!b ncm_url_end'
+    # Webhook の URL（Discord の別のホスト・版つきの API、Slack の services 以外、Teams の旧形式、Power Automate・Logic Apps）
+    -e 's#(https?://([A-Za-z0-9-]+\.)?discord(app)?\.com/api/(v[0-9]+/)?webhooks/)[^[:space:]"'"$q"'<>]+#\1***#Ig'
+    -e 's#(https?://hooks\.slack\.com/[A-Za-z]+/)[^[:space:]"'"$q"'<>]+#\1***#Ig'
+    -e 's#(https?://[A-Za-z0-9.-]*(webhook\.office|outlook\.office(365)?)\.com(:[0-9]+)?/)[^[:space:]"'"$q"'<>]+#\1***#Ig'
+    #  Logic Apps・Power Automate はポート番号（:443）を残す
+    -e 's#(https?://[A-Za-z0-9.-]+\.(logic\.azure\.com|powerplatform\.com))(:[0-9]+)?/[^[:space:]"'"$q"'<>]+#\1\3/***#Ig'
+    # クエリの署名（sig=・signature=。SAS・署名つき URL）
+    -e 's#([?&]([A-Za-z0-9_-]*-)?(sig|signature)=)[^&[:space:]"'"$q"'<>\#]+#\1***#Ig'
+    -e ':ncm_url_end'
+    # ---- トークンの形（語の頭か、URL エンコードした文字（%20 など）のすぐ後ろから始まるもの）
+    # このアプリの API トークン（ncm_ ＋ 43 文字）。見分けるための先頭 12 文字（ncm_ ＋ 8 文字。画面・DB と同じ）は残す
+    -e 's#'"$bt"'(ncm_[A-Za-z0-9_-]{8})[A-Za-z0-9_-]{32,}#\1\2***#g'
+    # Slack のトークン（xoxb-・xoxp-・xapp- など）・GitHub のトークン（ghp_・gho_・ghs_・github_pat_ など）。種類が分かる先頭は残す
+    -e 's#'"$bt"'(xox[abposr]-|xapp-)[A-Za-z0-9-]{10,}#\1\2***#g'
+    -e 's#'"$bt"'(gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}#\1\2***#g'
+    # JWT（上の規則は 3 つの部分がそれぞれ 10 文字以上の形だけ。ヘッダーと本体が eyJ で始まれば、署名が短くても伏せる）。
+    #  英数字のすぐ後ろの JWT（abceyJ…）も伏せる（語の頭から読み、eyJ の前の部分は残す）
+    -e 's#'"$bt"'([A-Za-z0-9_-]*)eyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*#\1\2***TOKEN***#g'
+    # ヘッダー名の無い Bearer <値>（16 文字以上。区切りは空白・全角の空白・%20）
+    -e 's#'"$bt"'([Bb][Ee][Aa][Rr][Ee][Rr])('"$bl"'+|%20)[A-Za-z0-9_.~+/=-]{16,}#\1\2\3***#g'
+    # ---- キー名と値（キー名のあとに : = タブ , %3D がある行だけ）
+    -e '/'"$b"''"$w"''"$kc"''"$w"'["'"$q"']?('"$bl"'*([:=]|%3[Dd])|'"$bl"'*\t|,)/!b ncm_kv_end'
+    # 秘密でない値は伏せない（伏せすぎを減らす）。キー名と区切りの間に印（\x1f1）を挟んで、以下の規則に当たらないようにし、最後に外す。
+    #  元の行の \x1f は \x1f0 にしておき、最後に戻す（元の行の中身は変えない）。
+    #  対象のキー名（kp）は kc から Authorization・Cookie を除いたもの（行末まで伏せる規則を必ず働かせる）。
+    #  値のあとは「行末」「, か ; と空白（または行末）」「) } ] と空白・区切り（または行末）」だけ（$term）。
+    #  値のすぐ後ろに続きがある形（None,abc・true&abc・VARCHAR abc）は秘密でない値とみなさず、今までどおり伏せる。
+    #  （, と空白のあとは別の項目。$term が区切りの空白を使うので、次の項目のために同じ規則を 2 回当てる）
+    -e 's#\x1f#\x1f0#g'
+    #  SQL のプレースホルダー（$1〜$99・%s・%(name)s・?・キー名を含む :password_hash など。後ろに AND・WHERE などの SQL の語が
+    #  続いてもよい）・null・true・false・None
+    #  （:name は秘密の値と見分けにくいので、キー名を含むものだけ。それぞれ、手がかりの文字列がある行だけに当てる）
+    -e '/([=:]|%3[Dd])([[:blank:]]|\xe3\x80\x80|\xc2\xa0)*(\$[0-9]|%s|%\(|\?|:|null|NULL|[Tt]rue|[Ff]alse|TRUE|FALSE|None)/!b ncm_p1'
+    -e 's#'"$b"'('"$w"''"$kp"''"$tl"'["'"$q"']?)('"$bl"'*([:=]|%3[Dd])'"$bl"'*(\$[0-9]{1,2}|%s|%\([A-Za-z0-9_]*'"$kc"'[A-Za-z0-9_]*\)s|\?|:[A-Za-z0-9_]*'"$kc"'[A-Za-z0-9_]*)('"$term"'| (AND|OR|WHERE|RETURNING|LIMIT|OFFSET|ORDER|GROUP|FROM|IS)([[:space:]]|$)))#\1\2\x1f1\6#g'
+    -e 's#'"$b"'('"$w"''"$kp"''"$tl"'["'"$q"']?)('"$bl"'*([:=]|%3[Dd])'"$bl"'*(\$[0-9]{1,2}|%s|%\([A-Za-z0-9_]*'"$kc"'[A-Za-z0-9_]*\)s|\?|:[A-Za-z0-9_]*'"$kc"'[A-Za-z0-9_]*)('"$term"'| (AND|OR|WHERE|RETURNING|LIMIT|OFFSET|ORDER|GROUP|FROM|IS)([[:space:]]|$)))#\1\2\x1f1\6#g'
+    -e 's#'"$b"'('"$w"''"$kp"''"$tl"'["'"$q"']?)('"$bl"'*([:=]|%3[Dd])'"$bl"'*(null|NULL|true|false|True|False|TRUE|FALSE|None)'"$term"')#\1\2\x1f1\6#g'
+    -e 's#'"$b"'('"$w"''"$kp"''"$tl"'["'"$q"']?)('"$bl"'*([:=]|%3[Dd])'"$bl"'*(null|NULL|true|false|True|False|TRUE|FALSE|None)'"$term"')#\1\2\x1f1\6#g'
+    -e ':ncm_p1'
+    #  10 桁以下の数だけの値で、キー名が長さ・期限・回数などを表すもの（token_ttl_minutes: 60・password_min_length: 12。password: 123456 は伏せる）
+    -e '/[_-]'"$meta"'["'"$q"']?([[:blank:]]|\xe3\x80\x80|\xc2\xa0)*([:=]|%3[Dd])([[:blank:]]|\xe3\x80\x80|\xc2\xa0)*-?[0-9]/!b ncm_p2'
+    -e 's#'"$b"'('"$w"''"$kp"'([_-][A-Za-z0-9]+)*[_-]'"$meta"'["'"$q"']?)('"$bl"'*([:=]|%3[Dd])'"$bl"'*-?[0-9]{1,10}(\.[0-9]+)?'"$term"')#\1\2\x1f1\7#g'
+    -e 's#'"$b"'('"$w"''"$kp"'([_-][A-Za-z0-9]+)*[_-]'"$meta"'["'"$q"']?)('"$bl"'*([:=]|%3[Dd])'"$bl"'*-?[0-9]{1,10}(\.[0-9]+)?'"$term"')#\1\2\x1f1\7#g'
+    -e ':ncm_p2'
+    #  キー名が _FILE・_PATH・_DIR で終わり、値が空か、/・./・../・~・$・ドライブ名（C:\）で始まるもの（ファイルの場所。
+    #  BACKUP_ENCRYPT_PASSPHRASE_FILE=/path。SECRET_KEY_PATH=abc のようにパスでない値は伏せる）
+    -e '/[_-]'"$fpd"'["'"$q"']?([[:blank:]]|\xe3\x80\x80|\xc2\xa0)*([:=]|%3[Dd])/!b ncm_p3'
+    -e 's#'"$b"'('"$w"''"$kp"'([_-][A-Za-z0-9]+)*[_-]'"$fpd"'["'"$q"']?)('"$bl"'*([:=]|%3[Dd])'"$bl"'*(["'"$q"']?(/|\./|\.\./|~|\$|[A-Za-z]:\\)|""|'"$q"''"$q"'|$))#\1\2\x1f1\7#g'
+    -e ':ncm_p3'
+    #  列の型（password_hash: VARCHAR(255) NOT NULL。後ろは NOT NULL・NULL・PRIMARY KEY・UNIQUE・DEFAULT … だけ）
+    -e '/:([[:blank:]]|\xe3\x80\x80|\xc2\xa0)*(VARCHAR|CHAR|TEXT|INTEGER|BIGINT|SMALLINT|BOOLEAN|TIMESTAMP|BYTEA|JSON|UUID|NUMERIC)/!b ncm_p4'
+    -e 's#'"$b"'('"$w"''"$kp"''"$tl"'["'"$q"']?)('"$bl"'*:'"$bl"'*(VARCHAR|CHAR|TEXT|INTEGER|BIGINT|SMALLINT|BOOLEAN|TIMESTAMP|BYTEA|JSONB?|UUID|NUMERIC)(\([0-9, ]+\))?( (NOT )?NULL| PRIMARY KEY| UNIQUE| DEFAULT (-?[0-9]+(\.[0-9]+)?|'"$q"'[^'"$q"']*'"$q"'|NULL|TRUE|FALSE|now\(\)|CURRENT_TIMESTAMP))*'"$term"')#\1\2\x1f1\6#g'
+    -e ':ncm_p4'
+    #  シェルの作業ディレクトリ（PWD=/path・OLDPWD=/path。DB_PWD= は対象外）
+    -e 's#'"$b"'((OLD)?PWD)(=(/|~|\$|$))#\1\2\x1f1\4#g'
+    # 引用符で囲んだ値（JSON・YAML・Python の dict）: "key": "値"・'key' : '値'・key = "値"。閉じる引用符の手前まで。
+    #  \" ・\' は値の中として扱う。上の規則が \ ごと伏せて残った「"続き"」（"***"abc"）・値の中の生の引用符も続けて伏せる
+    -e 's#'"$b"'('"$w"''"$kc"''"$w"'["'"$q"']?'"$bl"'*([:=]|%3[Dd])'"$bl"'*b?")([^"\\]|\\.)*("[^]",:}[:space:]]+)*#\1\2***#g'
+    -e 's#'"$b"'('"$w"''"$kc"''"$w"'["'"$q"']?'"$bl"'*([:=]|%3[Dd])'"$bl"'*b?'"$q"')([^'"$q"'\\]|\\.)*('"$q"'[^]'"$q"',:}[:space:]]+)*#\1\2***#g'
+    #  もう 1 回当てる（1 回目で伏せた「"***"続き"」の続きに、さらに引用符の続きがある形）
+    -e 's#'"$b"'('"$w"''"$kc"''"$w"'["'"$q"']?'"$bl"'*([:=]|%3[Dd])'"$bl"'*b?")([^"\\]|\\.)*("[^]",:}[:space:]]+)*#\1\2***#g'
+    -e 's#'"$b"'('"$w"''"$kc"''"$w"'["'"$q"']?'"$bl"'*([:=]|%3[Dd])'"$bl"'*b?'"$q"')([^'"$q"'\\]|\\.)*('"$q"'[^]'"$q"',:}[:space:]]+)*#\1\2***#g'
+    # 組の形（(b'authorization', b'Bearer …') など。httpx・h11 のヘッダーの表示）。( で始まるものだけ（JSON の配列の要素は対象にしない）
+    -e 's#(\(b?["'"$q"']'"$w"''"$kc"''"$w"'["'"$q"'],'"$bl"'*b?["'"$q"'])[^"'"$q"']*#\1***#g'
+    # 行末まで伏せる（行末の \r は残す）: Authorization・Proxy-Authorization（スキームのあとの値を丸ごと）、Cookie・Set-Cookie、
+    #  パスワード系のキーの「: 値」「 = 値」「<タブ>値」（値に空白・# を含む形）。キーより前（時刻・コンテナ・エラーの種類）は残す
+    -e 's#([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]["'"$q"']?'"$bl"'*[:=]'"$bl"'*)[^"'"$q"'[:space:]](.*[^\r])?#\1***#g'
+    -e 's#([Cc][Oo][Oo][Kk][Ii][Ee]'"$bl"'*:'"$bl"'*)[^"'"$q"'[:space:]](.*[^\r])?#\1***#g'
+    #  コロンのすぐ後ろ（空白なし）の - + ? = } は値にしない（シェルの ${REDIS_PASSWORD:-} を、記録したコマンドの中で伏せない）
+    -e 's#'"$b"'('"$w"''"$pwk"''"$tl"'["'"$q"']?('"$bl"'*:'"$bl"'+|'"$bl"'+='"$bl"'*|='"$bl"'+|'"$bl"'*\t'"$bl"'*))[^"'"$q"'[:space:]](.*[^\r])?#\1\2***#g'
+    -e 's#'"$b"'('"$w"''"$pwk"''"$tl"'["'"$q"']?'"$bl"'*:)[^-+?=}"'"$q"'[:space:]](.*[^\r])?#\1\2***#g'
+    # 引用符の無い key=値・key: 値・key<タブ>値（大文字の PASSWORD=・TOKEN: など）。パスワード系は空白・&・引用符まで、ほかは , ; <> も区切り
+    -e 's#'"$b"'('"$w"''"$pwk"''"$tl"'["'"$q"']?'"$sep"')[^"'"$q"'[:space:]&]+#\1\2***#g'
+    -e 's#'"$b"'('"$w"''"$kc"''"$tl"'["'"$q"']?'"$sep"')[^"'"$q"'[:space:],;&<>]+#\1\2***#g'
+    -e 's#'"$b"'('"$w"''"$kc"''"$tl"'["'"$q"']?'"$bl"'*:)[^-+?=}"'"$q"'[:space:],;&<>][^"'"$q"'[:space:],;&<>]*#\1\2***#g'
+    # 秘密でない値の印を外し、元の行の \x1f を戻す
+    -e 's#\x1f1##g'
+    -e 's#\x1f0#\x1f#g'
+    -e ':ncm_kv_end'
+    # コマンドの引数（--password 値・--token 値。- が 2 つの形だけ）。キー名と値の規則のあとに当てる
+    #  （先に当てると、--token PASSWORD: 値 の PASSWORD: をのみ込んで、そのあとの値が残る）。
+    #  4 回目（LC_ALL=C）だけで当てる（1 回目で当てると、4 回目のキー名と値の規則の前にのみ込んでしまう）。
+    #  そのため、この規則は配列の最後に置く（1 回目は "${more[@]:2:${#more[@]}-4}" で最後の 2 つを除く）
+    -e 's#'"$b"'(--'"$w"''"$kc"''"$tl"')('"$bl"'+)[^-:="'"$q"'[:space:]][^[:space:]]*#\1\2\6***#g'
+  )
+  # more の 1 回目（今のロケール）は、次の行を飛ばす（4 回目の LC_ALL=C だけで伏せる。空白の扱いは $bl でほぼ同じ）。
+  #   1 回目は --key 値 の規則（配列の最後の 2 つ）を除いて当てる
+  #   - ASCII だけの行: どのロケールでも LC_ALL=C と同じ結果になる（二度手間を省く）
+  #   - 256 文字以上の行・UTF-8 として正しくないバイトを含む行: UTF-8 のロケールでは、glibc の正規表現が否定の [^…] を含む規則で
+  #     語を何度も読み直し、時間が長さの 2 乗になる（不正なバイトで区切られた長い行も同じ）。先頭に固定した .{256} で長さを見る
+  #     （.{N} は N が 350 ほどを超えると遅い経路になり、先頭に固定しないと位置ごとに読み直す）
+  sed -E "${rules[@]}" | LC_ALL=C sed -E "${rules[@]}" \
+    | sed -E "${more[@]:0:2}" -e '/[^\t !-~]/!b' -e '/^.{256}/b' -e '/^.*$/!b' "${more[@]:2:${#more[@]}-4}" \
+    | LC_ALL=C sed -E "${more[@]}"
+  ps=("${PIPESTATUS[@]}")   # どの段が失敗しても分かるように、全部を見る
+  [ "${ps[0]}" -eq 0 ] && [ "${ps[1]}" -eq 0 ] && [ "${ps[2]}" -eq 0 ] && [ "${ps[3]}" -eq 0 ]
 }
 # redact の終了コードが 0 以外なら、欠けている可能性を記録する（collect-errors.txt・要約）。集めるのは続ける
 #   redact_note <redact の終了コード> <ROOT からの相対パス>

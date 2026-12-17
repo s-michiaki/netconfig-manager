@@ -1,7 +1,8 @@
 import { ChangeEvent, useState } from "react";
 import { api, errorMessage } from "../api/client";
 import { usePlatforms } from "../platforms";
-import { downloadCsv } from "./CsvButton";
+import { downloadCsv } from "../fileDownload";
+import { useModalA11y } from "../useModal";
 
 const MAX_BYTES = 1024 * 1024; // サーバー（nginx）の上限と同じ 1MB
 
@@ -16,6 +17,7 @@ interface ImportRow {
   status: "ok" | "update" | "error" | "skip";
   new_group: string | null;
   changes: string[]; // 更新する行で、変える項目の列名（値は含まない）
+  clears?: string[]; // changes のうち「外す・空にする」項目（古い backend では無い）
   errors: string[];
   warnings: string[];
   device_id?: string | null; // 更新する行の、対象の機器の ID
@@ -24,6 +26,7 @@ interface ImportRow {
 interface ImportResult {
   dry_run: boolean;
   encoding: "utf-8" | "shift_jis";
+  format?: "csv" | "tsv"; // 読み込んだ形式（古い backend では無い。無ければ CSV）
   total: number;
   ok: number;
   error: number;
@@ -46,6 +49,12 @@ const STATUS_LABEL: Record<ImportRow["status"], [string, string]> = {
   skip: ["スキップ", "badge-neutral"],
 };
 
+/** 確認の表の「変える項目」。外す項目は文字で「（外す）」と区別する（色だけに頼らない） */
+function changeText(r: ImportRow): string {
+  const clears = new Set(r.clears ?? []);
+  return r.changes.map((c) => (clears.has(c) ? `${c}（外す）` : c)).join("、");
+}
+
 /** CSV から機器をまとめて登録する（内容を確認 → 登録する、の 2 段階。ファイルはサーバーで解釈する） */
 export default function DeviceImportModal({ onClose, onDone }: { onClose: () => void; onDone: (created: number, updated: number) => void }) {
   const [file, setFile] = useState<File | null>(null);
@@ -55,6 +64,7 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
   const [result, setResult] = useState<ImportResult | null>(null);
   const [done, setDone] = useState<ImportResult | null>(null);
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy || (result != null && done == null));
   const [error, setError] = useState("");
   const { platforms } = usePlatforms();
 
@@ -69,7 +79,7 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
       setError("ファイルが大きすぎます（1MB まで）。ファイルを分けてください");
       return;
     }
-    setError(f.name.toLowerCase().endsWith(".csv") ? "" : "拡張子が .csv ではありません。CSV ファイルか確認してください");
+    setError(/\.(csv|tsv|txt)$/i.test(f.name) ? "" : "拡張子が .csv・.tsv・.txt ではありません。CSV か TSV のファイルか確認してください");
     setFile(f);
   };
 
@@ -110,7 +120,7 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
   return (
     // 確認結果を誤って失わないよう、外側のクリックでは閉じない
     <div className="modal-overlay">
-      <div className="modal imp-modal" role="dialog" aria-label="CSV から機器を登録">
+      <div ref={dlg} className="modal imp-modal" role="dialog" aria-label="CSV から機器を登録">
         <p className="modal-title">CSV から機器を登録</p>
         <div className="imp-warn">
           CSV にはパスワードが<strong>そのまま（平文で）</strong>書かれます。{"取り込みが終わったら、このファイルをパソコン"
@@ -137,6 +147,8 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
               {"1 行目は列の見出しです（台帳 CSV と同じ見出し＋「ユーザー名」「パスワード」など）。"
                 + "機種は ID か表示名、グループ・踏み台・認証情報プロファイルは登録済みの名前で指定します（グループは下の選択で新しく作れます）"
                 + "（認証情報プロファイルを指定した行は、ユーザー名・パスワードを空にします）。設置場所・担当・タグの列は任意です（タグは ; 区切りで複数）。SSH 鍵は CSV では登録できません。"
+                + "タブ区切り（TSV。Excel のセルをコピーして保存したもの）も、1 行目の見出しを見て自動で読みます（拡張子は .csv・.tsv・.txt のどれでもかまいません）。"
+                + "更新のとき、グループ・踏み台・認証情報プロファイル・説明・設置場所・担当・タグの欄に (なし) とだけ書くと、その項目を外します（空欄は「変えない」）。"
                 + "Excel で編集すると、数字だけ・先頭が 0 のパスワードが変わることがあります（列を「文字列」にしてください）。"}
             </p>
             <div className="imp-pick">
@@ -144,7 +156,7 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
                 .catch((e) => setError(errorMessage(e)))}>ひな形をダウンロード</button>
               <label className="btn">
                 ファイルを選ぶ
-                <input type="file" accept=".csv,text/csv" style={{ display: "none" }} onChange={pick} aria-label="CSV ファイル" />
+                <input type="file" accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values" style={{ display: "none" }} onChange={pick} aria-label="CSV / TSV ファイル" />
               </label>
               <span className="imp-file">{file ? file.name : "ファイルが選ばれていません"}</span>
             </div>
@@ -173,6 +185,7 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
                   <b className={result.error ? "imp-ng" : ""}>{result.error}</b> 件 / スキップ {result.skip} 件
                   <span className="topo-muted">（{result.encoding === "shift_jis" ? "Shift_JIS" : "UTF-8"} として読み込みました）</span>
                 </p>
+                {result.format === "tsv" && <p className="topo-small">タブ区切り（TSV）として読みました</p>}
                 {result.groups_to_create.length > 0 && (result.error === 0 || skipErrors) && (
                   <p className="topo-small">新しく作るグループ: {result.groups_to_create.join("、")}</p>
                 )}
@@ -198,7 +211,7 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
                           <td>
                             <span className={`badge ${STATUS_LABEL[r.status][1]}`}>{STATUS_LABEL[r.status][0]}</span>
                             {r.status === "update" && r.changes.length > 0 && (
-                              <div className="imp-msg topo-muted">変える項目: {r.changes.join("、")}
+                              <div className="imp-msg topo-muted">変える項目: {changeText(r)}
                                 {r.changes.some((c) => c === "パスワード" || c === "Enable パスワード")
                                   && "（パスワード・Enable パスワードは今の値と比べられないため、値があれば変更として扱います）"}</div>
                             )}

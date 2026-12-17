@@ -1,19 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
+import { useModalA11y } from "../useModal";
+import { refsText, type TagRefs } from "../tagRefsText";
 
 /** setting_count: 設定（メンテナンス時間帯・スケジュール・通知設定）から参照されている数。機器 0 台でも参照があれば出る */
 interface TagRow { id: string; name: string; device_count: number; setting_count?: number; }
 
 /** GET /api/tags/unattached（管理者だけ）: どの機器にも付いていないが、設定から参照されているタグと参照元の件数 */
-interface TagRefs { maintenance: number; schedule: number; notification: number; }
 interface UnattachedTag { id: string; name: string; refs: TagRefs; }
-
-/** 「メンテナンス時間帯 1 件・通知設定 2 件」 */
-export function refsText(r: TagRefs): string {
-  const parts = [["メンテナンス時間帯", r.maintenance], ["スケジュール", r.schedule], ["通知設定", r.notification]] as const;
-  return parts.filter(([, n]) => n > 0).map(([label, n]) => `${label} ${n} 件`).join("・") || "参照なし";
-}
 
 /** 「2台」「2台・設定 1 件」「機器 0 台・設定 1 件」 */
 function countText(t: TagRow): string {
@@ -33,6 +28,7 @@ export default function TagManagerModal({ onClose, onChanged }: { onClose: () =>
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy);
   const { can } = useAuth();
   const isAdmin = can(PERM.USER_ADMIN);
   const [unattached, setUnattached] = useState<Record<string, UnattachedTag>>({});
@@ -93,7 +89,7 @@ export default function TagManagerModal({ onClose, onChanged }: { onClose: () =>
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal grp-modal" role="dialog" aria-label="タグの管理" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal grp-modal" role="dialog" aria-label="タグの管理" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">タグの管理</p>
         <p className="topo-muted topo-small" style={{ marginBottom: 8 }}>
           名前を変えると、そのタグが付いているすべての機器に反映されます。全角と半角・大文字と小文字だけが違う別のタグがあるときは、2 つを統合します
@@ -111,7 +107,7 @@ export default function TagManagerModal({ onClose, onChanged }: { onClose: () =>
                 <>
                   <input value={editing.name} maxLength={60} autoFocus aria-label={`タグ「${t.name}」の新しい名前`}
                     onChange={(e) => setEditing({ id: t.id, name: e.target.value })}
-                    onKeyDown={(e) => { if (e.key === "Enter" && !busy) save(); if (e.key === "Escape") setEditing(null); }} />
+                    onKeyDown={(e) => { if (e.key === "Enter" && !busy) save(); if (e.key === "Escape") { e.preventDefault(); setEditing(null); } }} />
                   <button className="btn btn-primary" disabled={busy || !editing.name.trim()} onClick={save}>変更</button>
                   <button className="btn" disabled={busy} onClick={() => setEditing(null)}>やめる</button>
                 </>

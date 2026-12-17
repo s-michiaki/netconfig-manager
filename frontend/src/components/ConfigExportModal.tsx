@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { api, errorMessage } from "../api/client";
-import { downloadFilePost } from "./CsvButton";
+import { downloadFilePost } from "../fileDownload";
 import RedactedNote from "./RedactedNote";
+import { useModalA11y } from "../useModal";
 
 interface Group { id: string; name: string; device_count: number; }
 interface Device { id: string; name: string; group_name: string | null; }
@@ -17,6 +18,7 @@ export default function ConfigExportModal({ devices, onClose }: { devices: Devic
   const [groupIds, setGroupIds] = useState<string[]>([]);
   const [deviceIds, setDeviceIds] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -45,7 +47,7 @@ export default function ConfigExportModal({ devices, onClose }: { devices: Devic
 
   return (
     <div className="modal-overlay" onClick={busy ? undefined : onClose}>
-      <div className="modal cmp-modal" role="dialog" aria-label="コンフィグをまとめて保存" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal cmp-modal" role="dialog" aria-label="コンフィグをまとめて保存" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">コンフィグをまとめて保存（ZIP）</p>
         <p className="hist-note">
           選んだ機器の最新のコンフィグを、機器ごとに 1 ファイルにして ZIP でダウンロードします（グループ名のフォルダーに分かれます）。

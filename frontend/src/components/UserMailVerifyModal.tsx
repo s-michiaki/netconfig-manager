@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, errorMessage } from "../api/client";
 import { fmtDateTime } from "../dateTimeFormat";
+import { useModalA11y } from "../useModal";
 
 /** GET /api/notifications/users/{id}/email-verify の応答 */
 export interface UserEmailVerify {
@@ -20,16 +21,11 @@ export default function UserMailVerifyModal({ userId, username, onClose }: { use
   const [error, setError] = useState("");
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState("");
+  const dlg = useModalA11y(onClose, busy !== "");
 
   const load = useCallback(() => api.get<UserEmailVerify>(`/notifications/users/${userId}/email-verify`)
     .then((r) => setData(r.data)).catch((e) => setError(errorMessage(e))), [userId]);
   useEffect(() => { load(); }, [load]);
-  // Esc キーで閉じる（モーダルに共通の部品は無いので、この部品だけで受ける）
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
 
   const approve = async (address: string) => {
     if (!confirm(`「${username}」の宛先 ${address} を、確認のメールなしで確認済みにしますか？\n` +
@@ -49,7 +45,7 @@ export default function UserMailVerifyModal({ userId, username, onClose }: { use
   const items = data?.email_verify ?? [];
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" role="dialog" aria-label={`通知の宛先: ${username}`} onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" role="dialog" aria-label={`通知の宛先: ${username}`} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">通知のメールの宛先: {username}</p>
         <p style={{ marginTop: 0, fontSize: 13 }}>
           本人が登録したメールアドレスは、確認のメールで確かめるまで通知を送りません。確認のメールが届かない・続けて送れないときは、

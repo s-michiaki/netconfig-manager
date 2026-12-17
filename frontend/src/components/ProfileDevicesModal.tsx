@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errorMessage } from "../api/client";
 import type { CredentialProfile } from "../pages/CredentialProfilesPage";
+import { useModalA11y } from "../useModal";
+import { MAX_REASSIGN } from "../profileDevices";
 
 /** プロファイルを使っている機器（認証情報は含まない） */
 export interface ProfileDevice {
@@ -27,7 +29,6 @@ const PAGE_SIZE = 100;
 
 /** 事前確認をしたときの選択（付け替え先と機器）。今の選択と違えば、確認を取り直させる */
 const selectionKey = (targetId: string, ids: Iterable<string>) => `${targetId}|${[...ids].sort().join(",")}`;
-export const MAX_REASSIGN = 500; // 1 回に付け替えられる台数（backend の MAX_REASSIGN と同じ）
 
 /** 実行のエラー（403: 付け替えられない機器と理由）を、機器の名前つきの文にする */
 function reassignErrorMessage(e: unknown): string {
@@ -56,6 +57,7 @@ export default function ProfileDevicesModal({ profile, profiles, canWrite, onClo
   const [error, setError] = useState("");
   const [done, setDone] = useState("");
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy);
   // 付け替えは、付け替え元のプロファイルも使用できる人だけ（backend と同じ判定。最終的な確かめは backend）
   const canReassign = canWrite && profile.can_use;
 
@@ -124,7 +126,7 @@ export default function ProfileDevicesModal({ profile, profiles, canWrite, onClo
   return (
     <div className="modal-overlay" onClick={() => { if (!busy) onClose(); }}>
       {/* 応答待ちの間は閉じない（付け替えの実行中に閉じると、成功の応答が捨てられて一覧が古いまま残るため） */}
-      <div className="modal" style={{ width: 720 }} onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" style={{ width: 720 }} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">使っている機器: {profile.name}</p>
         {done && <p className="form-hint platform-note" style={{ margin: "0 0 12px" }}>ⓘ {done}</p>}
         {error && <p className="form-error">{error}</p>}

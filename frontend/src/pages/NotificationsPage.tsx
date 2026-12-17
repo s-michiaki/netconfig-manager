@@ -4,6 +4,7 @@ import { PERM, useAuth } from "../auth";
 import MailServerTab from "../components/MailServerTab";
 import HelpLink from "../components/HelpLink";
 import { SavedTagSelector, type TagCount, type TagRef } from "../components/TagSelector";
+import { useModalA11y } from "../useModal";
 
 /**
  * 通知（Discord / Slack / Teams / メール）: コンフィグの変更・コンプライアンス違反の発生・収集の失敗・機器情報の変化
@@ -542,6 +543,7 @@ function GroupModal({
   const [form, setForm] = useState<FormState>(initForm(group?.notification ?? null));
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy);
 
   const save = async () => {
     setBusy(true); setError("");
@@ -559,7 +561,7 @@ function GroupModal({
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" style={{ width: 620, maxWidth: "95vw" }} onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" style={{ width: 620, maxWidth: "95vw" }} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{group ? "ユーザーグループの編集" : "ユーザーグループの作成"}</p>
         <div className="form-group">
           <label className="form-label" htmlFor="ug-name">名前</label>

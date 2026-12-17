@@ -2,7 +2,9 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
 import HelpLink from "../components/HelpLink";
+import ModalDialog from "../components/ModalDialog";
 import { fmtBps } from "../monitoringFormat";
+import { useModalA11y } from "../useModal";
 
 /**
  * モニタリング（試験導入）
@@ -429,12 +431,12 @@ function FwTab() {
           </p>
           {raw != null && (
             <div className="modal-overlay" onClick={() => setRaw(null)}>
-              <div className="modal mon-raw" onClick={(e) => e.stopPropagation()}>
+              <ModalDialog onClose={() => setRaw(null)} className="modal mon-raw">
                 <p className="modal-title">取得した出力（{dev.name}）</p>
                 <p className="topo-muted topo-small">ヒット数を正しく読めないときの確認用です。表示が合わない場合はこの内容を開発者に伝えてください。</p>
                 <pre className="mono">{raw}</pre>
                 <div className="btn-row"><button className="btn" onClick={() => setRaw(null)}>閉じる</button></div>
-              </div>
+              </ModalDialog>
             </div>
           )}
         </>
@@ -458,6 +460,7 @@ function SnmpModal({ d, onClose, onSaved }: { d: SnmpDevice; onClose: () => void
   const [error, setError] = useState("");
   const [test, setTest] = useState("");
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy);
 
   const save = async (andTest: boolean) => {
     setBusy(true);
@@ -487,7 +490,7 @@ function SnmpModal({ d, onClose, onSaved }: { d: SnmpDevice; onClose: () => void
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">SNMP 設定: {d.name}（{d.hostname}）</p>
         {d.via_jump && <p className="form-error">この機器は踏み台経由です。SNMP はサーバーから機器へ UDP で直接届く必要があります。</p>}
         <label className="form-check" style={{ marginBottom: 10 }}>

@@ -8,6 +8,7 @@ import MfaModal from "./components/MfaModal";
 import { IdleGuard } from "./idle";
 import DevicesPage from "./pages/DevicesPage";
 import LoginPage from "./pages/LoginPage";
+import { useModalA11y } from "./useModal";
 
 /**
  * 画面ごとに分割して必要なときだけ読み込む（初回表示を軽くする。構成図の React Flow・ターミナルの xterm.js など）
@@ -147,6 +148,7 @@ function writeNavOpen(username: string | undefined, ids: string[]) {
 }
 
 function PasswordModal({ onClose }: { onClose: () => void }) {
+  const dlg = useModalA11y(onClose);
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
   const [revokeTokens, setRevokeTokens] = useState(false);
@@ -183,7 +185,7 @@ function PasswordModal({ onClose }: { onClose: () => void }) {
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">パスワード変更</p>
         {done ? (
           <p style={{ marginBottom: 16 }}>パスワードを変更しました。</p>

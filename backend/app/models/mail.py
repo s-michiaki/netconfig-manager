@@ -60,7 +60,7 @@ class MailAddressVerification(Base):
     利用者の通知設定（owner_type = user）の宛先だけが対象。グループの通知設定は管理者だけが変えられるので確認しない
     （services/mail_verify.py）。確認のトークンは SHA-256 のハッシュだけを保存する（生の値はメールの中だけ）。
     status: pending（確認待ち）/ verified（確認済み）。verified_via: mail（本人が確認）/ admin（管理者が登録）/
-    migration（0046 で既存の宛先を確認済みにした）
+    admin_ok（管理者が、ほかの利用者の宛先を確認済みにした。v1.81.0）/ migration（0046 で既存の宛先を確認済みにした）
     """
 
     __tablename__ = "mail_address_verifications"

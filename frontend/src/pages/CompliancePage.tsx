@@ -7,6 +7,7 @@ import { usePlatforms } from "../platforms";
 import HelpLink from "../components/HelpLink";
 import RedactedNote from "../components/RedactedNote";
 import { commandsOf, describe, isCommentLine, patternAllowed, patternFromDetail } from "../complianceFix";
+import { useModalA11y } from "../useModal";
 
 type Severity = "high" | "medium" | "low";
 type Status = "pass" | "fail" | "error" | "exempt";
@@ -189,6 +190,7 @@ function ExceptionModal({
   const [expires, setExpires] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const dlg = useModalA11y(onClose, saving);
   const candidates = devices.filter((d) => !rule.platforms.length || rule.platforms.includes(d.platform));
   const suggestions = allowPattern
     ? Array.from(new Set(details.map((d) => patternFromDetail(rule, d)).filter((x): x is string => !!x)))
@@ -223,7 +225,7 @@ function ExceptionModal({
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal cmp-modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal cmp-modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">例外の登録</p>
         <p className="topo-muted topo-small" style={{ marginBottom: 10 }}>
           承認済みの逸脱を登録すると、違反ではなく「除外」として扱います（違反の件数に数えません）。
@@ -305,6 +307,7 @@ function RuleModal({
   const [form, setForm] = useState<RuleInput>(() => ({ ...EMPTY_RULE, ...(rule ?? {}) }));
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const dlg = useModalA11y(onClose, saving);
   const [testDevice, setTestDevice] = useState("");
   const [testResult, setTestResult] = useState<null | { applicable: boolean; has_config: boolean; status: Status | null; details: string[] }>(null);
   const [testing, setTesting] = useState(false);
@@ -353,7 +356,7 @@ function RuleModal({
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal cmp-modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal cmp-modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{isEdit ? "ルールの編集" : "ルールの追加"}</p>
         <div className="form-group">
           <label className="form-label" htmlFor="r-name">名前</label>
@@ -504,6 +507,7 @@ function TemplateModal({
   const [open, setOpen] = useState<string | null>(null); // 直し方を開いているひな形
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy);
   useEffect(() => {
     api.get("/compliance/templates").then((r) => { setTemplates(r.data); setLoaded(true); }).catch((e) => setError(errorMessage(e)));
   }, []);
@@ -555,7 +559,7 @@ function TemplateModal({
   };
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal cmp-modal cmp-modal-wide" role="dialog" aria-label="テンプレートから追加" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal cmp-modal cmp-modal-wide" role="dialog" aria-label="テンプレートから追加" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">テンプレートから追加</p>
         <p className="topo-muted topo-small" style={{ marginBottom: 10 }}>
           よく使う設定基準のひな形です。機種と分野で絞り込み、まとめて選んで追加できます。追加後に編集できます。

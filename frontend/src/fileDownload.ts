@@ -1,0 +1,53 @@
+import axios from "axios";
+import { api } from "./api/client";
+import { filenameOf } from "./downloadName";
+
+/** 受け取った blob をファイルとして保存する */
+function saveBlob(data: Blob, disposition: string, fallback: string) {
+  const url = URL.createObjectURL(data);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filenameOf(disposition, fallback);
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+/**
+ * blob で受け取ると、エラーの応答（{"detail": "..."}）も blob になり、errorMessage で理由を表示できない。
+ * JSON に読み直してから投げ直す（429「前の検索が終わるまでお待ちください」などを画面に出すため）
+ */
+async function withJsonError<T>(request: () => Promise<T>): Promise<T> {
+  try {
+    return await request();
+  } catch (err) {
+    if (axios.isAxiosError(err) && err.response?.data instanceof Blob) {
+      try {
+        err.response.data = JSON.parse(await err.response.data.text());
+      } catch {
+        // JSON でなければそのまま（errorMessage の既定の文言になる）
+      }
+    }
+    throw err;
+  }
+}
+
+/** ファイルをダウンロードする（認証ヘッダーが要るため blob で受け取る） */
+export async function downloadFile(path: string, params: Record<string, unknown>, fallback: string) {
+  const r = await withJsonError(() => api.get<Blob>(path, { params, responseType: "blob" }));
+  saveBlob(r.data, String(r.headers["content-disposition"] ?? ""), fallback);
+}
+
+/**
+ * 条件を本文で送ってダウンロードする（検索語など URL・アクセスログに残したくない条件用）。
+ * 応答ヘッダーを返す（件数などを画面で知らせるため）
+ */
+export async function downloadFilePost(path: string, body: unknown, fallback: string, timeoutMs?: number) {
+  const r = await withJsonError(() => api.post<Blob>(path, body, { responseType: "blob", ...(timeoutMs !== undefined && { timeout: timeoutMs }) }));
+  saveBlob(r.data, String(r.headers["content-disposition"] ?? ""), fallback);
+  return r.headers;
+}
+
+/** 絞り込みと同じ条件で CSV をダウンロードする */
+export const downloadCsv = downloadFile;

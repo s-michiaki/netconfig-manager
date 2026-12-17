@@ -9,7 +9,8 @@ test("すべての画面をエラーなく開ける", async ({ page }) => {
   await login(page);
   for (const path of PAGES) {
     await openNav(page, path);
-    await expect(page).toHaveURL(new RegExp(`${path}$`));
+    // 構成図は読み込み後に最後に開いた図（/topology/<id>）へ移る（csp.spec.ts と同じ扱い。openNav が画面の切り替わりまで待つので、移ったあとの URL を見る）
+    await expect(page).toHaveURL(path === "/topology" ? /\/topology\/[\w-]+$/ : new RegExp(`${path}$`));
     await expect(page.locator(".page-title").first()).toBeVisible();
   }
   // URL のパラメータで開く画面
@@ -44,4 +45,20 @@ test("システム状態にバックアップの項目があり、記録の無�
   await expect(card.locator(".badge")).toHaveText("—");
   await expect(card).toContainText("定期バックアップ");
   await expect(page.locator(".sys-note")).toContainText("バックアップは失敗するたびに通知");
+});
+
+test("行き先の画面のファイルの読み込みが遅くても、openNav は画面が切り替わってから戻る（前の画面のボタンを押さない）", async ({ page }) => {
+  await login(page);
+  await page.waitForLoadState("networkidle");
+  // 開発サーバーが配る MaintenancePage のファイルを遅らせ、URL だけ先に変わって前の画面が残る状態を作る
+  await page.route(/\/src\/pages\/MaintenancePage\.tsx/, async (route) => {
+    await new Promise((r) => setTimeout(r, 1500));
+    await route.continue();
+  });
+  await openNav(page, "/maintenance");
+  // ここでは画面の見出しを待たずにすぐ押す（openNav が待つことを確かめる）。
+  // デバイス管理にも同じ名前の「＋ 追加」がある。前の画面のものを押すと、デバイス追加が開いてすぐ消える
+  await page.getByRole("button", { name: "＋ 追加" }).click();
+  await expect(page.getByRole("dialog", { name: "メンテナンス時間帯の追加" })).toBeVisible();
+  await expect(page.locator(".page-title").first()).toContainText("メンテナンス時間帯");
 });

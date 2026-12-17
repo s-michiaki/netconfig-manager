@@ -15,7 +15,8 @@ vi.mock("../auth", async (orig) => ({
   useAuth: () => ({ me: null, can: (p: string) => p !== "user:admin" || isAdmin.v, reload: async () => undefined }),
 }));
 
-import TagManagerModal, { refsText } from "../components/TagManagerModal";
+import TagManagerModal from "../components/TagManagerModal";
+import { refsText } from "../tagRefsText";
 import UserMailVerifyModal from "../components/UserMailVerifyModal";
 
 beforeEach(() => {

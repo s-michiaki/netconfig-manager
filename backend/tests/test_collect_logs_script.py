@@ -238,10 +238,15 @@ def test_redis_password_is_passed_inside_container_and_redacted(env):
 
 
 FAKE_SED = """#!/bin/bash
-# 偽の sed: redact() の sed（規則に powerplatform を含む）だけ、環境変数 FAKE_SED_FAIL（first / second）の段で失敗させる。
-#   first = 今のロケールの 1 回目、second = LC_ALL=C の 2 回目。FAKE_SED_MODE=partial は、伏せ字をしたあとに失敗する（途中で切れる想定）
-if [[ "$*" == *powerplatform* ]]; then
-  stage=first; [ "${LC_ALL:-}" = "C" ] && stage=second
+# 偽の sed: redact() の 4 つの段を見分け、環境変数 FAKE_SED_FAIL（1〜4）の段だけを失敗させる。
+#   1 = 今までの規則（rules）・今のロケール、2 = rules・LC_ALL=C、3 = 足した規則（more）・今のロケール、4 = more・LC_ALL=C。
+#   rules の段は規則に「PRIVATE KEY」を、more の段は「ncm_url_end」を含む（もう一方には無い）。
+#   FAKE_SED_MODE=partial は、伏せ字をしたあとに失敗する（途中で切れる想定）。FAKE_SED_SEEN に通った段を書く
+stage=""
+if [[ "$*" == *"PRIVATE KEY"* ]]; then stage=1; elif [[ "$*" == *ncm_url_end* ]]; then stage=3; fi
+if [ -n "$stage" ]; then
+  [ "${LC_ALL:-}" = "C" ] && stage=$((stage + 1))
+  [ -z "${FAKE_SED_SEEN:-}" ] || echo "$stage" >> "$FAKE_SED_SEEN"
   if [ "$stage" = "${FAKE_SED_FAIL:-}" ]; then
     [ "${FAKE_SED_MODE:-}" = "partial" ] && "$FAKE_REAL_SED" "$@" | head -n 2
     cat > /dev/null
@@ -252,16 +257,34 @@ exec "$FAKE_REAL_SED" "$@"
 """
 
 
-@pytest.mark.parametrize("stage", ["first", "second"])
-@pytest.mark.parametrize("mode", ["empty", "partial"])
-def test_redact_failure_is_recorded_and_never_leaks_plaintext(env, stage, mode):
-    """sed が失敗しても、collect-errors.txt と要約に記録し、平文は出さない。ほかのログは集め続け、終了コードは 0"""
-    tmp_path, e = env
+def _fake_sed(tmp_path):
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     sed = stubs / "sed"
     sed.write_text(FAKE_SED)
     sed.chmod(0o755)
+    return stubs
+
+
+def test_fake_sed_tells_the_four_stages_apart(env):
+    """偽の sed が 4 つの段を見分けられること（どの段も、ほかの段と一緒に失敗させていない）"""
+    tmp_path, e = env
+    stubs = _fake_sed(tmp_path)
+    seen = tmp_path / "seen.txt"
+    r = run(e, PATH=f"{stubs}:{os.environ['PATH']}", FAKE_REAL_SED=shutil.which("sed"), FAKE_SED_FAIL="",
+            FAKE_SED_SEEN=str(seen), LC_ALL="en_US.UTF-8")
+    assert r.returncode == 0, r.stdout + r.stderr
+    stages = seen.read_text().split()
+    # redact の呼び出しごとに 1〜4 が 1 回ずつ
+    assert set(stages) == {"1", "2", "3", "4"} and all(stages.count(x) == stages.count("1") for x in "234"), stages
+
+
+@pytest.mark.parametrize("stage", ["1", "2", "3", "4"])
+@pytest.mark.parametrize("mode", ["empty", "partial"])
+def test_redact_failure_is_recorded_and_never_leaks_plaintext(env, stage, mode):
+    """どの段の sed（1 段だけ）が失敗しても、collect-errors.txt と要約に記録し、平文は出さない。ほかのログは集め続け、終了コードは 0"""
+    tmp_path, e = env
+    stubs = _fake_sed(tmp_path)
     r = run(e, PATH=f"{stubs}:{os.environ['PATH']}", FAKE_REAL_SED=shutil.which("sed"), FAKE_SED_FAIL=stage,
             FAKE_SED_MODE=mode, LC_ALL="en_US.UTF-8")
     assert r.returncode == 0, r.stdout + r.stderr
@@ -410,3 +433,376 @@ def test_redact_hides_secrets_with_invalid_utf8_bytes(locale):
     lines = out.decode("utf-8", "surrogateescape").splitlines()
     assert lines[0] == "パスワード: password=*** です" and lines[1] == "http://***@h.example.test/x 日本語"
     assert lines[2] == "2026-12-12 警告 ログの本文　全角の空白 https://h.example.test/ok ops@example.com"
+
+
+# ---- v1.82.0: トークン・ヘッダー・キーと値の伏せ字（既存の規則のあとに、さらに伏せるだけの規則を別の sed で通す）
+
+# master（v1.81.0）の redact() が伏せていた入力: (入力, 出力に残ってはいけない秘密)。新しい規則を足しても必ず伏せる
+MASTER_MASKED_V181 = [
+    ("password=Hunter2-plain", "Hunter2-plain"),
+    ("Password: Zq1-colon", "Zq1-colon"),
+    ("token: abcDEF123", "abcDEF123"),
+    ('{"access_token": "Zq2-json"}', "Zq2-json"),
+    ("X-Auth-Token: Zq3-header", "Zq3-header"),
+    ("client_secret=Zq4-query&x=1", "Zq4-query"),
+    ('192.0.2.1 - - [17/Dec/2026:10:00:00 +0900] "GET /verify-mail?token=Zq5-nginx HTTP/1.1" 200 612', "Zq5-nginx"),
+    ("https://hooks.slack.com/services/T000/B000/Zq6slack", "Zq6slack"),
+    ("https://discord.com/api/webhooks/123/Zq7discord", "Zq7discord"),
+    ("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.Zq8c2lnbmF0dXJl", "Zq8c2lnbmF0dXJl"),
+    ("api_key=Zq9-key;x", "Zq9-key"),
+    ("パスワード: password=Zq10-ja です", "Zq10-ja"),
+    ("Cookie: csrftoken=Zq11-cookie", "Zq11-cookie"),
+    ('AuthError("password=Zq12-celery")', "Zq12-celery"),
+]
+
+
+@pytest.mark.parametrize("line, secret", MASTER_MASKED_V181)
+def test_redact_v182_keeps_everything_v181_masked(line, secret):
+    out = _redact(f"2026-12-17T10:00:00Z ERROR {line} 本文\n")
+    assert secret not in out and "***" in out and out.startswith("2026-12-17T10:00:00Z ERROR "), out
+
+
+# v1.82.0 で新しく伏せる入力: (入力, 出力に残ってはいけない秘密)
+NEWLY_MASKED_V182 = [
+    # Authorization（スキームを問わず、値を丸ごと）・Proxy-Authorization
+    ("Authorization: Bearer Zq20-opaque-token-value", "Zq20"),
+    ("Authorization: Basic Zq21dXNlcjpwYXNz", "Zq21"),
+    ("Authorization: Token Zq22", "Zq22"),
+    ('Authorization: Digest username="admin", response="Zq23"', "Zq23"),
+    ("Proxy-Authorization: Basic Zq24", "Zq24"),
+    ('{"Authorization": "Bearer Zq25"}', "Zq25"),
+    ("headers={'Authorization': 'Bearer Zq26', 'Accept': '*/*'}", "Zq26"),
+    ("[(b'host', b'h'), (b'authorization', b'Bearer Zq27')]", "Zq27"),
+    # ヘッダー名の無い Bearer（16 文字以上）・API トークン（ncm_。先頭 12 文字は残す）・METRICS_TOKEN（Bearer で送る）
+    ("retry with Bearer Zq28abcdefghijklmnop failed", "Zq28"),
+    ("used ncm_abcd1234Zq29efghijklmnopqrstuvwxyz0123456789", "Zq29"),
+    ("Authorization: Bearer 0123456789abcdef0123456789abcdefZq30", "Zq30"),
+    # Cookie・Set-Cookie（値を丸ごと）
+    ("Cookie: session=Zq31; csrftoken=abc", "Zq31"),
+    ("Set-Cookie: sid=Zq32; Path=/; HttpOnly", "Zq32"),
+    # パスワードの「: 値」の形（コロンの前後の空白・タブ・= の前後の空白・値の中の空白と #）
+    ("Password : Zq33", "Zq33"),
+    ("password = Zq34", "Zq34"),
+    ('"password" : "Zq35"', "Zq35"),
+    ("password\tZq36", "Zq36"),
+    ('password: "a b Zq37"', "Zq37"),
+    ("password: a Zq38", "Zq38"),
+    ("Password:  Zq39", "Zq39"),
+    ("password: 'a Zq40'", "Zq40"),
+    ('"password": "a\\"Zq41"', "Zq41"),
+    ("password=a;Zq42", "Zq42"),
+    # 大文字のキー・キー名を含む長い名前・コマンドの引数
+    ("PASSWORD=Zq43", "Zq43"),
+    ("METRICS_TOKEN=Zq44", "Zq44"),
+    ("X-Api-Key=Zq45", "Zq45"),
+    ("cmd --password Zq46 --host h", "Zq46"),
+    ("cmd --api-key Zq47", "Zq47"),
+    # Webhook の URL（Discord の別のホスト・版つき、Slack の services 以外、Teams の旧形式、Logic Apps の sig）
+    ("https://canary.discord.com/api/v10/webhooks/123/Zq48", "Zq48"),
+    ("https://hooks.slack.com/workflows/T000/Zq49", "Zq49"),
+    ("https://example.webhook.office.com/webhookb2/Zq50/IncomingWebhook/x", "Zq50"),
+    ("https://prod-01.japaneast.logic.azure.com:443/workflows/Zq51/triggers/manual/paths/invoke?sig=Zq52", "Zq5"),
+    ("https://storage.example.test/a.bin?sv=2024&sig=Zq53&se=1", "Zq53"),
+    # JWT（署名が短いもの）
+    ("jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.Zq54", "Zq54"),
+    # 単独の Slack・GitHub のトークン（BACKUP_POST_COMMAND などに書かれたもの）
+    # トークンの形の文字列は、隣り合う文字列に分けて書く（GitHub の秘密の検出が、テスト用の値を本物と見て push を止めるため）
+    ("curl -H x xo" "xb-123456789012-Zq55abcdefghij", "Zq55"),
+    ("xa" "pp-1-A0123-Zq56abcdefghij", "Zq56"),
+    ("git clone https://x.example.test gh" "p_Zq57abcdefghijklmnopqrstuvwxyz", "Zq57"),
+    ("github_" "pat_11ABCDEFG0_Zq58abcdefghijklmnopqrstuvwxyz", "Zq58"),
+    # パスワード系以外のキーとタブ区切り・URL エンコードした = ・private key・sessionid・pwd
+    ("refresh_token\tZq59", "Zq59"),
+    ("Api-Key\tZq60", "Zq60"),
+    ("https://h.example.test/cb?state=x%26token%3DZq61%26y", "Zq61"),
+    ('{"privateKey": "Zq62"}', "Zq62"),
+    ("private_key: Zq63", "Zq63"),
+    ("Cookie sessionid=Zq64; x", "Zq64"),
+    ("pwd=Zq65", "Zq65"),
+    # 数だけの値でも、キー名が長さ・回数などを表さないものは伏せる（数字だけのパスワード）
+    ("PASSWORD=123456789", "123456789"),
+    ('{"admin_password": 2468013579}', "2468013579"),
+]
+
+
+@pytest.mark.parametrize("line, secret", NEWLY_MASKED_V182)
+def test_redact_v182_masks_tokens_headers_and_key_values(line, secret):
+    prefix = "2026-12-17T10:00:00Z ERROR ncm_backend_1 "
+    out = _redact(prefix + line + "\n")
+    # 秘密は残らない。行は消さない（時刻・レベル・コンテナ名は残る）
+    assert secret not in out and "***" in out and out.startswith(prefix), out
+
+
+@pytest.mark.parametrize("line, expect", [
+    ("Authorization: Bearer Zq20-opaque", "Authorization: ***"),
+    ("x-auth-token: Zq abc", "x-auth-token: *** abc"),          # トークン系は空白まで（後ろの文は残す）
+    ("password: a b #c", "password: ***"),                      # パスワード系の「: 値」は行末まで
+    ('{"user": "admin", "password": "a b", "host": "h"}', '{"user": "admin", "password": "***", "host": "h"}'),
+    ("used ncm_abcd1234efghijklmnopqrstuvwxyz0123456789ABC ok", "used ncm_abcd1234*** ok"),
+    ("https://discord.com/api/v10/webhooks/123/abc 204", "https://discord.com/api/v10/webhooks/*** 204"),
+    ("GET /verify-mail?token=abc HTTP/1.1", "GET /verify-mail?token=*** HTTP/1.1"),
+    # Logic Apps の URL のポート番号は残す
+    ("https://prod-01.japaneast.logic.azure.com:443/workflows/abc/x?sig=s", "https://prod-01.japaneast.logic.azure.com:443/***"),
+    # 種類が分かる先頭は残す
+    ("t=xo" "xb-123456789012-abcdefghij x", "t=xoxb-*** x"),
+    ("gh" "p_abcdefghijklmnopqrstuvwxyz0123 x", "ghp_*** x"),
+    # 元の行の \x1f（内部で使う印と同じ文字）は変えない
+    ("a \x1f b \x1f1 c \x1f0 password_hash=$1", "a \x1f b \x1f1 c \x1f0 password_hash=$1"),
+])
+def test_redact_v182_exact_output(line, expect):
+    assert _redact(line + "\n") == expect + "\n"
+
+
+# 秘密を含まない普通のログの行: 新しい規則で変えない（診断に使う情報。token・password という語を含むだけの行も）
+UNCHANGED_V182 = [
+    'INFO:     192.0.2.10:51235 - "POST /api/auth/login HTTP/1.1" 401 Unauthorized',
+    'INFO:     192.0.2.10:51239 - "DELETE /api/auth/tokens/12 HTTP/1.1" 204 No Content',
+    'INFO:     192.0.2.10:51243 - "POST /api/users/5/password HTTP/1.1" 204 No Content',
+    "WARNING:  Invalid token for user admin01",
+    "WARNING:  token expired (exp=1765900000)",
+    "WARNING:  csrf_token missing in request",
+    "fastapi.exceptions.HTTPException: 401: Invalid token",
+    "[2026-12-17 10:00:07,008: INFO/ForkPoolWorker-3] api_token.revoke expired tokens: 3",
+    "[2026-12-17 10:00:08,011: WARNING/ForkPoolWorker-1] password policy check: 2 users need change",
+    "[2026-12-17 10:00:17,020: INFO/ForkPoolWorker-3] max_tokens=4096 for report summary",
+    '2026-12-17 01:00:10.003 UTC [55] FATAL:  password authentication failed for user "netconfig"',
+    '2026-12-17 01:00:16.012 UTC [60] ERROR:  column "password_hash" does not exist',
+    '192.0.2.10 - - [17/Dec/2026:10:00:07 +0900] "GET /settings/api-tokens HTTP/1.1" 200 612 "-" "Mozilla/5.0"',
+    '2026/12/17 10:00:12 [notice] 1#1: signal process started',
+    '  File "/app/app/services/api_tokens.py", line 44, in create',
+    "    plain = TOKEN_PREFIX + secrets.token_urlsafe(32)",
+    "    payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[\"HS256\"])",
+    "jwt.exceptions.ExpiredSignatureError: Signature has expired",
+    "paramiko.ssh_exception.PasswordRequiredException: private key file is encrypted",
+    "app/api/api_tokens.py:44: in create",
+    "used token ncm_abcd1234 (prefix) on ncm_backend_1 and ncm_postgres_data",
+    # 記録したコマンドのシェルの展開（値ではない）・.env の一覧の伏せ済みの行
+    '$ podman exec rdct sh -c [ -z "${REDIS_PASSWORD:-}" ] || export REDISCLI_AUTH="$REDIS_PASSWORD"; redis-cli ping',
+    "POSTGRES_PASSWORD=***（12 文字）",
+    "METRICS_TOKEN=***（36 文字）",
+    "ADMIN_PASSWORD=（空）",
+    # レビューの例（v1.82.0 の途中の版で伏せすぎていた）: プレースホルダー・長さなどの数・配列の要素・列の型・ファイルの場所
+    "UPDATE users SET password_hash=$1, token_version=1, updated_at=now() WHERE id=$2",
+    "SELECT * FROM api_tokens WHERE token_hash = %s AND revoked_at IS NULL",
+    'INSERT INTO users (password_hash) VALUES (:password_hash)',
+    '{"token_ttl_minutes": 60, "password_min_length": 12}',
+    '{"changed": ["password", "enable_secret"]}',
+    "password_hash: VARCHAR(255) NOT NULL",
+    '{"token_hash": null, "api_key_id": None, "secret_set": false}',
+    "BACKUP_ENCRYPT_PASSPHRASE_FILE=/etc/netconfig/passphrase",
+    "TLS_PRIVATE_KEY_PATH=/opt/netconfig-manager/certs/server.key",
+    "PWD=/opt/netconfig-manager",
+    "has_private_key=True",
+    "https://prod-01.japaneast.logic.azure.com:443/***",
+]
+
+
+@pytest.mark.parametrize("line", UNCHANGED_V182)
+def test_redact_v182_leaves_ordinary_lines(line):
+    assert _redact(line + "\n") == line + "\n"
+
+
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+def test_redact_v182_keeps_trailing_cr(locale):
+    """行末まで伏せる規則でも、行末の \\r（CRLF のログ）は残す"""
+    out = _redact_bytes(b"Password : a b\r\nAuthorization: Bearer abc\r\nCookie: a=b\r\n", locale)
+    assert out == b"Password : ***\r\nAuthorization: ***\r\nCookie: ***\r\n", out
+
+
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+def test_redact_v182_with_invalid_utf8_and_japanese(locale):
+    """UTF-8 として正しくないバイト・全角文字を含む値も伏せる（新しい規則も 2 つのロケールで通す）"""
+    data = ("Password : a\udcffZq1 です\nAuthorization: Bearer x\udcffZq2 日本語\n"
+            "設定 password: 値Zq3　全角の空白\n2026-12-17 警告 本文　https://h.example.test/ok\n").encode("utf-8", "surrogateescape")
+    out = _redact_bytes(data, locale)
+    assert b"Zq" not in out, out
+    lines = out.decode("utf-8", "surrogateescape").splitlines()
+    assert lines == ["Password : ***", "Authorization: ***", "設定 password: ***", "2026-12-17 警告 本文　https://h.example.test/ok"]
+
+
+@pytest.mark.parametrize("unit", [
+    "secret_", "password_", "token-", "Token,", "password: ", '"token": "', "'secret',", "--", "--token ",
+    "eyJ", "ncm_", "Bearer ", "authorization", "(b'token', ", "xoxb-",
+    "あ" + "secret_" * 72,   # 日本語を含む行（今のロケールの段も通る。512 文字未満の語の繰り返し）
+])
+def test_redact_time_grows_linearly_with_line_length(unit):
+    """長い行（キー名の繰り返し・引用符の繰り返し・-- の繰り返しなど）で、時間が行の長さの 2 乗にならない。
+    8 KB と 256 KB（32 倍）の 1 行で比べ、256 KB の時間が 8 KB の 32 倍の 10 倍（余裕）以内・絶対値でも 10 秒以内。
+    以前の版では 'secret_' の繰り返し 256 KB の 1 行に 5 秒以上かかった"""
+    import time
+
+    def took(n):
+        line = (unit * (n // len(unit) + 1))[:n] + ": x\n"
+        best = None
+        for _ in range(2):
+            t0 = time.perf_counter()
+            for loc in ("C.UTF-8", "C"):
+                _redact_bytes(line.encode(), loc)
+            dt = time.perf_counter() - t0
+            best = dt if best is None else min(best, dt)
+        return best
+
+    small, big = took(8 * 1024), took(256 * 1024)
+    assert big < 10 and big < max(small, 0.05) * 32 * 10, (unit, small, big)
+
+
+# ---- 再レビュー（wip a2）の指摘
+
+# 秘密でない値とみなす形を狭めた: 値のすぐ後ろに続きがあるもの・長い数・パスでない _PATH の値・Authorization/Cookie は伏せる
+@pytest.mark.parametrize("line, expect", [
+    ("PASSWORD=$12345678", "PASSWORD=***"),                       # $ と 3 桁以上はプレースホルダーではない
+    ("PASSWORD: VARCHAR ZQ30", "PASSWORD: ***"),                  # 列の型の後ろに SQL の語でないもの
+    ("PASSWORD: TEXT,ZQ31", "PASSWORD: ***"),
+    ("Authorization: None ZQ32", "Authorization: ***"),           # Authorization・Cookie は印の対象外
+    ("Authorization: null", "Authorization: ***"),
+    ("Cookie: true", "Cookie: ***"),
+    ("TOKEN=None,ZQ24", "TOKEN=***,ZQ24"),                        # , のすぐ後ろに続き: None も伏せる（, の後ろは今までどおり）
+    ("PASSWORD=true&ZQ44", "PASSWORD=***&ZQ44"),
+    ("PASSWORD=? ZQ12", "PASSWORD=*** ZQ12"),
+    ("secret_version: 12345678901234567890", "secret_version: ***"),   # 11 桁以上の数は伏せる
+    ("secret_ttl: 12abc", "secret_ttl: ***"),                     # 数だけでない値は伏せる
+    ("SECRET_KEY_PATH=ZQabcdef", "SECRET_KEY_PATH=***"),          # パスの形でない値
+    ('"token_file": "ZQinline"', '"token_file": "***"'),
+    ("DB_PWD=ZQsecret", "DB_PWD=***"),                            # PWD= の例外は語の頭の PWD・OLDPWD だけ
+    ("DB_PWD=/ZQsecret", "DB_PWD=***"),                           # / で始まっても、語の頭の PWD でなければ伏せる
+    ("PWD=ZQsecret", "PWD=***"),                                  # PWD= でもパスでない値は伏せる
+    # --key 値 が後ろのキー名をのみ込まない（キー名と値の規則が先に働く）
+    ("user=--token PASSWORD: ZQ1 two words", "user=--token *** ***"),
+    ("--pwd password=ZQ2 x", "--pwd *** x"),
+    ("--token X-Auth-Token: ZQ3", "--token *** ***"),
+    ("--api-key token=ZQ4", "--api-key ***"),
+    # URL エンコードの直後・英数字に続くトークンの形
+    ("Authorization%3A%20Bearer%20eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.ZQsig", "Authorization%3A%20Bearer%20***TOKEN***"),
+    ("x=%20gh" "p_ZQabcdefghijklmnopqrstuvwxyz", "x=%20ghp_***"),
+    ("x=%22xo" "xb-1234567890-ZQabcdefgh%22", "x=%22xoxb-***%22"),
+    ("Bearer%20ncm_abcd1234ZQefghijklmnopqrstuvwxyz0123456789", "Bearer%20ncm_abcd1234***"),
+    ("abceyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.ZQsig", "abc***TOKEN***"),
+    # 秘密でない値として残すもの
+    ("SELECT * FROM t WHERE token_hash = %s AND revoked_at IS NULL", "SELECT * FROM t WHERE token_hash = %s AND revoked_at IS NULL"),
+    ('"token_file": "/run/secrets/x"', '"token_file": "/run/secrets/x"'),
+    ("TOKEN_FILE=", "TOKEN_FILE="),
+    ("secret_version: 1234567890", "secret_version: 1234567890"),
+])
+def test_redact_v182_narrowed_non_secret_values(line, expect):
+    out = _redact(line + "\n")
+    assert out == expect + "\n", out
+    assert "ZQ" not in expect or expect.count("ZQ") == out.count("ZQ")
+
+
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+@pytest.mark.parametrize("line, expect", [
+    ("password\u3000=\u3000ZQ1", "password\u3000=\u3000***"),
+    ("token\u3000=\u3000ZQ2", "token\u3000=\u3000***"),
+    ("Bearer\u3000ZQabcdefghijklmnopqrst", "Bearer\u3000***"),
+    ("Bearer\u00a0ZQabcdefghijklmnopqrst", "Bearer\u00a0***"),
+    # コロンのあとの全角の空白・NBSP は、伏せ字に含まれる（LC_ALL=C の段では空白のバイト列を値の先頭と区別できないため。秘密は残らない）
+    ("password\u00a0:\u00a0ZQ3", "password\u00a0:***"),
+    ("token\u3000:\u3000ZQ4", "token\u3000:***"),
+])
+def test_redact_v182_fullwidth_space_separators_in_both_locales(locale, line, expect):
+    """全角の空白（U+3000）・NBSP（U+00A0）を区切りとして読む。今のロケールの段を飛ばした行（LC_ALL=C の段だけ）でも同じ"""
+    out = _redact_bytes((line + "\n").encode(), locale).decode()
+    assert out == expect + "\n", out
+
+
+def _took(data: bytes, reps=2):
+    import time
+    best = None
+    for _ in range(reps):
+        t0 = time.perf_counter()
+        _redact_bytes(data, "C.UTF-8")
+        dt = time.perf_counter() - t0
+        best = dt if best is None else min(best, dt)
+    return best
+
+
+@pytest.mark.parametrize("width", [100, 255, 256, 350, 450, 511, 600])
+def test_redact_time_with_japanese_lines(width):
+    """日本語の行（今のロケールの段の境目の前後の長さ）を 1 MB 分。以前の版は 450 文字 × 7600 行（10 MB）で 118 秒かかった"""
+    line = ("警告 " + "あ" * width + " token=abc").encode()
+    n = (1024 * 1024) // (len(line) + 1)
+    out = _redact_bytes((line + b"\n") * 3, "C.UTF-8")
+    assert out.count(b"token=***") == 3
+    assert _took((line + b"\n") * n) < 10
+
+
+@pytest.mark.parametrize("unit", [
+    "あ" + "xoxb-" * 90, "あ" + "password: " * 50, "あ" + "ncm_" * 120, "あ" + "password_length=1 " * 25, "あ" + "xoxb-x" * 80,
+])
+def test_redact_time_with_invalid_bytes_in_long_lines(unit):
+    """正しくないバイトを 512 文字未満ごとに挟んだ長い行（1 MB の 1 行）。以前の版は 1 MB で 12 秒、4 MB で 60 秒を超えた"""
+    piece = unit.encode() + b"\xff"
+    small = _took(piece * ((64 * 1024) // len(piece)) + b"\n")
+    big = _took(piece * ((1024 * 1024) // len(piece)) + b"\n")
+    assert big < 10 and big < max(small, 0.05) * 16 * 10, (small, big)
+
+
+
+# ---- 再レビュー（wip a3）の指摘
+
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+@pytest.mark.parametrize("prefix, tail", [("", b""), ("x" * 300 + " ", b""), ("a ", b"\xff")])
+@pytest.mark.parametrize("space", ["\u2000", "\u2003", "\u200a", "\u205f", "\u1680", "\u3000", "\u00a0"])
+def test_redact_unicode_spaces_as_separators(locale, prefix, tail, space):
+    """Unicode の空白を区切りにした形を、今のロケールの段を飛ばした行（256 文字以上・不正なバイトを含む行）でも伏せる"""
+    data = (prefix + f"PASSWORD{space}={space}ZQ1 | token{space}={space}ZQ2").encode() + tail + b"\n"
+    out = _redact_bytes(data, locale)
+    assert b"ZQ" not in out, out
+
+
+def _more_slices():
+    """redact() の more 配列と、1 回目（今のロケール）に渡す部分を取り出す"""
+    src = SCRIPT.read_text(encoding="utf-8")
+    start = src.index("redact() {")
+    func = src[start:src.index("\n}\n", start) + 3]
+    body = func[:func.index('  sed -E "${rules[@]}" | LC_ALL=C sed -E "${rules[@]}"')]
+    script = body + ('  printf "%s\\n" "${more[@]: -1}"; printf "@@\\n"; printf "%s\\n" "${more[@]:2:${#more[@]}-4}"\n}\nredact\n')
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    last, stage3 = r.stdout.split("@@\n")
+    return func, last.strip(), stage3.splitlines()
+
+
+def test_key_arg_rule_is_applied_only_in_the_c_stage():
+    """--key 値 の規則は配列の最後にあり、1 回目（今のロケール）に渡す部分には入らない（添字がずれていない）"""
+    func, last, stage3 = _more_slices()
+    assert '"${more[@]:2:${#more[@]}-4}"' in func
+    assert "(--" in last and last.startswith("s#")
+    assert stage3[-2:] == ["-e", ":ncm_kv_end"]           # 1 回目はキー名と値の規則の終わりまで
+    assert not any("(--" in x for x in stage3)
+
+
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+@pytest.mark.parametrize("line", [
+    "user=--token TOKEN = None\u3000ZQ1 x",
+    "user=--token PASSWORD: ZQ2 two words",
+])
+def test_key_arg_rule_does_not_swallow_following_keys(locale, line):
+    out = _redact_bytes((line + "\n").encode(), locale)
+    assert b"ZQ" not in out, out
+
+
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+@pytest.mark.parametrize("line, expect", [
+    # 2 回当てている規則の 2 回目も、後方参照が正しい（項目が並んでも全部残す）
+    ("SECRET=null, TOKEN=true, PASSWORD=None", "SECRET=null, TOKEN=true, PASSWORD=None"),
+    ("SECRET_TTL=1, TOKEN_MAX=2, PASSWORD_LEN=3", "SECRET_TTL=1, TOKEN_MAX=2, PASSWORD_LEN=3"),
+    ("UPDATE t SET password_hash=$1, token_hash=$2, secret_hash=$3 WHERE id=$4",
+     "UPDATE t SET password_hash=$1, token_hash=$2, secret_hash=$3 WHERE id=$4"),
+    # Bearer・--key の後方参照（区切りをそのまま残す）
+    ("Bearer%20abcdefghijklmnopqr", "Bearer%20***"),
+    ("--token\u3000abcdef", "--token\u3000***"),
+    ("--token\tabcdef", "--token\t***"),
+    ("--token  \u3000abcdef", "--token  \u3000***"),          # 区切りの空白の並びを全部残す
+    # 列の型の DEFAULT の後ろは、数・引用符の文字列・NULL・TRUE/FALSE・now()・CURRENT_TIMESTAMP だけ
+    ("PASSWORD: VARCHAR(255) DEFAULT ZQ08", "PASSWORD: ***"),
+    ("password_hash: VARCHAR(255) DEFAULT NULL", "password_hash: VARCHAR(255) DEFAULT NULL"),
+    ("password_hash: TEXT DEFAULT 'x'", "password_hash: TEXT DEFAULT 'x'"),
+    ("token_hash: TIMESTAMP DEFAULT now()", "token_hash: TIMESTAMP DEFAULT now()"),
+    # %(名前)s は、名前がキー名を含むものだけ
+    ("PASSWORD: %(ZQ39)s", "PASSWORD: ***"),
+    ("INSERT INTO t VALUES (password_hash=%(password_hash)s)", "INSERT INTO t VALUES (password_hash=%(password_hash)s)"),
+])
+def test_redact_a3_review_examples(locale, line, expect):
+    out = _redact_bytes((line + "\n").encode(), locale).decode()
+    assert out == expect + "\n", out

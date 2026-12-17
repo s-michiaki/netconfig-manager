@@ -1,7 +1,6 @@
 import { CSSProperties } from "react";
 import { PERM, useAuth } from "../auth";
-
-export const REDACTED_NOTE = "パスワードは伏せて表示しています（オペレーター以上は全文）";
+import { REDACTED_NOTE } from "../redactedNote";
 
 /**
  * 閲覧者（config:read_secret を持たない人）にだけ出す注記。

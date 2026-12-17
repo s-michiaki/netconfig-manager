@@ -80,12 +80,13 @@ export default function LoginPage() {
         ) : (
           <>
             <div className="form-group">
-              <label className="form-label">ユーザー名</label>
-              <input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" autoFocus />
+              <label className="form-label" htmlFor="login-username">ユーザー名</label>
+              <input id="login-username" value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" autoFocus />
             </div>
             <div className="form-group">
-              <label className="form-label">パスワード</label>
+              <label className="form-label" htmlFor="login-password">パスワード</label>
               <input
+                id="login-password"
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}

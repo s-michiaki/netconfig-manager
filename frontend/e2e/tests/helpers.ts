@@ -19,14 +19,22 @@ const NAV_GROUP_OF: Record<string, string> = {
   "/notifications": "管理", "/maintenance": "管理", "/users": "管理", "/hostkeys": "管理", "/audit": "管理", "/system": "管理",
 };
 
-/** そのパスを含む大項目が閉じていれば開いてから、サイドメニューのリンクを押す */
+/**
+ * そのパスを含む大項目が閉じていれば開いてから、サイドメニューのリンクを押し、行き先の画面に切り替わるまで待つ。
+ * React Router v7 は画面の切り替えを startTransition で行うため、行き先の画面（遅延読み込み）のファイルが届くまでは
+ * URL だけが先に変わり、前の画面が表示されたまま操作できる。ここで待たないと、次の操作が前の画面のボタン
+ * （例: デバイス管理・ユーザー管理の「＋ 追加」）を押してしまう。サイドメニューの選択中の印（active）は
+ * 画面の切り替えと同時に反映されるので、それを待つ
+ */
 export async function openNav(page: Page, path: string) {
   const group = NAV_GROUP_OF[path];
   if (group) {
     const head = page.locator(".nav-group-head", { hasText: group });
     if ((await head.getAttribute("aria-expanded")) !== "true") await head.click();
   }
-  await page.locator(`.sidebar-nav a[href="${path}"]`).click();
+  const link = page.locator(`.sidebar-nav a[href="${path}"]`);
+  await link.click();
+  await expect(link).toHaveClass(/(^|\s)active(\s|$)/);
 }
 
 /** すべての大項目を開く（「メニューに出ない」ことを確かめる前に呼ぶ。閉じているだけで通らないように） */

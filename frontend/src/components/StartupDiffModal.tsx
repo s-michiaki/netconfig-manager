@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, errorMessage } from "../api/client";
 import RedactedNote from "./RedactedNote";
+import { useModalA11y } from "../useModal";
 
 interface StartupDiff {
   state: "synced" | "unsaved" | "unknown" | null;
@@ -23,6 +24,7 @@ function lines(diff: string) {
 
 /** 保存されていない変更（startup-config → running-config の差分）。コンフィグの中身なので、閲覧権限のある人だけが開ける */
 export default function StartupDiffModal({ deviceId, deviceName, onClose }: { deviceId: string; deviceName: string; onClose: () => void }) {
+  const dlg = useModalA11y(onClose);
   const [data, setData] = useState<StartupDiff | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
@@ -31,7 +33,7 @@ export default function StartupDiffModal({ deviceId, deviceName, onClose }: { de
   }, [deviceId]);
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" style={{ width: "min(760px, 96vw)" }} role="dialog" aria-label="保存されていない変更" onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" style={{ width: "min(760px, 96vw)" }} role="dialog" aria-label="保存されていない変更" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">保存されていない変更: {deviceName}</p>
         {error && <p className="form-error">{error}</p>}
         {data && (

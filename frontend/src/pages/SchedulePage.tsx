@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
 import HelpLink from "../components/HelpLink";
+import ModalDialog from "../components/ModalDialog";
 import { SavedTagSelector, type TagCount, type TagRef } from "../components/TagSelector";
 
 interface Schedule {
@@ -96,7 +97,7 @@ export default function SchedulePage() {
 
       {showAdd && (
         <div className="modal-overlay" onClick={() => setShowAdd(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
+          <ModalDialog onClose={() => setShowAdd(false)}>
             <p className="modal-title">スケジュール追加</p>
             <div className="form-group">
               <label className="form-label">名前</label>
@@ -148,7 +149,7 @@ export default function SchedulePage() {
                 追加
               </button>
             </div>
-          </div>
+          </ModalDialog>
         </div>
       )}
 

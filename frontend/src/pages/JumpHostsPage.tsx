@@ -2,6 +2,7 @@ import { ChangeEvent, useEffect, useState } from "react";
 import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
 import HelpLink from "../components/HelpLink";
+import { useModalA11y } from "../useModal";
 
 interface JumpHost {
   id: string;
@@ -32,6 +33,7 @@ function JumpHostModal({ jump, onClose, onSaved }: { jump: JumpHost | null; onCl
   );
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const dlg = useModalA11y(onClose, saving);
   const set = <K extends keyof typeof form>(k: K, v: (typeof form)[K]) => setForm((f) => ({ ...f, [k]: v }));
 
   // 秘密鍵ファイルを読み込んでテキスト欄に入れる（ブラウザ内で読むだけで、送信は「保存」時のみ）
@@ -78,7 +80,7 @@ function JumpHostModal({ jump, onClose, onSaved }: { jump: JumpHost | null; onCl
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" style={{ width: 520 }} onClick={(e) => e.stopPropagation()}>
+      <div ref={dlg} className="modal" style={{ width: 520 }} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{isEdit ? `踏み台サーバ編集: ${jump.name}` : "踏み台サーバ追加"}</p>
         <div className="form-group">
           <label className="form-label">名前</label>

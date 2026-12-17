@@ -159,19 +159,24 @@ test("タグの入力: 確定できない入力が残っていると保存を止
       document.addEventListener("keydown", (e) => { if (e.key === "Escape") (window as unknown as { __esc: number }).__esc += 1; });
     });
     const escCount = () => page.evaluate(() => (window as unknown as { __esc: number }).__esc);
-    // 候補が出ていないときの Esc は、そのまま外へ伝わる
-    await tags.fill("zzz");
-    await expect(modal.getByRole("listbox")).toHaveCount(0);
-    await tags.press("Escape");
-    expect(await escCount()).toBe(1);
-    // 候補が出ているときの 1 回目の Esc は候補を閉じるだけ
+    // 候補が出ているときの 1 回目の Esc は候補を閉じるだけ（外へ伝わらないので、モーダルは残る）
     await tags.fill(`${PREFIX}候`);
     await expect(modal.getByRole("option", { name: `${PREFIX}候補` })).toBeVisible();
     await expect(tags).toHaveAttribute("aria-controls", /.+/);
     await tags.press("Escape");
-    expect(await escCount()).toBe(1);
+    expect(await escCount()).toBe(0);
     await expect(modal.getByRole("listbox")).toHaveCount(0);
     await expect(tags).not.toHaveAttribute("aria-controls", /.+/); // 閉じているときは存在しない id を指さない
+    await expect(modal).toBeVisible();
+    // 候補が出ていないときの Esc は、そのまま外へ伝わり、モーダルが閉じる
+    await tags.fill("zzz");
+    await expect(modal.getByRole("listbox")).toHaveCount(0);
+    await tags.press("Escape");
+    expect(await escCount()).toBe(1);
+    await expect(modal).toHaveCount(0);
+    // 開き直して続ける
+    await page.getByRole("button", { name: "＋ 追加" }).click();
+    await expect(modal).toBeVisible();
     // 長すぎる入力は確定できず、入力欄に残る。案内が出て、保存は止まる
     await tags.fill("x".repeat(31));
     await tags.press("Enter");

@@ -14,6 +14,7 @@ import hmac
 import io
 import json
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field
 
 from pydantic import ValidationError
@@ -21,7 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.models.device import CredentialProfile, Device, DeviceGroup, JumpHost, Tag
+from app.models.device import CredentialProfile, Device, DeviceGroup, JumpHost
 from app.services import device_tags
 from app.services.config_service import PLATFORMS
 
@@ -60,6 +61,14 @@ LABELS = {k: v[0] for k, v in COLUMNS.items()}  # 項目名 → エラーメッ�
 TRUE_WORDS = {"はい", "有効", "true", "yes", "y", "1", "on"}
 FALSE_WORDS = {"いいえ", "無効", "false", "no", "n", "0", "off"}
 
+# 「外す・空にする」印。セルにこれだけを書くと、更新ではその項目を外す（新規の行では空と同じ）。
+# `-` は選ばない: 台帳 CSV は `-` で始まる値に ' を付けて書き出す（`'-`）うえ、説明・設置場所に「-」と書く運用がありうるため。
+# 全角・半角の括弧と大文字小文字のゆれは _norm が吸収する。この文字列そのものを値にしたいときは CSV では指定できない
+CLEAR_MARKS = {"(なし)", "(none)"}
+# 印で外せる列（空にしてよい項目だけ。名前・ホスト・機種・ユーザー名・パスワードなど必須や、ポート・有効・応答待ち時間・
+# Enable パスワードは外せない）
+CLEARABLE = ("group", "jump_host", "credential_profile", "description", "location", "owner", "tags")
+
 
 def _norm(text: str) -> str:
     """見出し・機種・グループ名の比較用（全角半角・大文字小文字・空白のゆれを無視）"""
@@ -67,6 +76,10 @@ def _norm(text: str) -> str:
 
 
 _HEADER_MAP = {_norm(alias): key for key, aliases in COLUMNS.items() for alias in aliases}
+
+
+def is_clear_mark(text: str) -> bool:
+    return _norm(text) in CLEAR_MARKS
 
 
 def decode(raw: bytes) -> tuple[str, str]:
@@ -89,10 +102,20 @@ class ParsedCsv:
     columns: dict[str, int]  # 項目名 → 列の位置
     ignored_columns: list[str]
     rows: list[tuple[int, list[str]]]  # (行番号, セル)
+    delimiter: str = ","  # "," = CSV / "\t" = TSV（1 行目の見出しで自動判定）
+
+
+def detect_delimiter(text: str) -> str:
+    """1 行目（空行を除く）の見出しにタブがありカンマが無ければ TSV。あいまい（両方ある・どちらも無い）なら CSV"""
+    for line in text.splitlines():
+        if line.strip():
+            return "\t" if "\t" in line and "," not in line else ","
+    return ","
 
 
 def parse(text: str) -> ParsedCsv:
-    reader = csv.reader(io.StringIO(text, newline=""))
+    delimiter = detect_delimiter(text)
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
     try:
         header = next(reader, None)
         while header is not None and not any(c.strip() for c in header):
@@ -133,7 +156,7 @@ def parse(text: str) -> ParsedCsv:
         raise ImportFormatError(f"CSV として読めません（{reader.line_num} 行目）") from e
     if not rows:
         raise ImportFormatError("取り込む行がありません（見出しの次の行から機器を 1 台ずつ書いてください）")
-    return ParsedCsv(columns, ignored, rows)
+    return ParsedCsv(columns, ignored, rows, delimiter)
 
 
 @dataclass
@@ -152,11 +175,15 @@ class RowResult:
     device_id: str | None = None  # update のとき、更新する機器の ID
     new_group: str | None = None  # 無いグループを作る指定（create_groups）のとき、作るグループ名
     changes: list[str] = field(default_factory=list)  # update のとき、変える項目の列名（値は入れない）
+    clears: list[str] = field(default_factory=list)  # changes のうち、「外す」印で値を消す項目の列名
+    # 以下は画面に返さない内部の値
+    tag_keys: set[str] | None = None  # 置き換えたあとのタグの鍵（上限は最後にまとめて検査）
+    refs: tuple = (None, None, None)  # 解決したグループ・踏み台・認証情報プロファイルの ID（照合の要約に入れる）
 
     def public(self) -> dict:
         return {"line": self.line, "name": self.name, "hostname": self.hostname, "platform": self.platform,
                 "group": self.group, "jump_host": self.jump_host, "credential_profile": self.credential_profile,
-                "status": self.status, "new_group": self.new_group, "changes": self.changes,
+                "status": self.status, "new_group": self.new_group, "changes": self.changes, "clears": self.clears,
                 "device_id": self.device_id,
                 "errors": self.errors, "warnings": self.warnings}
 
@@ -165,14 +192,15 @@ def plan_digest(results: list[RowResult], csv_sha256: str, on_duplicate: str, cr
     """確認と本登録で、取り込みの内容と行ごとの扱いが同じかを見るための要約（HMAC-SHA256）
 
     入れるもの: CSV の中身（生のバイト列の SHA-256）・「同じ名前の扱い」・「グループを作る」の選択、
-    行ごとの (行番号, status, 更新対象の機器 ID, 作るグループ名, 変える項目の列名)。
+    行ごとの (行番号, status, 更新対象の機器 ID, 作るグループ名, 変える項目の列名, 解決したグループ・踏み台・
+    認証情報プロファイルの ID)。名前の解決（' の規則など）が確認のあとに変わった行も検出する。v2（v1 から形が変わった）。
     確認のあとで同名の機器が増減したり、更新対象が別の経路で編集されたり、別の CSV が付けられたりすると値が変わる。
     パスワードなどの値から推測されないよう、サーバーの秘密（SECRET_KEY から用途つきで導いた鍵）で署名する。
     認証情報の値そのものは入れない（CSV は SHA-256 にしてから入れる）
     """
-    key = hmac.new(settings.SECRET_KEY.encode(), b"device-import-plan-v1", hashlib.sha256).digest()
+    key = hmac.new(settings.SECRET_KEY.encode(), b"device-import-plan-v2", hashlib.sha256).digest()
     payload = [csv_sha256, on_duplicate, bool(create_groups),
-               [[r.line, r.status, r.device_id or "", r.new_group or "", list(r.changes)] for r in results]]
+               [[r.line, r.status, r.device_id or "", r.new_group or "", list(r.changes), list(r.refs)] for r in results]]
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return hmac.new(key, body.encode("utf-8"), hashlib.sha256).hexdigest()
 
@@ -198,6 +226,24 @@ def _unquote(text: str) -> str:
     if len(text) >= 2 and text[0] == "'" and text[1] in "=+-@":
         return text[1:]
     return text
+
+
+def _unquote_ref(value: str | None, index: dict[str, list[tuple[str, str]]], create: bool = False) -> str | None:
+    """グループ・踏み台・認証情報プロファイルの列で、台帳 CSV が付けた先頭の ' だけを外す
+
+    台帳 CSV（csv_cell）は = + - @ などで始まる値の先頭に ' を付ける。名前が ' で始まる本物のものもあるので、
+    次の順で決める: (1) 書かれたとおりの名前が既にあればそのまま（本物の名前を壊さない）
+    (2) 無くて、' を外した名前が既にあれば外す (3) どちらも無いときは、グループを作る指定（create）のときだけ外す
+    （台帳 CSV を使い回したときの往復を保つ）。外した結果は、エラーの文・確認の表示にもそのまま出る
+    """
+    if not value:
+        return value
+    stripped = _unquote(value)
+    if stripped == value or index.get(_norm(value)):
+        return value
+    if index.get(_norm(stripped)) or create:
+        return stripped
+    return value
 
 
 def _parse_bool(text: str) -> bool | None:
@@ -281,20 +327,77 @@ _CHANGE_LABELS = {"hostname": "hostname", "platform": "platform", "port": "port"
                   "location": "location", "owner": "owner", "tags": "tags"}
 
 
-def _validate_update_row(line, name, cell, ex, groups, jumps, profiles, usable_profiles, create_groups, tag_keys,
-                         device_update_model, current_tags) -> RowResult:
-    """同じ名前の機器を CSV の値で更新する行。空の欄は「変えない」（パスワードの欄が空でも既存の認証情報は残す）"""
+# 「外す」印で値を消せる項目（payload の項目名）。更新の行でその値が None / [] なら、外す変更
+_CLEAR_FIELDS = {"group_id", "jump_host_id", "credential_profile_id", "description", "location", "owner", "tags"}
+
+
+class _TagState:
+    """この取り込みで、全体の上限（200 種類）に数えるタグの種類を追う
+
+    数えるのは device_tags.attached_count と同じ「どれかの機器に付いているタグ」だけ（device_tags.tags_by_device が返す
+    機器ごとのタグから作る）。設定から参照されているだけのタグは数えず、CSV で機器に付けるときに「増える」側に数える。
+    更新で外した分は減らす。本登録の set_device_tags と同じく、種類が増える行だけを検査する（外すだけなら通す）
+    """
+
+    def __init__(self, tags_map: dict[str, list[str]]):
+        self.by_device = {did: {device_tags.tag_key(n) for n in names} for did, names in tags_map.items()}
+        self.counts: Counter[str] = Counter(k for keys in self.by_device.values() for k in keys)
+
+    def accept(self, device_id: str | None, new: set[str]) -> bool:
+        """機器（新規は None）のタグを new に置き換えたとき、上限に収まるなら反映して True。収まらなければ何も変えず False"""
+        old = self.by_device.get(device_id, set()) if device_id else set()
+        added = [k for k in new - old if self.counts.get(k, 0) == 0]
+        dropped = [k for k in old - new if self.counts.get(k, 0) == 1]
+        if added and len(self.counts) - len(dropped) + len(added) > device_tags.MAX_TAGS_TOTAL:
+            return False
+        for k in old - new:
+            self.counts[k] -= 1
+            if self.counts[k] <= 0:
+                del self.counts[k]
+        for k in new - old:
+            self.counts[k] += 1
+        if device_id:
+            self.by_device[device_id] = set(new)
+        return True
+
+
+def _check_tag_limit(results: list[RowResult], tag_state: _TagState) -> None:
+    """タグの全体の上限を、本登録と同じ順（更新の行を先、新規の行をあと。それぞれファイル順）で数える
+
+    本登録は更新を先に適用して外した分を減らしてから、新規を足す。確認も同じ順で数えないと、DB のタグが
+    すでに上限を超えているときに、確認で通って本登録が止まることがある。行の表示の順は変えない
+    """
+    for status in ("update", "ok"):
+        for r in results:
+            if r.status != status or r.tag_keys is None:
+                continue
+            if not tag_state.accept(r.device_id if status == "update" else None, r.tag_keys):
+                r.status = "error"
+                r.errors = [f"{LABELS['tags']}: タグの種類が上限（{device_tags.MAX_TAGS_TOTAL} 種類）を超えます"]
+                r.data = None
+                r.changes, r.clears = [], []
+                if r.new_group:
+                    r.warnings = [w for w in r.warnings if "を新しく作ります" not in w]
+                    r.new_group = None
+
+
+def _validate_update_row(line, name, cell, ex, groups, jumps, profiles, usable_profiles, create_groups, tag_state,
+                         device_update_model, current_tags, cleared=frozenset(), mark_errs=None) -> RowResult:
+    """同じ名前の機器を CSV の値で更新する行。空の欄は「変えない」（パスワードの欄が空でも既存の認証情報は残す）
+
+    cleared: 「外す」印を書いた列（CLEARABLE のうち）。その項目を外す・空にする。mark_errs: 印を書けない列の文
+    """
     platform_in = cell("platform").strip()
-    group_in = cell("group").strip() or None
-    jump_in = cell("jump_host").strip() or None
-    profile_in = cell("credential_profile").strip() or None
+    group_in = _unquote_ref(cell("group").strip() or None, groups, create_groups)
+    jump_in = _unquote_ref(cell("jump_host").strip() or None, jumps)
+    profile_in = _unquote_ref(cell("credential_profile").strip() or None, profiles)
     platform_id = resolve_platform(platform_in) if platform_in else None
     hostname = unicodedata.normalize("NFKC", cell("hostname")).strip()
     row = RowResult(line=line, name=name, hostname=hostname or ex.hostname,
                     platform=(PLATFORMS[platform_id].label if platform_id else platform_in)
                     or (PLATFORMS[ex.platform].label if ex.platform in PLATFORMS else ex.platform),
                     group=group_in, jump_host=jump_in, credential_profile=profile_in, device_id=ex.id)
-    errs: dict[str, str] = {}
+    errs: dict[str, str] = dict(mark_errs or {})
     body: dict = {}
     if platform_in:
         if platform_id:
@@ -312,6 +415,8 @@ def _validate_update_row(line, name, cell, ex, groups, jumps, profiles, usable_p
         v = _unquote(cell(key).strip())
         if v:
             body[key] = v
+        elif key in cleared:
+            body[key] = None
     active_in = cell("is_active").strip()
     if active_in:
         parsed_bool = _parse_bool(active_in)
@@ -322,13 +427,20 @@ def _validate_update_row(line, name, cell, ex, groups, jumps, profiles, usable_p
     tags = [t for t in device_tags.split_tags(_unquote(cell("tags"))) if t.strip()]
     if tags:  # 空なら変えない（[] で全部外してしまわない）
         body["tags"] = tags
+    elif "tags" in cleared:
+        body["tags"] = []  # 印: 全部外す
     group_id, new_group = _lookup_group(group_in, groups, create_groups, errs)
     if group_id:
         body["group_id"] = group_id
+    elif "group" in cleared:
+        body["group_id"] = None  # 未分類に戻す
     jump_id = _lookup(jump_in, jumps, "踏み台", "jump_host", errs)
     if jump_id:
         body["jump_host_id"] = jump_id
+    elif "jump_host" in cleared:
+        body["jump_host_id"] = None  # 直接接続に戻す
     profile_id = _lookup(profile_in, profiles, "認証情報プロファイル", "credential_profile", errs)
+    row.refs = (group_id, jump_id, profile_id)
     if profile_id == ex.credential_profile_id:
         profile_id = None  # 今と同じプロファイルは変更ではない（使用の権限も確かめない。PUT の assigning と同じ）
         profile_same = bool(profile_in) and not errs.get("credential_profile")
@@ -339,7 +451,16 @@ def _validate_update_row(line, name, cell, ex, groups, jumps, profiles, usable_p
                                       "使用を許可されたユーザーグループのメンバーだけです）")
     secrets = {k: cell(k) for k in ("username", "password", "enable_secret")}
     secrets["username"] = secrets["username"].strip()
-    if profile_id:
+    clear_profile = "credential_profile" in cleared and bool(ex.credential_profile_id)
+    if clear_profile and not profile_id:
+        # プロファイルを外す = この機器だけの認証情報に戻す（1 台ずつの編集と同じく、ユーザー名とパスワードが要る）
+        body["credential_profile_id"] = None
+        if not secrets["username"] or not secrets["password"]:
+            errs["credential_profile"] = ("プロファイルを外すには、この行のユーザー名とパスワードも書いてください"
+                                          "（外したあとは、この機器だけの認証情報で接続します）")
+        else:
+            body.update({k: v for k, v in secrets.items() if v})
+    elif profile_id:
         body["credential_profile_id"] = profile_id  # 機器側の認証情報は消える（1 台ずつの編集と同じ）
         if not ex.credential_profile_id and (ex.has_password or ex.has_private_key):
             row.warnings.append("この機器だけの認証情報（パスワード・SSH 鍵）は、プロファイルを使うため消えます")
@@ -372,6 +493,8 @@ def _validate_update_row(line, name, cell, ex, groups, jumps, profiles, usable_p
             continue
         if k == "tags":
             same = {device_tags.tag_key(t) for t in fields[k]} == {device_tags.tag_key(t) for t in current_tags}
+        elif k in ("description", "location", "owner"):
+            same = (fields[k] or None) == (getattr(ex, k, None) or None)  # 空文字と未設定は同じ
         else:
             same = fields[k] == getattr(ex, k, None)
         if same:
@@ -391,16 +514,14 @@ def _validate_update_row(line, name, cell, ex, groups, jumps, profiles, usable_p
         row.status = "skip"
         row.warnings.append("変える項目がありません（空の欄は変えません）")
         return row
-    new_keys = {device_tags.tag_key(t) for t in fields.get("tags") or []} - tag_keys
-    if len(tag_keys) + len(new_keys) > device_tags.MAX_TAGS_TOTAL:
-        row.status = "error"
-        row.errors = [f"{LABELS['tags']}: タグの種類が上限（{device_tags.MAX_TAGS_TOTAL} 種類）を超えます"]
-        return row
-    tag_keys |= new_keys
+    if "tags" in fields:
+        row.tag_keys = {device_tags.tag_key(t) for t in fields["tags"] or []}  # 上限は validate の最後で検査する
     row.status = "update"
     row.data = fields
     row.changes = [LABELS[v] for k, v in _CHANGE_LABELS.items() if k in fields] + (
         [LABELS["group"]] if new_group else [])
+    row.clears = [LABELS[v] for k, v in _CHANGE_LABELS.items()
+                  if k in fields and k in _CLEAR_FIELDS and fields[k] in (None, [])]
     return row
 
 
@@ -423,13 +544,13 @@ async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "ski
         Device.is_active, Device.group_id, Device.read_timeout,
         Device.password.is_not(None).label("has_password"),
         Device.private_key.is_not(None).label("has_private_key")))).all()}
-    tags_map = await device_tags.tags_by_device(db) if on_duplicate == "update" else {}
+    tags_map = await device_tags.tags_by_device(db)  # 機器に付いているタグ（上限の数え方もこれ。更新の比べにも使う）
+    tag_state = _TagState(tags_map)
     existing = {n: d.hostname for n, d in existing_devices.items()}
     existing_fold = {n.casefold(): n for n in existing}
     hosts: dict[str, str] = {}  # ホスト / IP（小文字）→ その機器の名前
     for n, h in existing.items():
         hosts.setdefault(h.lower(), n)
-    tag_keys = set((await db.execute(select(Tag.name_key))).scalars())  # 既にある + この取り込みで増える、タグの種類
     seen: dict[str, int] = {}  # このファイルの名前 → 行番号
     seen_fold: dict[str, str] = {}
 
@@ -439,17 +560,30 @@ async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "ski
             i = parsed.columns.get(key)
             return cells[i] if i is not None and i < len(cells) else ""
 
+        # 「外す」印（(なし) だけのセル）。外せる列は、更新では外す・新規では空と同じ。外せない列に書いたらエラー
+        raw_cell = cell
+        cleared = {k for k in CLEARABLE if is_clear_mark(raw_cell(k))}
+        mark_errs = {k: "「(なし)」の印は、この列では使えません（印で外せるのは、グループ・踏み台・認証情報プロファイル・"
+                        "説明・設置場所・担当・タグの列です）"
+                     for k in COLUMNS if k not in CLEARABLE and is_clear_mark(raw_cell(k))}
+
+        if "tags" not in cleared and any(is_clear_mark(x) for x in device_tags.split_tags(_unquote(raw_cell("tags")))):
+            mark_errs["tags"] = "タグを外す印（(なし)）は、ほかのタグと一緒には書けません"
+
+        def cell(key: str, raw_cell=raw_cell, cleared=cleared) -> str:
+            return "" if key in cleared else raw_cell(key)
+
         name = _unquote(cell("name").strip())
         hostname = unicodedata.normalize("NFKC", cell("hostname")).strip()
         platform_in = cell("platform").strip()
-        group_in = cell("group").strip() or None
-        jump_in = cell("jump_host").strip() or None
-        profile_in = cell("credential_profile").strip() or None
+        group_in = _unquote_ref(cell("group").strip() or None, groups, create_groups)
+        jump_in = _unquote_ref(cell("jump_host").strip() or None, jumps)
+        profile_in = _unquote_ref(cell("credential_profile").strip() or None, profiles)
         platform_id = resolve_platform(platform_in) if platform_in else None
         if on_duplicate == "update" and name in existing_devices and name not in seen:
             row = _validate_update_row(
                 line, name, cell, existing_devices[name], groups, jumps, profiles, usable_profiles, create_groups,
-                tag_keys, DeviceUpdate, tags_map.get(existing_devices[name].id, []))
+                tag_state, DeviceUpdate, tags_map.get(existing_devices[name].id, []), cleared, mark_errs)
             seen.setdefault(name, line)
             seen_fold.setdefault(name.casefold(), name)
             if row.status == "update" and row.data and "hostname" in row.data:
@@ -468,7 +602,7 @@ async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "ski
         row = RowResult(line=line, name=name, hostname=hostname,
                         platform=PLATFORMS[platform_id].label if platform_id else platform_in,
                         group=group_in, jump_host=jump_in, credential_profile=profile_in)
-        errs: dict[str, str] = {}  # 項目名 → 文（1 列に 1 つ）
+        errs: dict[str, str] = dict(mark_errs)  # 項目名 → 文（1 列に 1 つ）
 
         if not platform_in:
             errs["platform"] = "空です"
@@ -489,6 +623,7 @@ async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "ski
         group_id, new_group = _lookup_group(group_in, groups, create_groups, errs)
         jump_id = _lookup(jump_in, jumps, "踏み台", "jump_host", errs)
         profile_id = _lookup(profile_in, profiles, "認証情報プロファイル", "credential_profile", errs)
+        row.refs = (group_id, jump_id, profile_id)
         if profile_id and usable_profiles is not None and profile_id not in usable_profiles:
             errs["credential_profile"] = (f"「{profile_in}」を使用できません（使用できるのは、所有者と、"
                                           "使用を許可されたユーザーグループのメンバーだけです）")
@@ -551,12 +686,7 @@ async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "ski
             row.status = "error"
             row.errors = [f"{LABELS.get(k, k)}: {m}" if k else m for k, m in errs.items()]
         elif row.status == "ok":
-            new_keys = {device_tags.tag_key(t) for t in (payload.tags if payload else None) or []} - tag_keys
-            if len(tag_keys) + len(new_keys) > device_tags.MAX_TAGS_TOTAL:
-                row.status = "error"
-                row.errors = [f"{LABELS['tags']}: タグの種類が上限（{device_tags.MAX_TAGS_TOTAL} 種類）を超えます"]
-            else:
-                tag_keys |= new_keys
+            row.tag_keys = {device_tags.tag_key(t) for t in (payload.tags if payload else None) or []}
         if row.status == "ok":
             other = hosts.get(hostname.lower())
             if other and other != name:
@@ -568,6 +698,7 @@ async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "ski
         if hostname and row.status != "error":
             hosts.setdefault(hostname.lower(), name)
         results.append(row)
+    _check_tag_limit(results, tag_state)
     return results
 
 
@@ -582,6 +713,7 @@ def template_rows() -> tuple[list[str], list[list]]:
          "機種は ID（cisco_ios など）か表示名（Cisco IOS など）。グループ・踏み台・認証情報プロファイルは登録済みの名前。"
          "設置場所・担当・タグは任意（タグは ; で区切って複数）。"
          "同じ名前の機器を更新するときは、変えない項目の欄を空にします（パスワードも空なら今のまま）。"
+         "更新で値を外すときは、グループ・踏み台・認証情報プロファイル・説明・設置場所・担当・タグの欄に (なし) とだけ書きます。"
          "パスワードは平文です。取り込んだらこのファイルを削除してください"] + [""] * (len(header) - 1),
         ["本社-コアSW", "192.0.2.1", 22, "", "Cisco IOS", "", "", "はい", "admin", "", "", "", "例: 本社 1F",
          "本社 3F サーバー室", "ネットワーク担当", "本番;コア"],

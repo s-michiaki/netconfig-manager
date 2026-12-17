@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { api, errorMessage, setToken } from "../api/client";
+import { useModalA11y } from "../useModal";
 
 /**
  * 2 段階認証（ワンタイムパスワード）の設定。本人だけが操作する（管理者は「ユーザー管理」で解除だけできる）
@@ -38,6 +39,7 @@ export default function MfaModal({ enabled, onClose, onChanged }: { enabled: boo
   const [mode, setMode] = useState<"main" | "disable" | "regen">("main");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy || recovery != null);
   const [notice, setNotice] = useState("");
 
   const run = async (fn: () => Promise<void>) => {
@@ -166,7 +168,7 @@ export default function MfaModal({ enabled, onClose, onChanged }: { enabled: boo
 
   return (
     <div className="modal-overlay" onClick={recovery ? undefined : onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 480 }}>
+      <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 480 }}>
         <p className="modal-title">2 段階認証</p>
         {body}
       </div>
