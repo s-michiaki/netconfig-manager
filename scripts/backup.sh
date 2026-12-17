@@ -70,11 +70,22 @@ RESULT_FILE="$BACKUP_DIR/last-result.json"  # 最後の結果（アプリに伝�
 
 log() { echo "$(date '+%F %T') $*"; }
 
+# 一覧を出す。1 件でもあれば一覧だけ、0 件のときだけ「無い」旨を出す
+# （.tar.gz と .tar.gz.gpg が混ざっても、名前＝日時の順に並べる。片方の形が無いだけでは失敗にしない）
+list_backups() {  # $1=ディレクトリ $2=0 件のときの文
+  local f files=()
+  while IFS= read -r f; do files+=("$f"); done < <(
+    for f in "$1"/netconfig-backup-*.tar.gz "$1"/netconfig-backup-*.tar.gz.gpg; do
+      [ -e "$f" ] && printf '%s\n' "$f"
+    done | LC_ALL=C sort)
+  if [ "${#files[@]}" -gt 0 ]; then ls -lh -- "${files[@]}"; else echo "$2"; fi
+}
+
 if [ "${1:-}" = "--list" ]; then
-  ls -lh "$BACKUP_DIR"/netconfig-backup-*.tar.gz{,.gpg} 2>/dev/null || echo "バックアップはありません（$BACKUP_DIR）"
+  list_backups "$BACKUP_DIR" "バックアップはありません（$BACKUP_DIR）"
   if [ -n "$BACKUP_COPY_DIR" ]; then
     echo "■ コピー先（$BACKUP_COPY_DIR）"
-    ls -lh "$BACKUP_COPY_DIR"/netconfig-backup-*.tar.gz{,.gpg} 2>/dev/null || echo "コピーはありません（マウントされているか確認してください）"
+    list_backups "$BACKUP_COPY_DIR" "コピーはありません（マウントされているか確認してください）"
   fi
   [ -f "$RESULT_FILE" ] && { echo "■ 最後の結果"; cat "$RESULT_FILE"; echo; }
   exit 0

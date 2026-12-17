@@ -43,6 +43,8 @@ LINES=5000
 FULL=0
 OUT_DIR="${COLLECT_OUT_DIR:-/var/tmp/netconfig-logs}"
 KEEP=5
+SELFCHECK_TIMEOUT=240   # 自己診断だけの制限時間（秒。selfcheck の beat 待ち 150 + worker 待ち 60 に余裕）
+unset SAVE_TIMEOUT SAVE_OK_RC   # 外の環境変数を拾わない（save を呼ぶときの頭の変数だけが効く）
 CMD_TIMEOUT=30          # 1 つのコマンドの制限時間（秒）。応答しないコマンドで止まらないように
 WARN_MB=50              # これを超えたら、絞り込みを案内する
 
@@ -237,17 +239,29 @@ redact_note() {
 
 # コマンドを実行して出力を保存する。失敗しても続け、失敗したことを記録する
 #   save <保存先（ROOT からの相対パス）> <コマンド...>
+# 次の変数を頭に付けて呼べる（その 1 回だけ有効）:
+#   SAVE_TIMEOUT=<秒>   そのコマンドだけ制限時間を変える（既定は CMD_TIMEOUT）
+#   SAVE_OK_RC="3 4"    失敗として記録しない終了コード（出力はそのまま保存する）
 save() {
   local rel="$1" out="$ROOT/$1"; shift
+  local limit="${SAVE_TIMEOUT:-$CMD_TIMEOUT}" ok_rc=" ${SAVE_OK_RC:-} " cmd_name="$1 ${2:-}"
   {
     echo "\$ $*"
-    timeout "$CMD_TIMEOUT" "$@" 2>&1
+    timeout "$limit" "$@" 2>&1
     local rc=$?
-    [ $rc -eq 0 ] || echo "（終了コード $rc$([ $rc -eq 124 ] && echo "。${CMD_TIMEOUT} 秒で打ち切り")）"
+    [ $rc -eq 0 ] || echo "（終了コード $rc$([ $rc -eq 124 ] && echo "。${limit} 秒で打ち切り")）"
   } | redact > "$out"
   redact_note "${PIPESTATUS[-1]}" "$rel"
-  if grep -q "^（終了コード " "$out" 2>/dev/null; then
-    echo "$(basename "$out"): 「$1 ${2:-}」が失敗しました" >> "$ERRORS"
+  local mark rc_seen
+  mark=$(grep "^（終了コード " "$out" 2>/dev/null | tail -1)
+  if [ -n "$mark" ]; then
+    rc_seen=$(printf '%s' "$mark" | sed 's/^（終了コード \([0-9]*\).*/\1/')
+    [[ "$ok_rc" == *" $rc_seen "* ]] && return 0   # 正常な終わり方（例: 止まっているユニットの systemctl status は 3）
+    if [ "$rc_seen" = 124 ]; then
+      echo "$(basename "$out"): 「$cmd_name」が終了コード 124（${limit} 秒で打ち切り）" >> "$ERRORS"
+    else
+      echo "$(basename "$out"): 「$cmd_name」が終了コード $rc_seen" >> "$ERRORS"
+    fi
   fi
   return 0
 }
@@ -383,13 +397,23 @@ if have "$CONTAINER_CMD" || [ -x "$CONTAINER_CMD" ]; then
 
   # ---- 動いているコンテナに聞く
   if [ -n "$BACKEND" ]; then
-    save app/selfcheck.txt "${CC[@]}" exec "$BACKEND" python -m app.tools.selfcheck
+    # 自己診断は beat の定期実行（60 秒ごと）を最大 150 秒、worker を最大 60 秒待つ。余裕を足して 240 秒まで待つ
+    log "自己診断は最大 $((SELFCHECK_TIMEOUT / 60)) 分かかります（beat からの定期実行を待ちます）"
+    SAVE_TIMEOUT=$SELFCHECK_TIMEOUT save app/selfcheck.txt "${CC[@]}" exec "$BACKEND" python -m app.tools.selfcheck
+    # 本番のイメージには asyncpg だけがある（psycopg2 は無い）。アプリと同じ非同期のエンジンで読む（SQLite の開発環境でも動く）
     save app/migration.txt "${CC[@]}" exec "$BACKEND" python -c \
-"from sqlalchemy import create_engine, text
+"import asyncio
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 from app.core.config import settings
-url = settings.DATABASE_URL.replace('+asyncpg', '+psycopg2').replace('+aiosqlite', '')
-with create_engine(url).connect() as c:
-    print('DB のマイグレーションの版:', c.execute(text('select version_num from alembic_version')).scalar())"
+async def main():
+    engine = create_async_engine(settings.DATABASE_URL)
+    try:
+        async with engine.connect() as c:
+            print('DB のマイグレーションの版:', (await c.execute(text('select version_num from alembic_version'))).scalar())
+    finally:
+        await engine.dispose()
+asyncio.run(main())"
     save app/pip-freeze.txt "${CC[@]}" exec "$BACKEND" pip freeze
   else
     echo "backend コンテナが動いていません（自己診断・マイグレーションの版は取得できません）" > "$ROOT/app/selfcheck.txt"
@@ -472,7 +496,7 @@ have aa-status && save system/apparmor.txt $SUDO aa-status
 if have systemctl; then
   for unit in "container-$PROJECT_NAME" "$PROJECT_NAME" netconfig-manager netconfig-backup.timer netconfig-backup.service podman-restart podman; do
     $SUDO systemctl cat "$unit" >/dev/null 2>&1 || continue
-    save "system/systemd-$unit.txt" $SUDO systemctl status --no-pager --full "$unit"
+    SAVE_OK_RC=3 save "system/systemd-$unit.txt" $SUDO systemctl status --no-pager --full "$unit"
   done
   save system/systemd-failed.txt $SUDO systemctl --failed --no-pager
 fi

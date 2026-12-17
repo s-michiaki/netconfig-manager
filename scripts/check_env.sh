@@ -314,10 +314,52 @@ check_url "GitHub"       "https://github.com/"
 section "5. 使用ポート"
 # =============================================================================
 if [ "$MODE" = "prod" ]; then PORTS=(80 443); else PORTS=(3000 8000); fi
+
+# 導入済み（.env がある）のサーバーでは、ポートを使っているのが NetConfig Manager 自身（自分のコンテナ）のことがある。
+# コンテナが公開しているポートを調べ、自分のものと確かめられたときだけ OK にする（確かめられなければ今までどおり NG）。
+#   NCM_PORTS      自分のコンテナが公開しているホスト側のポート（" 80 443 " の形）
+#   NCM_QUERY      導入済みでない = "none" / 調べた = "ok" / 一般利用者で root のコンテナが見えない = "unknown" / 取得に失敗 = "failed"
+NCM_INSTALL_DIR="${INSTALL_DIR:-$(cd "$(dirname "$NCM_LIB")/../.." && pwd)}"   # このスクリプトのあるリポジトリ（既定は /opt/netconfig-manager）
+NCM_PROJECT="${PROJECT_NAME:-$(basename "$NCM_INSTALL_DIR")}"                     # compose のプロジェクト名（collect_logs.sh と同じ決め方）
+NCM_PORTS=""
+NCM_QUERY="none"
+ncm_query_own_ports() {
+  [ -f "$NCM_INSTALL_DIR/.env" ] || return 0   # 導入済み（setup.sh が .env を作った）と分かるときだけ調べる
+  NCM_QUERY="failed"
+  [ -n "$RUNTIME" ] || return 0
+  local out rc=0 as_root=0 t=()
+  { [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; } && as_root=1
+  have timeout && t=(timeout 15)   # コンテナのコマンドが応答しなくても止まらない
+  # root（または sudo）のときは root のコンテナ（setup.sh の導入）を、そうでなければ自分の rootless のコンテナだけが見える
+  out="$("${t[@]}" $SUDO "$RUNTIME" ps --filter "label=com.docker.compose.project=$NCM_PROJECT" --format '{{.Ports}}' 2>/dev/null)" || rc=$?
+  [ "$rc" -eq 0 ] || return 0
+  NCM_PORTS=" $(printf '%s\n' "$out" | grep -oE ':[0-9]+->' | tr -d ':>-' | sort -u | tr '\n' ' ')"
+  if [ "$as_root" -eq 1 ] || [ "$NCM_PORTS" != " " ]; then NCM_QUERY="ok"
+  else NCM_QUERY="unknown"; fi   # 一般利用者で見つからない: root のコンテナは見えないので判定できない
+}
+ncm_query_own_ports
+
+# ポート $1 が使われているとき、使っているのが NetConfig Manager 自身なら OK、そうでなければ NG にする（$2 = 使っているもの）
+report_port_in_use() {
+  local p="$1" who="${2:-}"
+  if [ "$NCM_QUERY" = "ok" ] && [[ "$NCM_PORTS" == *" $p "* ]]; then
+    NCM_OWNS_PORT=1
+    ok "ポート $p は NetConfig Manager が使っています（導入済み）"
+    return
+  fi
+  ng "ポート $p は使用中です${who:+（$who）}"
+  if [ "$NCM_QUERY" = "failed" ]; then
+    info "コンテナの一覧を取得できませんでした（導入済みなら、これは NetConfig Manager 自身かもしれません）"
+  elif [ "$NCM_QUERY" = "unknown" ]; then
+    info "導入済みのサーバーなら、これは NetConfig Manager 自身の可能性があります（sudo を付けて流すと判定できます）"
+  fi
+}
+NCM_OWNS_PORT=0
+
 if have ss; then
   for p in "${PORTS[@]}"; do
     if ss -Hltn "sport = :$p" 2>/dev/null | grep -q .; then
-      ng "ポート $p は使用中です（$($SUDO ss -Hltnp "sport = :$p" 2>/dev/null | grep -o 'users:(("[^"]*' | head -1 | sed 's/users:(("//')）"
+      report_port_in_use "$p" "$($SUDO ss -Hltnp "sport = :$p" 2>/dev/null | grep -o 'users:(("[^"]*' | head -1 | sed 's/users:(("//')"
     else
       ok "ポート $p は空いています"
     fi
@@ -326,16 +368,17 @@ else
   # ss が無い環境: 自分自身のポートに接続できるか（=待ち受けがあるか）で判定
   for p in "${PORTS[@]}"; do
     if tcp_open 127.0.0.1 "$p" 2; then
-      ng "ポート $p は使用中です"
+      report_port_in_use "$p"
     else
       ok "ポート $p は空いています"
     fi
   done
 fi
-if [ "$MODE" = "prod" ] && [ "$RUNTIME" = "podman" ] && [ "$(id -u)" -ne 0 ]; then
+# rootless の注意は、導入済みで自分のコンテナがポートを使っているときは出さない（root のコンテナが動いている）
+if [ "$MODE" = "prod" ] && [ "$RUNTIME" = "podman" ] && [ "$(id -u)" -ne 0 ] && [ "$NCM_OWNS_PORT" -eq 0 ]; then
   START="$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start 2>/dev/null || echo 1024)"
   if [ "$START" -gt 80 ]; then
-    warn "rootless Podman は既定で 80・443番を開けません（HTTP_PORT=8080・HTTPS_PORT=8443 等に変更するか、sysctl net.ipv4.ip_unprivileged_port_start=80）"
+    warn "rootless Podman は既定で 80・443番を開けません（HTTP_PORT=8080・HTTPS_PORT=8443 等に変更するか、sysctl net.ipv4.ip_unprivileged_port_start=80）（setup.sh は root で導入するので、setup.sh を使う場合は関係ありません）"
   fi
 fi
 

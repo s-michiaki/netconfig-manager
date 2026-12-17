@@ -46,6 +46,17 @@ def client() -> aioredis.Redis:
     return _client
 
 
+async def close_client() -> None:
+    """使った Redis の接続を閉じる（コマンドライン用の道具が、終わる前に呼ぶ）。
+
+    閉じないまま asyncio.run() が終わると、あとで接続が片付けられるときにイベントループが無く、
+    「Exception ignored … RuntimeError: Event loop is closed」が表示される。作っていなければ何もしない。
+    閉じたあとでも、使えばまた接続できる（クライアントの入れ物は残す）
+    """
+    if _client is not None:
+        await _client.aclose()
+
+
 def _keys(username: str, ip: str | None) -> list[tuple[str, int]]:
     """（キーの名前, 上限回数）。ユーザー名は長さ・文字種を問わず扱えるようハッシュにする"""
     ip = ip or "unknown"

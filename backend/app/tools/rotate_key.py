@@ -21,7 +21,7 @@ import sys
 
 from redis.exceptions import RedisError
 
-from app.services import key_rotation
+from app.services import key_rotation, login_limit
 from app.services.key_rotation import Report, TargetResult
 
 
@@ -82,6 +82,22 @@ def print_report(r: Report) -> None:
 
 
 async def main(argv: list[str] | None = None) -> int:
+    """実行して終了コードを返す。どう終わっても、使った Redis の接続と DB のエンジンを閉じる"""
+    try:
+        return await _main(argv)
+    finally:
+        try:
+            await login_limit.close_client()
+        except Exception:  # noqa: BLE001 - 後始末の失敗は無視する（終了コードを変えない）
+            pass
+        try:  # Redis を閉じるのに失敗しても、DB のエンジンは閉じる
+            from app.core.database import engine
+            await engine.dispose()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m app.tools.rotate_key",
                                 description="古い暗号鍵（DEVICE_ENCRYPTION_KEY_OLD）のデータを、今の鍵で暗号化し直す")
     p.add_argument("--apply", action="store_true",

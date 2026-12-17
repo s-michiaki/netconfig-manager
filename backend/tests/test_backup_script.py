@@ -415,3 +415,39 @@ def test_report_timeout_falls_back_to_default_when_not_positive_integer(env, val
     r = run({**e, "PATH": f"{stubs}:{e['PATH']}"}, BACKUP_REPORT_TIMEOUT=value)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "60" in (tmp / "timeouts.log").read_text().split()
+
+
+@pytest.mark.parametrize(
+    "names, expect_none",
+    [
+        (["netconfig-backup-20261203-031553.tar.gz", "netconfig-backup-20261204-031958.tar.gz"], False),
+        (["netconfig-backup-20261203-031553.tar.gz.gpg"], False),
+        (["netconfig-backup-20261204-031958.tar.gz.gpg", "netconfig-backup-20261203-031553.tar.gz",
+          "netconfig-backup-20261205-031751.tar.gz"], False),
+        ([], True),
+    ],
+)
+def test_list_shows_none_message_only_when_empty(env, names, expect_none):
+    """--list: 1 件でもあれば一覧だけ（「ありません」を出さない）、0 件のときだけ「ありません」。混在しても日付順"""
+    tmp, e = env
+    d = tmp / "backups"
+    d.mkdir()
+    for n in names:
+        (d / n).write_text("x")
+    r = run(e, "--list")
+    assert r.returncode == 0
+    assert ("バックアップはありません" in r.stdout) is expect_none
+    listed = [ln.split()[-1].rsplit("/", 1)[-1] for ln in r.stdout.splitlines() if "netconfig-backup-" in ln]
+    assert listed == sorted(names, key=lambda n: n.split("netconfig-backup-")[1])
+
+
+def test_list_copy_dir_same_rule(env):
+    tmp, e = env
+    (tmp / "backups").mkdir()
+    dest = tmp / "nas"
+    dest.mkdir()
+    (dest / "netconfig-backup-20261203-031553.tar.gz").write_text("x")
+    r = run(e, "--list", BACKUP_COPY_DIR=str(dest))
+    assert "コピーはありません" not in r.stdout and "20261203-031553" in r.stdout
+    (dest / "netconfig-backup-20261203-031553.tar.gz").unlink()
+    assert "コピーはありません" in run(e, "--list", BACKUP_COPY_DIR=str(dest)).stdout

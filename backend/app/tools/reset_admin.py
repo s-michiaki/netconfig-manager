@@ -406,6 +406,14 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+async def _close_redis() -> None:
+    """終わりに Redis の接続を閉じる（閉じないと「Event loop is closed」の表示が出る）。閉じる失敗では終了コードを変えない"""
+    try:
+        await login_limit.close_client()
+    except Exception:  # noqa: BLE001 - 後始末の失敗は無視する
+        pass
+
+
 async def main(argv: list[str] | None = None, engine: AsyncEngine | None = None) -> int:
     args = parser().parse_args(argv)
     if args.user is not None and not args.user.strip():
@@ -438,8 +446,13 @@ async def main(argv: list[str] | None = None, engine: AsyncEngine | None = None)
         print(f"❌ DB に届かない・DB の処理に失敗しました（{type(e).__name__}）。何も変えていません")
         return UNREACHABLE
     finally:
+        # 後始末の失敗で、元の戻り値・例外を隠さない（Redis を閉じるのに失敗しても、エンジンは閉じる）
         if own:
-            await engine.dispose()
+            try:
+                await engine.dispose()
+            except Exception:  # noqa: BLE001
+                pass
+        await _close_redis()
 
 
 if __name__ == "__main__":

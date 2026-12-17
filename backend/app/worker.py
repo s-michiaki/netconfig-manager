@@ -171,6 +171,9 @@ celery_app.conf.update(
     task_track_started=True,  # 画面に「収集中」を表示するため STARTED 状態を記録する
     timezone=settings.TIMEZONE,
     enable_utc=True,
+    # Redis に届かないまま起動しても、届くまで再接続を試みる（今の動きのまま）。Celery 6 で既定が変わるため明示する
+    # （指定しないと起動のたびに CPendingDeprecationWarning が出る）
+    broker_connection_retry_on_startup=True,
     beat_schedule={
         # スケジューラーと worker が動いていることの印（services/system.py が時刻を見て停止を検出する）
         "system-heartbeat": {

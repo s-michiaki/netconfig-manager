@@ -373,7 +373,7 @@ sudo podman exec -it netconfig-manager_backend_1 python -m app.tools.verify_audi
 bash /opt/netconfig-manager/scripts/collect_logs.sh
 ```
 
-`/var/tmp/netconfig-logs/netconfig-logs-<日時>.tar.gz` ができ、大きさと、集められなかったものを表示します。
+`/var/tmp/netconfig-logs/netconfig-logs-<日時>.tar.gz` ができ、大きさと、集められなかったものを表示します。集められなかったものには、終了コードと、時間切れかどうか（例: `memory.txt: 「free -m」が終了コード 124（30 秒で打ち切り）`）を添えます。自己診断（`selfcheck`）は beat からの定期実行を待つため、最大 4 分かかります（ほかのコマンドは 1 つ 30 秒で打ち切ります）。止まっているユニットの `systemctl status`（終了コード 3）は失敗として記録しません（バックアップの service は timer から 1 回動いて終わるので、ふだんは停止中です）。
 
 | オプション | 意味 |
 |---|---|

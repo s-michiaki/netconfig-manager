@@ -205,3 +205,8 @@ async def _only(sid):
         from app.models import Schedule
         s = await db.get(Schedule, sid)
         return [(s.id, s.cron_expression, s.target, s.name, s.kind or "collect")]
+
+
+def test_broker_connection_retry_on_startup_is_set():
+    """起動時の再接続を明示している（Celery 6 で既定が変わる。指定しないと起動のたびに CPendingDeprecationWarning が出る）"""
+    assert worker.celery_app.conf.broker_connection_retry_on_startup is True

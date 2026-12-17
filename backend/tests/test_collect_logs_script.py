@@ -4,6 +4,7 @@ podman の代わりに偽のコマンド（CONTAINER_CMD）を使う。コンテ
 podman 自体が無い場合のどれでも最後まで進むこと、秘密の値を伏せること、大きさを抑えることを確かめる
 """
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -806,3 +807,89 @@ def test_key_arg_rule_does_not_swallow_following_keys(locale, line):
 def test_redact_a3_review_examples(locale, line, expect):
     out = _redact_bytes((line + "\n").encode(), locale).decode()
     assert out == expect + "\n", out
+
+
+# ---- 本番の確認で見つかった「正常なのに集められなかったものに出る」3 件
+def _stubs(tmp_path):
+    d = tmp_path / "stubs2"
+    d.mkdir(exist_ok=True)
+    return d
+
+
+def test_migration_uses_only_what_production_image_has(env):
+    """migration.txt: 本番のイメージには asyncpg だけがある。python -c の中身に psycopg2 を使うと失敗する偽の podman で確かめる"""
+    tmp_path, e = env
+    real = e["CONTAINER_CMD"]
+    wrap = tmp_path / "podman-nopsycopg"
+    wrap.write_text(f'#!/bin/bash\nif [[ "$*" == *psycopg2* ]]; then echo "ModuleNotFoundError: No module named psycopg2"; exit 1; fi\nexec {real} "$@"\n')
+    wrap.chmod(0o755)
+    r = run(e, CONTAINER_CMD=str(wrap))
+    assert r.returncode == 0, r.stdout + r.stderr
+    f = bundle(tmp_path)
+    assert "0025_credential_profile_owner" in f["app/migration.txt"]
+    assert "migration.txt" not in f["collect-errors.txt"]
+    calls = Path(e["FAKE_LOG"]).read_text()
+    assert "create_async_engine" in calls and "psycopg2" not in calls
+
+
+def test_selfcheck_alone_gets_longer_timeout(env):
+    """selfcheck だけ待ち時間が長い（偽の timeout が引数を記録する）。ほかは 30 秒のまま。画面に所要時間を出す"""
+    tmp_path, e = env
+    stubs = _stubs(tmp_path)
+    log = tmp_path / "timeout.log"
+    (stubs / "timeout").write_text(f'#!/bin/bash\necho "$*" >> {log}\nexec {shutil.which("timeout")} "$@"\n')
+    (stubs / "timeout").chmod(0o755)
+    r = run(e, PATH=f"{stubs}:{os.environ['PATH']}")
+    assert r.returncode == 0, r.stdout + r.stderr
+    lines = [ln for ln in log.read_text().splitlines() if ln.split() and ln.split()[0].isdigit()]  # python -c の複数行の続きは除く
+    sc = [ln for ln in lines if "app.tools.selfcheck" in ln]
+    assert len(sc) == 1 and int(sc[0].split()[0]) >= 150 + 60 + 10
+    others = [ln for ln in lines if "app.tools.selfcheck" not in ln]
+    assert others and all(ln.split()[0] == "30" for ln in others)
+    assert "自己診断は最大 4 分かかります" in r.stdout and re.search(r"\d\d:\d\d:\d\d 自己診断は最大", r.stdout)
+
+
+def test_timeout_and_exit_code_are_named_in_errors(env):
+    tmp_path, e = env
+    stubs = _stubs(tmp_path)
+    (stubs / "free").write_text("#!/bin/bash\nexit 7\n")
+    (stubs / "free").chmod(0o755)
+    run(e, PATH=f"{stubs}:{os.environ['PATH']}")
+    assert "memory.txt: 「free -m」が終了コード 7" in bundle(tmp_path)["collect-errors.txt"]
+    # 時間切れ: CMD_TIMEOUT を短くできないので、偽の timeout が 124 を返す
+    shutil.rmtree(tmp_path / "out")
+    (stubs / "timeout").write_text('#!/bin/bash\n[[ "$*" == *"free -m"* ]] && exit 124\nshift; exec "$@"\n')
+    (stubs / "timeout").chmod(0o755)
+    run(e, PATH=f"{stubs}:{os.environ['PATH']}")
+    assert "memory.txt: 「free -m」が終了コード 124（30 秒で打ち切り）" in bundle(tmp_path)["collect-errors.txt"]
+
+
+@pytest.mark.parametrize("rc, recorded", [(3, False), (4, True), (1, True)])
+def test_systemctl_status_3_is_not_a_failure(env, rc, recorded):
+    """止まっているユニット（バックアップの service は timer から 1 回動いて終わる）の systemctl status は 3。失敗にしない。出力は保存する"""
+    tmp_path, e = env
+    stubs = _stubs(tmp_path)
+    (stubs / "systemctl").write_text(
+        '#!/bin/bash\ncase "$1" in\n  cat) [ "$2" = netconfig-backup.service ] && exit 0; exit 1 ;;\n'
+        f'  status) echo "● $4 - inactive (dead)"; exit {rc} ;;\n  *) exit 0 ;;\nesac\n')
+    (stubs / "systemctl").chmod(0o755)
+    r = run(e, PATH=f"{stubs}:{os.environ['PATH']}")
+    assert r.returncode == 0, r.stdout + r.stderr
+    f = bundle(tmp_path)
+    assert "inactive (dead)" in f["system/systemd-netconfig-backup.service.txt"]
+    assert ("systemd-netconfig-backup.service.txt" in f["collect-errors.txt"]) is recorded
+
+
+def test_save_ok_rc_applies_only_to_that_save(env):
+    """SAVE_OK_RC=3 はその save だけに効く（次の save が 3 で終われば失敗として記録される）。外の環境変数は拾わない"""
+    tmp_path, e = env
+    stubs = _stubs(tmp_path)
+    (stubs / "free").write_text("#!/bin/bash\nexit 3\n")
+    (stubs / "free").chmod(0o755)
+    (stubs / "systemctl").write_text('#!/bin/bash\ncase "$1" in\n  cat) [ "$2" = netconfig-backup.service ] && exit 0; exit 1 ;;\n  status) exit 3 ;;\n  *) exit 0 ;;\nesac\n')
+    (stubs / "systemctl").chmod(0o755)
+    # 外から SAVE_OK_RC=3 を渡されても、free の 3 は失敗として記録される
+    run(e, PATH=f"{stubs}:{os.environ['PATH']}", SAVE_OK_RC="3")
+    errors = bundle(tmp_path)["collect-errors.txt"]
+    assert "memory.txt: 「free -m」が終了コード 3" in errors
+    assert "systemd-netconfig-backup.service.txt" not in errors
