@@ -548,9 +548,6 @@ async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "ski
     tag_state = _TagState(tags_map)
     existing = {n: d.hostname for n, d in existing_devices.items()}
     existing_fold = {n.casefold(): n for n in existing}
-    hosts: dict[str, str] = {}  # ホスト / IP（小文字）→ その機器の名前
-    for n, h in existing.items():
-        hosts.setdefault(h.lower(), n)
     seen: dict[str, int] = {}  # このファイルの名前 → 行番号
     seen_fold: dict[str, str] = {}
 
@@ -586,17 +583,6 @@ async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "ski
                 tag_state, DeviceUpdate, tags_map.get(existing_devices[name].id, []), cleared, mark_errs)
             seen.setdefault(name, line)
             seen_fold.setdefault(name.casefold(), name)
-            if row.status == "update" and row.data and "hostname" in row.data:
-                # ホストを変える行だけ照らす（ホストを変えない行・空の欄は警告しない）。
-                # 古いホストは表から外し、新しいホストを数える
-                old_host = existing_devices[name].hostname.lower()
-                if hosts.get(old_host) == name:
-                    del hosts[old_host]
-                new_host = row.data["hostname"].lower()
-                other = hosts.get(new_host)
-                if other and other != name:
-                    row.warnings.append(f"「{other}」と同じホスト / IP です")
-                hosts.setdefault(new_host, name)
             results.append(row)
             continue
         row = RowResult(line=line, name=name, hostname=hostname,
@@ -688,18 +674,41 @@ async def validate(db: AsyncSession, parsed: ParsedCsv, on_duplicate: str = "ski
         elif row.status == "ok":
             row.tag_keys = {device_tags.tag_key(t) for t in (payload.tags if payload else None) or []}
         if row.status == "ok":
-            other = hosts.get(hostname.lower())
-            if other and other != name:
-                row.warnings.append(f"「{other}」と同じホスト / IP です")
             row.data = payload.model_dump() if payload else None
             if new_group:
                 row.new_group = new_group
                 row.warnings.append(f"グループ「{new_group}」を新しく作ります")
-        if hostname and row.status != "error":
-            hosts.setdefault(hostname.lower(), name)
         results.append(row)
     _check_tag_limit(results, tag_state)
+    _warn_same_host(results, existing)
     return results
+
+
+def _warn_same_host(results: list[RowResult], existing: dict[str, str]) -> None:
+    """取り込んだ「あと」のホストの集合で、ほかの機器と同じホスト / IP になる行に警告を付ける
+
+    existing: 既存の機器の名前 → 今のホスト。新規の行（ok）と、ホストを変える更新の行（update で hostname を変える）が
+    対象で、ホストを変えない行・エラー・スキップの行には付けない。比べる相手は、取り込みのあとの状態
+    （更新の行でホストを変える機器は新しいホスト、新規の行はそのホスト。エラー・スキップの行は数えない）なので、
+    ある機器のホストを別の値に変えても、同じホストを持つ別の機器との重複は見落とさず、
+    ホストを変えて重複でなくなった機器とは比べない。ファイルの後ろの行とも比べる（取り込めば同じホストになるため）。
+    相手が複数あれば、既存の機器を先に、次にファイルの順で最初の 1 台を出す。plan_digest には入らない（警告だけ）
+    """
+    final: dict[str, str] = dict(existing)  # 名前 → 取り込みのあとのホスト（既存の機器が先。挿入の順）
+    targets: list[RowResult] = []
+    for r in results:
+        # update の data は変える項目だけ（hostname があればホストを変える行）。ok の data は登録する値すべて
+        if r.status in ("update", "ok") and r.data and r.data.get("hostname"):
+            final[r.name] = r.data["hostname"]
+            targets.append(r)
+    by_host: dict[str, list[str]] = {}
+    for n, h in final.items():
+        if h:
+            by_host.setdefault(h.lower(), []).append(n)
+    for r in targets:
+        other = next((n for n in by_host.get(final[r.name].lower(), []) if n != r.name), None)
+        if other:
+            r.warnings.append(f"「{other}」と同じホスト / IP です")
 
 
 def template_rows() -> tuple[list[str], list[list]]:

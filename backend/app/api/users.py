@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.api_tokens import TokenInfo, list_for
-from app.api.auth import NewPassword, clear_mfa, confirm_password
+from app.api.auth import NewPassword, bump_token_version, clear_mfa, confirm_password
 from app.api.deps import get_current_user
 from app.api.notifications import delete_settings_tags
 from app.api.terminal import ALL_KINDS, close_user_sessions
@@ -227,7 +227,7 @@ async def update_user(
         user.is_active = payload.is_active
         if not payload.is_active:
             # 無効化の前に発行したトークンが、有効に戻したときに復活しないようにする
-            user.token_version = (user.token_version or 0) + 1
+            await bump_token_version(db, user)
             revoke = terminal_end.REVOKE_DEACTIVATE
             # API トークンも失効させる（有効に戻したときに、以前のトークンが使えるようにならないように）
             revoke_tokens = True
@@ -280,7 +280,7 @@ async def reset_mfa(
         raise HTTPException(status_code=409, detail="このユーザーは 2 段階認証を設定していません")
     await _confirm_admin(db, request, me, payload.confirm_password, "2 段階認証の解除", "user.mfa_reset", user)
     clear_mfa(user)
-    user.token_version = (user.token_version or 0) + 1
+    await bump_token_version(db, user)
     audit("user.mfa_reset", target_type="user", target_id=user.id, target_name=user.username)
     await db.commit()
     await db.refresh(user)
@@ -302,7 +302,7 @@ async def force_logout(
         raise HTTPException(
             status_code=400, detail="自分自身はログアウトさせられません（サイドバーの「ログアウト」を使ってください）"
         )
-    user.token_version = (user.token_version or 0) + 1
+    await bump_token_version(db, user)
     revoked = await api_tokens.revoke_all(db, user.id)
     await db.commit()
     closed = await close_user_sessions(user.id, terminal_end.REVOKE_ADMIN_LOGOUT)

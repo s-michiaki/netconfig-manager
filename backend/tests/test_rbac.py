@@ -463,3 +463,101 @@ def test_permission_check_detects_missing_permission():
     checked, missing = _routes_without_permission(fake)
     assert checked == 3
     assert missing == ["GET /api/forgot/forgot"]
+
+
+async def _bump_scenarios(Session, uid):
+    """bump_token_version の 2 つの場面: (1) 同時に 2 つ上げる (2) 古い値を読んだセッションが、ほかが上げたあとに上げる"""
+    from app.api.auth import bump_token_version
+    from app.models.user import User
+
+    async def start():
+        async with Session() as s:
+            return (await s.get(User, uid)).token_version or 0
+
+    async def bump_slowly():
+        async with Session() as s:
+            user = await s.get(User, uid)
+            await asyncio.sleep(0.05)  # 両方が読み終えてから上げる
+            v = await bump_token_version(s, user)
+            assert user.token_version == v  # 手元の User にも反映される（このあとで発行するトークンに入る）
+            await asyncio.sleep(0.3)  # 行ロックを持ったまま、もう一方を待たせる
+            await s.commit()
+            return v
+
+    n = await start()
+    together = await asyncio.gather(bump_slowly(), bump_slowly())
+    # (2) 古い値を読んだまま、ほかのセッションが上げて commit したあとで上げても、値は戻らない
+    async with Session() as stale:
+        user = await stale.get(User, uid)
+        read = user.token_version
+        async with Session() as other:
+            await bump_token_version(other, await other.get(User, uid))
+            await other.commit()
+        after_stale = await bump_token_version(stale, user)
+        await stale.commit()
+    return n, sorted(together), read, after_stale, await start()
+
+
+def test_bump_token_version_is_atomic(client, users):
+    """token_version の +1 は DB の値に対して行う（同時に 2 つ上げれば +2。古い値を読んでいても戻らない）"""
+    from app.core.database import AsyncSessionLocal
+
+    # 専用の利用者で試す（ほかのテストの利用者のトークンを無効にしない）
+    r = client.post("/api/users/", json={"username": "tv-bump", "password": "password-1234", "role": "viewer"},
+                    headers=users["admin"])
+    assert r.status_code == 201, r.text
+    uid = r.json()["id"]
+    n, together, read, after_stale, final = asyncio.run(_bump_scenarios(AsyncSessionLocal, uid))
+    assert together == [n + 1, n + 2]
+    assert read == n + 2 and after_stale == n + 4 and final == n + 4
+
+
+def test_bump_token_version_on_postgresql():
+    """PostgreSQL でも同じ（後の側の UPDATE は先の行ロックを待ち、commit 後の値に +1 する）"""
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from test_metrics import _pg_server
+
+    from app.models.base import Base
+    from app.models.user import User
+
+    port, stop = _pg_server()
+    try:
+        async def go():
+            engine = create_async_engine(f"postgresql+asyncpg://pg@127.0.0.1:{port}/postgres")
+            try:
+                async with engine.begin() as conn:
+                    await conn.run_sync(Base.metadata.create_all)
+                Session = async_sessionmaker(engine, expire_on_commit=False)
+                async with Session() as db:
+                    db.add(User(id="u1", username="pg-user", hashed_password="x", token_version=3))
+                    await db.commit()
+                return await _bump_scenarios(Session, "u1")
+            finally:
+                await engine.dispose()
+        n, together, read, after_stale, final = asyncio.run(go())
+    finally:
+        stop()
+    assert n == 3 and together == [4, 5] and read == 5 and after_stale == 7 and final == 7
+
+
+def test_bump_token_version_without_returning(client, users, monkeypatch):
+    """RETURNING を使えない方言では、UPDATE のあとに読み直して新しい値を受け取る（結果は同じ）"""
+    from app.core.database import AsyncSessionLocal, engine
+
+    monkeypatch.setattr(engine.sync_engine.dialect, "update_returning", False)
+    executed: list[str] = []
+
+    def record(conn, cursor, statement, *a):
+        executed.append(statement)
+    from sqlalchemy import event
+    event.listen(engine.sync_engine, "before_cursor_execute", record)
+    try:
+        r = client.post("/api/users/", json={"username": "tv-noret", "password": "password-1234", "role": "viewer"},
+                        headers=users["admin"])
+        assert r.status_code == 201, r.text
+        n, together, read, after_stale, final = asyncio.run(_bump_scenarios(AsyncSessionLocal, r.json()["id"]))
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", record)
+    assert together == [n + 1, n + 2] and read == n + 2 and after_stale == n + 4 and final == n + 4
+    bumps = [x for x in executed if x.lstrip().upper().startswith("UPDATE USERS SET TOKEN_VERSION")]
+    assert bumps and not any("RETURNING" in x.upper() for x in bumps)  # 読み直しの分岐を通った

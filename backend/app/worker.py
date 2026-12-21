@@ -350,7 +350,7 @@ def _flush_hostkey_events(actor: str | None, ref: str | None) -> None:
 def _sessionmaker() -> async_sessionmaker[AsyncSession]:
     # タスクごとに asyncio.run で新しいイベントループを作るため、
     # ループをまたいでコネクションを使い回さないよう NullPool にする
-    engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool)
+    engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool, hide_parameters=True)  # ログに値を出さない
     return async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 

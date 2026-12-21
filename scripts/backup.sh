@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # NetConfig Manager のバックアップ
 #
-#   DB（pg_dump）・コンフィグ履歴（Git リポジトリ）・SSH の known_hosts・ターミナルの記録・.env・証明書を
+#   DB（pg_dump）・コンフィグ履歴（Git リポジトリ）・SSH の known_hosts・ターミナルの記録・.env・証明書・
+#   外部への接続で追加で信頼する CA（certs-outbound/ の証明書。秘密鍵らしいものは入れない）を
 #   1つのファイル（netconfig-backup-YYYYmmdd-HHMMSS.tar.gz）にまとめ、古いものを削除する。
 #   BACKUP_ENCRYPT_PASSPHRASE_FILE を設定すると、gpg（AES256）で暗号化した .tar.gz.gpg にする。
 #   setup.sh が systemd タイマー（netconfig-backup.timer）として毎日実行するよう登録する。
@@ -299,6 +300,78 @@ STAGE=".env・証明書の取り出し"
 if compgen -G "$INSTALL_DIR/certs/*" >/dev/null; then
   tar -C "$INSTALL_DIR" -cf "$WORK/certs.tar" certs
 fi
+# 外部への接続で追加で信頼する CA（certs-outbound/。.env の OUTBOUND_CA_FILE）。別のサーバーへ戻したときに、.env の
+# OUTBOUND_CA_FILE だけが戻って CA のファイルが無いと、設定の検査で backend・worker・beat が起動しないため一緒に取る。
+#   入れるもの: 直下の普通のファイルのうち .pem・.crt・.cer と、OUTBOUND_CA_FILE が指すファイル（拡張子は問わない。setup.sh と同じ）。
+#   名前はアプリと同じ形（英数字で始まり、英数字と . _ - の 128 文字まで）だけ。秘密鍵らしいもの（PRIVATE KEY を含む）は入れない。
+#   openssl があれば、証明書として読めるもの（PEM か DER）だけを入れる（DER の鍵・PKCS#12 なども入れない）
+#   - certs-outbound/ が root（か実行した人）の持ち物でない・ほかの人が書けるなら、入れずに警告する（中身を差し替えられるため）
+#   - 読むのは作業用のディレクトリへ写したもの（cp はリンクをたどらない・時間と大きさの上限つき）。確かめてから写すまでの間に
+#     FIFO などへ差し替えられても、止まらずに飛ばす
+#   - 取り出しに失敗しても、バックアップ本体（DB・履歴・.env）は続ける（警告だけ）
+CA_MAX_BYTES=5242880   # アプリの上限（lib/proxy.sh の NCM_PROXY_CA_MAX_BYTES）と同じ
+collect_outbound_ca() {
+  local dir="$INSTALL_DIR/certs-outbound" stage="$WORK/ca-stage" named st uid mode f n c size
+  local list=()
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+  st=$(stat -c '%u %a' -- "$dir" 2>/dev/null) || { log "[WARN] certs-outbound/ の状態を読めないため、追加の CA はバックアップに入れません"; return 0; }
+  read -r uid mode <<<"$st"
+  if { [ "$uid" != 0 ] && [ "$uid" != "$(id -u)" ]; } || [ $(( 8#$mode & 8#022 )) -ne 0 ]; then
+    log "[WARN] certs-outbound/ を root 以外が書き換えられる（所有者 uid $uid・権限 $mode）ため、追加の CA はバックアップに入れません"
+    log "       root だけが書けるようにするには: sudo chown root:root $dir && sudo chmod 755 $dir"
+    return 0
+  fi
+  named=$(env_value OUTBOUND_CA_FILE "")
+  named="${named#"${named%%[![:space:]]*}"}"; named="${named%"${named##*[![:space:]]}"}"
+  named="${named#/etc/netconfig/outbound/}"   # コンテナの中のパスの書き方（アプリと同じ読み替え）
+  mkdir -p "$stage/certs-outbound"
+  # 一覧は fd 3 で読む（中の openssl などが標準入力を読んで、一覧の残りを食わないように。中のコマンドにも </dev/null）
+  while IFS= read -r -d '' f <&3; do
+    n="${f##*/}"
+    case "$n" in
+      *.pem|*.crt|*.cer) ;;
+      *) [ -n "$named" ] && [ "$n" = "$named" ] || continue ;;
+    esac
+    if ! [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+      log "[WARN] certs-outbound/ の名前の形が違うファイルはバックアップに入れません: $(printf '%q' "$n")"
+      continue
+    fi
+    c="$stage/certs-outbound/$n"
+    if ! timeout 10 cp --no-dereference -- "$f" "$c" </dev/null 2>/dev/null || [ -L "$c" ] || [ ! -f "$c" ]; then
+      rm -f -- "$c"
+      log "[WARN] certs-outbound/$n を写せないため（普通のファイルでない・読めない・時間切れ）、バックアップに入れません"
+      continue
+    fi
+    size=$(stat -c %s -- "$c" 2>/dev/null || echo 0)
+    if [ "$size" -gt "$CA_MAX_BYTES" ]; then
+      rm -f -- "$c"; log "[WARN] certs-outbound/$n は大きすぎる（$size バイト）ため、バックアップに入れません"; continue
+    fi
+    if grep -q "PRIVATE KEY" "$c" </dev/null; then
+      rm -f -- "$c"; log "[WARN] certs-outbound/$n は秘密鍵を含むようなので、バックアップに入れません（CA の証明書だけを置いてください）"; continue
+    fi
+    if command -v openssl >/dev/null 2>&1 \
+       && ! timeout 10 openssl x509 -noout -in "$c" </dev/null >/dev/null 2>&1 \
+       && ! timeout 10 openssl x509 -inform DER -noout -in "$c" </dev/null >/dev/null 2>&1; then
+      rm -f -- "$c"; log "[WARN] certs-outbound/$n は証明書として読めないため、バックアップに入れません"; continue
+    fi
+    list+=("certs-outbound/$n")
+  done 3< <(find "$dir" -mindepth 1 -maxdepth 1 -type f -print0 | sort -z)
+  if [ ${#list[@]} -gt 0 ]; then
+    if ! tar -C "$stage" --no-recursion -cf "$WORK/certs-outbound.tar" "${list[@]}"; then
+      rm -f -- "$WORK/certs-outbound.tar"; log "[WARN] 追加の CA の書庫を作れませんでした（バックアップには入りません）"
+    fi
+  fi
+  rm -rf -- "$stage"
+  if [ -n "$named" ] && [ ! -f "$dir/$named" ]; then
+    log "[WARN] .env の OUTBOUND_CA_FILE（$named）のファイルが certs-outbound/ にありません（バックアップには入りません）"
+  fi
+  return 0
+}
+STAGE="追加の CA（certs-outbound/）の取り出し"
+if ! (set +e; collect_outbound_ca); then
+  rm -f -- "$WORK/certs-outbound.tar"; rm -rf -- "$WORK/ca-stage"
+  log "[WARN] 追加の CA（certs-outbound/）を取り出せませんでした。バックアップの本体（DB・コンフィグ履歴・.env）は続けます"
+fi
 
 VERSION=$(git -C "$INSTALL_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)
 cat > "$WORK/manifest.txt" <<EOF
@@ -332,13 +405,16 @@ log "[INFO] 作成しました: $OUT（$(du -h "$OUT" | cut -f1)）"
 STAGE="後片付け"
 
 # 古いバックアップの削除（最新の1つは必ず残す）。$1 = ディレクトリ, $2 = 保存日数
+#   普通のファイルだけ（-type f。リンク・ディレクトリには触れない）。最新の 1 つは名前ではなく inode の番号で除く
+#   （改行や * を含む名前のファイルがあっても、名前の読み違いで最新のものを消さない）。削除は find -delete（名前を読み直さない）。
+#   ログの 1 行に 1 つの名前を出す（名前の中の改行は ? にする）
 prune() {
   local latest
   local names=( \( -name 'netconfig-backup-*.tar.gz' -o -name 'netconfig-backup-*.tar.gz.gpg' \) )
-  latest=$(find "$1" -maxdepth 1 "${names[@]}" -printf '%T@ %p\n' | sort -nr | head -1 | cut -d' ' -f2-)
-  [ -n "$latest" ] || return 0
-  find "$1" -maxdepth 1 "${names[@]}" -mtime +"$2" ! -path "$latest" -print -delete \
-    | sed "s/^/$(date '+%F %T') [INFO] 削除: /"
+  latest=$(find "$1" -mindepth 1 -maxdepth 1 -type f "${names[@]}" -printf '%T@ %i\n' | sort -nr | head -1 | cut -d' ' -f2)
+  [[ "$latest" =~ ^[0-9]+$ ]] || return 0
+  find "$1" -mindepth 1 -maxdepth 1 -type f "${names[@]}" -mtime +"$2" ! -inum "$latest" -print0 -delete \
+    | tr '\n\0' '?\n' | sed "s/^/$(date '+%F %T') [INFO] 削除: /"
 }
 prune "$BACKUP_DIR" "$BACKUP_KEEP_DAYS" || log "[WARN] 古いバックアップの削除に失敗しました（$BACKUP_DIR）"
 

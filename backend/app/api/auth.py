@@ -20,8 +20,9 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from fastapi.concurrency import run_in_threadpool
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import AfterValidator, BaseModel, StringConstraints
-from sqlalchemy import func, select
+from sqlalchemy import false, func, or_, select, true, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.api.deps import effective_permissions, get_current_user, oauth2_scheme, require_session
 from app.api.terminal import close_user_sessions
@@ -174,20 +175,51 @@ class MfaVerify(BaseModel):
     code: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
 
 
-def _check_code(user: User, code: str) -> str | None:
-    """ワンタイムパスワードか予備コードを確かめる。正しければ使った種類（totp / recovery）を返し、使用済みにする"""
+async def consume_code(db: AsyncSession, user: User, code: str, *, allow_recovery: bool = True) -> str | None:
+    """ワンタイムパスワードか予備コードを確かめ、正しければ使用済みにして、使った種類（totp / recovery）を返す。
+
+    「使用済みにする」は条件付きの UPDATE 1 つで不可分に行い、更新できた 1 件だけを通す（同じコードを同時に
+    2 回送っても、通るのは 1 回だけ）。
+    - ワンタイムパスワード: 最後に使った時間枠（users.mfa_last_step）より新しい枠のときだけ、その枠に進める
+      （WHERE mfa_last_step IS NULL OR mfa_last_step < 枠）
+    - 予備コード: 読んだときの一覧（users.mfa_recovery）のままのときだけ、使ったコードを除いた一覧に置き換える。
+      ほかの要求が先に一覧を変えていたら、読み直してやり直す（別の予備コードを同時に使った場合も通す）
+    PostgreSQL（READ COMMITTED）では、後の側の UPDATE は先の側の行ロックを commit まで待ち、commit 後の行で
+    条件を評価し直す。SQLite は書き込みが直列になる。どちらも後の側は 0 件になり、誤りと同じ扱いになる。
+    行ロックは呼び出し側の commit・rollback まで持つ（呼び出し側はすぐに commit する）。
+    allow_recovery=False: 予備コードは受け付けない（使用済みにもしない）
+    """
+    t = User.__table__
     if totp.looks_like_recovery(code):
-        hashes = json.loads(user.mfa_recovery or "[]")
+        if not allow_recovery:
+            return None
         h = totp.hash_recovery(code)
-        if h in hashes:
+        for _ in range(3):
+            stored = user.mfa_recovery
+            hashes = json.loads(stored or "[]")
+            if h not in hashes:
+                return None
             hashes.remove(h)
-            user.mfa_recovery = json.dumps(hashes)
-            return "recovery"
+            remaining = json.dumps(hashes)
+            done = await db.execute(update(t).where(t.c.id == user.id, t.c.mfa_enabled == true(),
+                                                    t.c.mfa_recovery == stored).values(mfa_recovery=remaining))
+            if done.rowcount == 1:
+                set_committed_value(user, "mfa_recovery", remaining)
+                return "recovery"
+            # ほかの要求が先に一覧を変えた（予備コードを使った・作り直した・解除した）: 読み直す
+            # （3 回とも競り負けたら、誤りと同じ扱い＝ログインなら 401。外からは正誤の区別がつかない）
+            fresh = (await db.execute(select(t.c.mfa_recovery).where(t.c.id == user.id))).scalar_one_or_none()
+            set_committed_value(user, "mfa_recovery", fresh)
         return None
     step = totp.verify(user.mfa_secret or "", code, user.mfa_last_step)
     if step is None:
         return None
-    user.mfa_last_step = step
+    done = await db.execute(update(t).where(
+        t.c.id == user.id, t.c.mfa_enabled == true(),
+        or_(t.c.mfa_last_step.is_(None), t.c.mfa_last_step < step)).values(mfa_last_step=step))
+    if done.rowcount != 1:
+        return None  # 同じ時間枠（またはもっと新しい枠）のコードを、ほかの要求が先に使った
+    set_committed_value(user, "mfa_last_step", step)
     return "totp"
 
 
@@ -211,7 +243,7 @@ async def mfa_verify(request: Request, payload: MfaVerify, db: AsyncSession = De
             detail=f"ログインの失敗が続いたため、一時的にログインできません。{-(-wait // 60)} 分ほど待ってから再度お試しください",
             headers={"Retry-After": str(wait)},
         )
-    kind = _check_code(user, payload.code)
+    kind = await consume_code(db, user, payload.code)
     if kind is None:
         await record_now(db, make_log("auth.login_failed", username=user.username, ip=ip, success=False,
                                       detail={"reason": "ワンタイムパスワード誤り"}))
@@ -303,8 +335,23 @@ async def _close_sessions_for_self(background: BackgroundTasks, user: User, reas
     background.add_task(close_user_sessions, user.id, reason, token_key=key, refreshed_key=key)
 
 
-def _bump_token_version(user: User) -> None:
-    user.token_version = (user.token_version or 0) + 1
+async def bump_token_version(db: AsyncSession, user: User) -> int:
+    """トークンの世代（users.token_version）を 1 つ上げ、それまでに発行したログインのトークンを無効にする。
+
+    手元の値ではなく DB の値に +1 する UPDATE 1 つで行う（読んだ値＋1 を書くと、同時の 2 つの操作がどちらも同じ値を
+    書いたり、古い値を読んだ長い要求があとから書いて値が戻り、無効にしたはずのトークンが再び使えたりするため）。
+    新しい値は RETURNING（PostgreSQL・SQLite 3.35 以降）か、使えなければ読み直しで受け取り、手元の User に反映する
+    （このあとで発行するトークンに入れるため）。行ロックは呼び出し側の commit・rollback まで持つ。commit は呼び出し側
+    """
+    t = User.__table__
+    stmt = update(t).where(t.c.id == user.id).values(token_version=func.coalesce(t.c.token_version, 0) + 1)
+    if db.get_bind().dialect.update_returning:
+        version = (await db.execute(stmt.returning(t.c.token_version))).scalar_one()
+    else:
+        await db.execute(stmt)
+        version = (await db.execute(select(t.c.token_version).where(t.c.id == user.id))).scalar_one()
+    set_committed_value(user, "token_version", version)
+    return version
 
 
 def _self_target(user: User) -> dict:
@@ -324,7 +371,13 @@ async def mfa_setup(
     await confirm_password(db, request, user, payload.password, action="auth.mfa_enable", what="2 段階認証の設定",
                            target=_self_target(user))
     secret = totp.new_secret()
-    user.mfa_pending = secret
+    # まだ有効でないときだけ書く（同時に有効化が済んだあとで、使われない設定中の秘密鍵を残さない）
+    t = User.__table__
+    done = await db.execute(update(t).where(t.c.id == user.id, t.c.mfa_enabled == false()).values(mfa_pending=secret))
+    if done.rowcount != 1:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="2 段階認証は設定済みです（設定し直すときは、いったん解除してください）")
+    set_committed_value(user, "mfa_pending", secret)
     await db.commit()
     uri = totp.provisioning_uri(secret, user.username, settings.MFA_ISSUER)
     return MfaSetup(secret=secret, uri=uri, qr_svg=totp.qr_svg(uri))
@@ -353,11 +406,19 @@ async def mfa_enable(
         raise HTTPException(status_code=422,
                             detail="確認コードが正しくありません（認証アプリの時刻がずれていないかも確認してください）")
     await login_limit.step_up_success(user.username, ip)
+    # 有効にするのは 1 回だけ（同じコードで同時に 2 回送ると、両方が別々の予備コードを返し、先に返した方の予備コードが
+    # 使えなくなる）。まだ有効でない行だけを有効にする条件付きの UPDATE で不可分に行い、後の側は 409
+    t = User.__table__
+    done = await db.execute(update(t).where(t.c.id == user.id, t.c.mfa_enabled == false()).values(mfa_enabled=True))
+    if done.rowcount != 1:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="2 段階認証は設定済みです")
+    set_committed_value(user, "mfa_enabled", True)
     codes = totp.new_recovery_codes()
     user.mfa_secret, user.mfa_pending, user.mfa_last_step = user.mfa_pending, None, step
-    user.mfa_enabled, user.mfa_enabled_at = True, utcnow()
+    user.mfa_enabled_at = utcnow()
     user.mfa_recovery = json.dumps([totp.hash_recovery(c) for c in codes])
-    _bump_token_version(user)
+    await bump_token_version(db, user)
     db.add(make_log("auth.mfa_enable", user=user, ip=client_ip(request), **_self_target(user)))
     await db.commit()  # 失効（tv の +1）は応答の前に確定させる
     await _close_sessions_for_self(background, user, terminal_end.REVOKE_MFA_ENABLE, token)
@@ -374,9 +435,7 @@ async def mfa_new_recovery_codes(
         raise HTTPException(status_code=409, detail="2 段階認証を設定していません")
     ip = client_ip(request)
     await begin_step_up(db, user, ip, "予備コードの作り直し")
-    if _check_code(user, payload.code) != "totp":
-        await db.rollback()  # 予備コードを使用済みにした変更を戻す
-        await db.refresh(user)
+    if await consume_code(db, user, payload.code, allow_recovery=False) is None:
         await record_now(db, make_log("auth.mfa_recovery", user=user, ip=ip, success=False, **_self_target(user),
                                       detail={"reason": "確認コード誤り"}))
         raise HTTPException(status_code=422, detail="確認コードが正しくありません（認証アプリのコードを入力してください）")
@@ -406,15 +465,13 @@ async def mfa_disable(
         await record_now(db, make_log("auth.mfa_disable", user=user, ip=ip, success=False, **_self_target(user),
                                       detail={"reason": "パスワード誤り"}))
         raise HTTPException(status_code=422, detail="パスワードが正しくありません")
-    if _check_code(user, payload.code) is None:
-        await db.rollback()
-        await db.refresh(user)
+    if await consume_code(db, user, payload.code) is None:
         await record_now(db, make_log("auth.mfa_disable", user=user, ip=ip, success=False, **_self_target(user),
                                       detail={"reason": "確認コード誤り"}))
         raise HTTPException(status_code=422, detail="確認コードが正しくありません")
     await login_limit.step_up_success(user.username, ip)
     clear_mfa(user)
-    _bump_token_version(user)
+    await bump_token_version(db, user)
     db.add(make_log("auth.mfa_disable", user=user, ip=ip, **_self_target(user)))
     await db.commit()
     await _close_sessions_for_self(background, user, terminal_end.REVOKE_MFA_DISABLE, token)
@@ -538,7 +595,7 @@ async def logout(
         db.add(make_log("auth.logout", user=user, ip=ip, detail={"scope": "この端末"}))
         await db.commit()
         return LogoutResult(scope="session", closed_terminals=closed)
-    _bump_token_version(user)
+    await bump_token_version(db, user)
     db.add(make_log("auth.logout", user=user, ip=ip, detail={"scope": "すべての端末（失効の記録に失敗したため）"}))
     await db.commit()
     closed = await close_user_sessions(user.id, terminal_end.REVOKE_LOGOUT)
@@ -553,7 +610,7 @@ async def logout_all(
 
     管理者の強制ログアウトと同じく、開いているターミナル・Ping 監視も切る。API トークンは選んだときだけ失効させる
     """
-    _bump_token_version(user)
+    await bump_token_version(db, user)
     revoked = await api_tokens.revoke_all(db, user.id) if payload.revoke_api_tokens else 0
     await db.commit()
     closed = await close_user_sessions(user.id, terminal_end.REVOKE_LOGOUT_ALL)

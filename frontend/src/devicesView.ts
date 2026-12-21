@@ -135,3 +135,8 @@ export function selectedOutside(selected: ReadonlySet<string>, visible: { id: st
   const inside = new Set(visible.map((d) => d.id));
   return [...selected].filter((id) => !inside.has(id));
 }
+
+/** 絞り込みの外にある機器を含む一括操作の前に出す確認の文 */
+export function outsideConfirmMessage(n: number): string {
+  return `絞り込みの外の ${n} 台を含みます。このまま実行しますか？`;
+}

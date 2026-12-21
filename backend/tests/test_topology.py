@@ -211,3 +211,80 @@ def test_logical_view(ctx):
     # 不正な値
     bad = {**logical, "nodes": [*logical["nodes"][:4], {"id": "x", "type": "shape", "shape": "star", "x": 0, "y": 0}]}
     assert c.put(url, json={"version": got["version"], "logical": bad}, headers=op).status_code == 422
+
+
+def test_concurrent_saves_from_same_version(ctx, monkeypatch):
+    """同じ version から 2 人が同時に保存すると、通るのは 1 人だけで、もう 1 人は 409（上書きしない）"""
+    import asyncio
+
+    import httpx
+
+    from app.api import topology
+
+    c, op, admin, devs = ctx["c"], ctx["op"], ctx["admin"], ctx["devs"]
+    m = c.post("/api/topology/maps", json={"name": f"同時保存-{uuid.uuid4().hex[:6]}"}, headers=op).json()
+    url = f"/api/topology/maps/{m['id']}"
+    real = topology._existing_devices
+
+    async def slow(db, ids):
+        # version の確認のあと、commit の前で少し待つ（2 つの保存が確実に重なるように）
+        await asyncio.sleep(0.3)
+        return await real(db, ids)
+
+    monkeypatch.setattr(topology, "_existing_devices", slow)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as ac:
+            body = {"version": m["version"], "data": sample(devs)}
+            return await asyncio.gather(ac.put(url, json=body, headers=op), ac.put(url, json=body, headers=admin))
+
+    rs = asyncio.run(run())
+    assert sorted(r.status_code for r in rs) == [200, 409], [r.text for r in rs]
+    ok = next(r for r in rs if r.status_code == 200).json()
+    lost = next(r for r in rs if r.status_code == 409).json()
+    assert ok["version"] == m["version"] + 1 and "先にこの構成図を保存しています" in lost["detail"]
+    assert c.get(url, headers=admin).json()["version"] == m["version"] + 1
+    # 409 の後でも、最新の version からなら保存できる
+    assert c.put(url, json={"version": ok["version"], "name": m["name"] + "-2"}, headers=admin).status_code == 200
+
+
+def test_claim_version_on_postgresql():
+    """PostgreSQL で、同じ version の確認と +1 を同時に行っても、通るのは 1 つだけ（行ロックを待って評価し直す）"""
+    import asyncio
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from test_metrics import _pg_server
+
+    from app.api.topology import claim_version
+    from app.models.base import Base
+    from app.models.topology import TopologyMap
+
+    port, stop = _pg_server()
+    try:
+        async def go():
+            engine = create_async_engine(f"postgresql+asyncpg://pg@127.0.0.1:{port}/postgres")
+            try:
+                async with engine.begin() as conn:
+                    await conn.run_sync(Base.metadata.create_all)
+                Session = async_sessionmaker(engine, expire_on_commit=False)
+                async with Session() as db:
+                    db.add(TopologyMap(id="m1", name="m1", version=1))
+                    await db.commit()
+
+                async def save():
+                    async with Session() as s:
+                        ok = await claim_version(s, "m1", 1)
+                        await asyncio.sleep(0.3)  # 行ロックを持ったまま、もう一方を待たせる
+                        await s.commit()
+                        return ok
+
+                results = await asyncio.gather(save(), save())
+                async with Session() as s:
+                    version = (await s.get(TopologyMap, "m1")).version
+                return results, version
+            finally:
+                await engine.dispose()
+        results, version = asyncio.run(go())
+    finally:
+        stop()
+    assert sorted(results) == [False, True] and version == 2

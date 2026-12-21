@@ -7,7 +7,7 @@
 - 装飾ノード: 雲（cloud）・テキスト（text）・グループ枠（group）
 - 作図ノード（主に論理構成用）: 図形（shape: 四角・角丸・楕円・ひし形）・セグメント（segment: サブネット等の線）・
   中継点（point: 線の折り曲げ・分岐用）
-- 保存は楽観ロック（version）。他の人が先に保存していたら 409 を返す
+- 保存は楽観ロック（version）。他の人が先に保存していたら 409 を返す（確認と +1 は条件付きの UPDATE で不可分）
 """
 import json
 import uuid
@@ -16,9 +16,10 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, StringConstraints, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.api.compliance import violation_counts
 from app.api.deps import require
@@ -300,6 +301,31 @@ async def _commit_or_409(db: AsyncSession) -> None:
         raise HTTPException(status_code=409, detail="同じ名前の構成図が既にあります") from e
 
 
+async def claim_version(db: AsyncSession, map_id: str, version: int) -> bool:
+    """version がまだ version のままなら +1 して True。ほかの人が先に保存していれば（または削除済みなら）False
+
+    確認と +1 を 1 つの条件付きの UPDATE で不可分に行う（読んでから比べるだけでは、同じ version から同時に保存した
+    2 人が両方通り、後の人が先の人の保存を上書きする）。PostgreSQL（READ COMMITTED）では、後の側の UPDATE は
+    先の側の行ロックを commit まで待ち、commit 後の行で条件を評価し直すので 0 件になる。SQLite は書き込みが
+    データベース全体で直列になるので同じ結果。行ロックは呼び出し側の commit・rollback まで持つ
+    """
+    result = await db.execute(
+        update(TopologyMap.__table__)
+        .where(TopologyMap.__table__.c.id == map_id, TopologyMap.__table__.c.version == version)
+        .values(version=version + 1)
+    )
+    return result.rowcount == 1
+
+
+def _conflict(m: TopologyMap) -> HTTPException:
+    """ほかの人が先に保存していたときの 409（画面はこれを見て再読み込みを促す）"""
+    return HTTPException(
+        status_code=409,
+        detail=f"他のユーザー（{m.updated_by or '不明'}）が先にこの構成図を保存しています。"
+        "再読み込みしてから編集し直してください",
+    )
+
+
 # ---------------------------------------------------------------- routes
 
 
@@ -385,11 +411,14 @@ async def update_map(
 ):
     m = await _get_or_404(db, map_id)
     if payload.version != m.version:
-        raise HTTPException(
-            status_code=409,
-            detail=f"他のユーザー（{m.updated_by or '不明'}）が先にこの構成図を保存しています。"
-            "再読み込みしてから編集し直してください",
-        )
+        raise _conflict(m)
+    if not await claim_version(db, map_id, payload.version):
+        await db.rollback()
+        m = await db.get(TopologyMap, map_id, populate_existing=True)
+        if m is None:
+            raise HTTPException(status_code=404, detail="構成図が見つかりません")
+        raise _conflict(m)
+    set_committed_value(m, "version", payload.version + 1)
     fields = payload.model_fields_set
     if "name" in fields and payload.name:
         m.name = payload.name
@@ -407,8 +436,7 @@ async def update_map(
     changed = [k for k in ("name", "description") if k in fields]
     changed += [label for key, label in (("data", "物理構成"), ("logical", "論理構成")) if getattr(payload, key) is not None]
     audit("topology.update", target_type="topology", target_id=m.id, target_name=m.name,
-          detail={"changed": changed, "version": m.version + 1})
-    m.version += 1
+          detail={"changed": changed, "version": m.version})
     m.updated_by = user.username
     await _commit_or_409(db)
     await db.refresh(m)

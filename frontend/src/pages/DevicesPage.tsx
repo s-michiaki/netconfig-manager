@@ -15,7 +15,7 @@ import HelpLink from "../components/HelpLink";
 
 import DeviceCard, { type CollectActive, type CollectLast, type Device } from "../components/DeviceCard";
 import {
-  allocateRender, BULK_LIMIT_MESSAGE, buildSections, filterDevices, MAX_BULK_DEVICES, mergeStatus, PAGE_SIZE, selectedOutside, UNGROUPED,
+  allocateRender, BULK_LIMIT_MESSAGE, buildSections, filterDevices, MAX_BULK_DEVICES, mergeStatus, outsideConfirmMessage, PAGE_SIZE, selectedOutside, UNGROUPED,
 } from "../devicesView";
 import { useModalA11y } from "../useModal";
 
@@ -602,6 +602,7 @@ export default function DevicesPage() {
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [groupsFailed, setGroupsFailed] = useState(false); // グループの一覧を取得できなかった（機器は表示する）
+  const [groupsLoaded, setGroupsLoaded] = useState(false); // グループの一覧を一度でも取得できた
   const [moveTo, setMoveTo] = useState("");
 
   useEffect(() => writePref("devices:view", view), [view]);
@@ -610,7 +611,7 @@ export default function DevicesPage() {
 
   const load = useCallback(() => {
     api.get<Device[]>("/devices/").then((r) => setDevices(r.data)).catch((e) => setError(errorMessage(e)));
-    api.get<DeviceGroup[]>("/device-groups/").then((r) => { setGroups(r.data); setGroupsFailed(false); })
+    api.get<DeviceGroup[]>("/device-groups/").then((r) => { setGroups(r.data); setGroupsLoaded(true); setGroupsFailed(false); })
       .catch(() => setGroupsFailed(true)); // 機器の一覧とは別に読む（グループの失敗で機器まで消さない）
   }, []);
   useEffect(() => {
@@ -681,10 +682,21 @@ export default function DevicesPage() {
 
   // 絞り込みで指定していたグループが削除されたら解除する
   useEffect(() => {
-    if (groupFilter && groupFilter !== UNGROUPED && groups.length && !groups.some((g) => g.id === groupFilter)) {
+    // 一覧を取得できているときだけ判断する（取得に失敗しているときは解除しない。最後の 1 件を削除して 0 件になった場合も解除する）
+    if (groupFilter && groupFilter !== UNGROUPED && groupsLoaded && !groupsFailed && !groups.some((g) => g.id === groupFilter)) {
       setGroupFilter("");
     }
-  }, [groups, groupFilter]);
+  }, [groups, groupFilter, groupsLoaded, groupsFailed]);
+
+  // 削除された機器の ID は選択から外す（残すと「絞り込みの外」と数えられ、一括操作が 404 になる）
+  useEffect(() => {
+    setSelected((s) => {
+      if (!s.size) return s;
+      const alive = new Set(devices.map((d) => d.id));
+      const next = [...s].filter((id) => alive.has(id));
+      return next.length === s.size ? s : new Set(next);
+    });
+  }, [devices]);
 
   const collectAll = async () => {
     setCollecting(true);
@@ -736,6 +748,7 @@ export default function DevicesPage() {
 
   const moveSelected = async () => {
     if (!selected.size || selected.size > MAX_BULK_DEVICES) return;
+    if (outsideIds.length > 0 && !confirm(outsideConfirmMessage(outsideIds.length))) return;
     setError("");
     try {
       const target = moveTo === UNGROUPED ? null : moveTo;
@@ -962,7 +975,7 @@ export default function DevicesPage() {
                 <button className="btn btn-primary" onClick={moveSelected} disabled={!selected.size || !moveTo || overLimit}>移動</button>
               </>
             )}
-            <TagBulkBar deviceIds={selectedIds} tagsOf={tagsOf} disabledReason={overLimit ? BULK_LIMIT_MESSAGE : undefined}
+            <TagBulkBar deviceIds={selectedIds} outsideCount={outsideIds.length} tagsOf={tagsOf} disabledReason={overLimit ? BULK_LIMIT_MESSAGE : undefined}
               onDone={(m) => { setMessage(m); setSelected(new Set()); setSelecting(false); load(); }} />
           </div>
         )}

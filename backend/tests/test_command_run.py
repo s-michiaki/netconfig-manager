@@ -707,7 +707,9 @@ def test_results_are_encrypted_grouped_and_exported(env):
     # DB の生の値に出力の文字列が無い（暗号化されている）
     raw = _db().execute("select outputs from command_results where run_id=? and outputs is not null", (run_id,)).fetchall()
     assert len(raw) == 2 and all(r[0].startswith("enc:") and "SECRETVALUE" not in r[0] for r in raw)
-    detail = c.get(f"/api/commands/runs/{run_id}", headers=env["op"]).json()
+    resp = c.get(f"/api/commands/runs/{run_id}", headers=env["op"])
+    assert resp.headers["cache-control"] == "no-store"  # 出力（設定の中身）を含む応答はキャッシュさせない
+    detail = resp.json()
     assert detail["counts"] == {"queued": 0, "running": 0, "ok": 2, "failed": 1, "skipped": 0}
     g0 = detail["groups"][0]
     assert g0["command"] == "show clock" and len(g0["groups"]) == 1 and g0["groups"][0]["count"] == 2
@@ -724,9 +726,10 @@ def test_results_are_encrypted_grouped_and_exported(env):
     # 書き出し（監査ログに残る。出力そのものは監査ログに入らない）
     txt = c.get(f"/api/commands/runs/{run_id}/export?format=txt", headers=env["op"])
     assert txt.status_code == 200 and secret in txt.text and a["name"] in txt.text and "認証失敗" in txt.text
-    assert "attachment" in txt.headers["content-disposition"]
+    assert "attachment" in txt.headers["content-disposition"] and txt.headers["cache-control"] == "no-store"
     csv_ = c.get(f"/api/commands/runs/{run_id}/export?format=csv", headers=env["op"])
     assert csv_.status_code == 200 and csv_.text.startswith("﻿機器名") and "SECRETVALUE" in csv_.text
+    assert csv_.headers["cache-control"] == "no-store"
     assert c.get(f"/api/commands/runs/{run_id}/export?format=pdf", headers=env["op"]).status_code == 422
     assert c.get("/api/commands/runs/none/export", headers=env["op"]).status_code == 404
     assert c.get("/api/commands/runs/none", headers=env["op"]).status_code == 404

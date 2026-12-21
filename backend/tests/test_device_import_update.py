@@ -577,3 +577,36 @@ def test_同じホストの既存の2台を説明だけ更新しても警告は�
     r = post(c, admin, text, on_duplicate="update").json()
     assert [x["status"] for x in r["rows"]] == ["update", "update"]
     assert all(not any("同じホスト" in w for w in x["warnings"]) for x in r["rows"]), r["rows"]
+
+
+def test_ホストを変える更新があっても取り込みのあとの状態で重複を警告する(ctx):
+    """ある機器のホストを別の値に変えても、同じホストのままの別の機器との重複の警告は消えない。
+    ホストを変えて重複でなくなった機器とは、前の行でも比べない（取り込みのあとの状態で判定する）"""
+    c, admin = ctx["c"], ctx["admin"]
+    t = uuid.uuid4().hex[:6]
+    shared, moved = f"sw-{t}.example.test", f"sw-{t}-new.example.test"
+    make(c, admin, f"upd-{t}-a", hostname=shared)
+    make(c, admin, f"upd-{t}-b", hostname=shared)
+    # a を別のホストへ移しても、b は shared のまま → 新規の c は b と重複
+    text = (HEADER + f"\nupd-{t}-a,{moved},,,,,,,,,,,,,,\n"
+            + f"upd-{t}-c,{shared},,,cisco_ios,,,,u,p,,,,,,\n")
+    rows = post(c, admin, text, on_duplicate="update").json()["rows"]
+    assert [x["status"] for x in rows] == ["update", "ok"], rows
+    assert not any("同じホスト" in w for w in rows[0]["warnings"]), rows[0]
+    assert any(f"upd-{t}-b" in w and "同じホスト" in w for w in rows[1]["warnings"]), rows[1]
+
+    # 新規の行が先でも、あとの行で既存の機器がそのホストから外れれば、もう重複ではない
+    solo, other = f"rt-{t}.example.test", f"rt-{t}-new.example.test"
+    make(c, admin, f"upd-{t}-d", hostname=solo)
+    text = (HEADER + f"\nupd-{t}-e,{solo},,,cisco_ios,,,,u,p,,,,,,\n"
+            + f"upd-{t}-d,{other},,,,,,,,,,,,,,\n")
+    rows = post(c, admin, text, on_duplicate="update").json()["rows"]
+    assert [x["status"] for x in rows] == ["ok", "update"], rows
+    assert all(not any("同じホスト" in w for w in x["warnings"]) for x in rows), rows
+
+    # 新規の 2 行が同じホスト: 取り込めば重複するので、どちらの行にも警告を出す
+    dup = f"fw-{t}.example.test"
+    text = (HEADER + f"\nupd-{t}-f,{dup},,,cisco_ios,,,,u,p,,,,,,\n"
+            + f"upd-{t}-g,{dup},,,cisco_ios,,,,u,p,,,,,,\n")
+    rows = post(c, admin, text).json()["rows"]
+    assert any(f"upd-{t}-g" in w for w in rows[0]["warnings"]) and any(f"upd-{t}-f" in w for w in rows[1]["warnings"])

@@ -171,7 +171,8 @@ function MatchesTab({ groups, canWrite, deviceId, onDevice, notListed }: {
   const [judge, setJudge] = useState<"" | "confirmed" | "candidate" | "not_listed">("");
   // 「勧告に載っていない系列」による候補は、既定で折りたたむ（多くなりやすいため。件数は出す）
   const [showNotListed, setShowNotListed] = useState(false);
-  const [offset, setOffset] = useState(0);
+  // ページ位置は「どの条件のときの位置か」と一緒に持つ。条件が変わったら 0 に戻る（戻すための再描画・2 本目の要求を出さない）
+  const [page, setPage] = useState({ key: "", offset: 0 });
   const [data, setData] = useState<MatchList | null>(null);
   const [ack, setAck] = useState<Match | null>(null);
   const [error, setError] = useState("");
@@ -185,13 +186,17 @@ function MatchesTab({ groups, canWrite, deviceId, onDevice, notListed }: {
     reason: judge === "not_listed" ? NOT_LISTED : undefined,
     hide_reason: hideNotListed ? NOT_LISTED : undefined,
   }), [state, severity, groupId, deviceId, kevOnly, judge, hideNotListed]);
+  const filterKey = JSON.stringify(params());
+  // 条件が変わった時点で、前の条件のときのページ位置は捨てる（条件を元に戻しても、前の位置には戻らない）
+  if (page.key !== filterKey) setPage({ key: filterKey, offset: 0 });
+  const offset = page.key === filterKey ? page.offset : 0;
+  const setOffset = (n: number) => setPage({ key: filterKey, offset: n });
   const load = useCallback(() => {
     api.get<MatchList>("/vulns/matches", { params: toQuery({ ...params(), limit: PAGE, offset }) })
       .then((r) => { setData(r.data); setError(""); })
       .catch((e) => setError(errorMessage(e)));
   }, [params, offset]);
   useEffect(() => { load(); }, [load]);
-  useEffect(() => { setOffset(0); }, [state, severity, groupId, deviceId, kevOnly, judge, showNotListed]);
 
   const unack = async (m: Match) => {
     setError("");
@@ -245,7 +250,7 @@ function MatchesTab({ groups, canWrite, deviceId, onDevice, notListed }: {
           </button>
         )}
         <span style={{ flex: 1 }} />
-        <CsvButton onClick={() => downloadCsv("/vulns/matches/export", toQuery(params()) as unknown as Record<string, unknown>, "vulns.csv")} />
+        <CsvButton onClick={() => downloadCsv("/vulns/matches/export", toQuery(params()), "vulns.csv")} />
       </div>
       {error && <p className="form-error">{error}</p>}
       {message && <p className="review-message">{message}</p>}

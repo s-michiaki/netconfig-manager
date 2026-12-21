@@ -269,6 +269,8 @@ export default function HistoryPage() {
   const [error, setError] = useState("");
   const [saving, setSaving] = useState("");
   const [exporting, setExporting] = useState(false);
+  // 差分・本文の表示要求の連番（機器の切り替えや新しい要求のあとに、古い応答が届いても上書きしない）
+  const viewSeq = useRef(0);
 
   useEffect(() => {
     api.get("/devices/").then((r) => setDevices(r.data)).catch((e) => setError(errorMessage(e)));
@@ -279,6 +281,7 @@ export default function HistoryPage() {
 
   useEffect(() => {
     // デバイスを切り替えたら前のデバイスの選択・表示内容をすべてリセットする（比較先の機器は残す）
+    viewSeq.current += 1; // 前の機器の差分・本文の応答は捨てる
     setHistory([]);
     setBaselineState(null);
     setSelectedA("");
@@ -349,6 +352,7 @@ export default function HistoryPage() {
 
   // 基準 → 最新の差分（最新は、サーバーがずれを計算した相手の世代）
   const showDrift = async (deviceId: string, b: Baseline) => {
+    const seq = ++viewSeq.current;
     setError("");
     if (!b.latest_hash) {
       setError("ずれをまだ計算していません。次の収集のあとに表示できます");
@@ -358,6 +362,7 @@ export default function HistoryPage() {
       const r = await api.get(`/configs/${encodeURIComponent(deviceId)}/diff`, {
         params: { from_hash: b.commit_hash, to_hash: b.latest_hash },
       });
+      if (seq !== viewSeq.current) return; // 古い応答
       setDiff(r.data.diff || NO_DIFF);
       setDiffTitle(`基準 ${b.hash} → 最新 ${b.latest}`);
       setDiffSrc({ path: `/configs/${encodeURIComponent(deviceId)}/diff`, params: { from_hash: b.commit_hash, to_hash: b.latest_hash } });
@@ -365,16 +370,18 @@ export default function HistoryPage() {
       setTruncated(false);
       setView("diff");
     } catch (e) {
-      setError(errorMessage(e));
+      if (seq === viewSeq.current) setError(errorMessage(e));
     }
   };
 
   const loadDiff = async (deviceId: string, a: Commit, b: Commit) => {
+    const seq = ++viewSeq.current;
     setError("");
     try {
       const r = await api.get(`/configs/${encodeURIComponent(deviceId)}/diff`, {
         params: { from_hash: a.full_hash, to_hash: b.full_hash },
       });
+      if (seq !== viewSeq.current) return; // 古い応答
       setDiff(r.data.diff || NO_DIFF);
       setDiffTitle(`${a.hash}（${fmt(a.date)}）→ ${b.hash}（${fmt(b.date)}）`);
       setDiffSrc({ path: `/configs/${encodeURIComponent(deviceId)}/diff`, params: { from_hash: a.full_hash, to_hash: b.full_hash } });
@@ -382,7 +389,7 @@ export default function HistoryPage() {
       setTruncated(false);
       setView("diff");
     } catch (e) {
-      setError(errorMessage(e));
+      if (seq === viewSeq.current) setError(errorMessage(e));
     }
   };
 
@@ -395,11 +402,13 @@ export default function HistoryPage() {
 
   const compareOther = async () => {
     if (!selectedDevice || !otherDevice) return;
+    const seq = ++viewSeq.current;
     setError("");
     try {
       const r = await api.get<CompareResult>("/configs/compare", {
         params: { device_a: selectedDevice, hash_a: selfHash || undefined, device_b: otherDevice, hash_b: otherHash || undefined },
       });
+      if (seq !== viewSeq.current) return; // 古い応答
       const { a, b } = r.data;
       setDiff(r.data.diff || NO_DIFF);
       setDiffSrc({
@@ -414,7 +423,7 @@ export default function HistoryPage() {
       setTruncated(r.data.truncated);
       setView("diff");
     } catch (e) {
-      setError(errorMessage(e));
+      if (seq === viewSeq.current) setError(errorMessage(e));
     }
   };
 
@@ -441,16 +450,18 @@ export default function HistoryPage() {
   // deviceId は必ず呼び出し側が渡す（画面の状態を読まないので、機器を切り替える effect から呼んでも古い値を見ない）
   const showContent = async (c: Commit, deviceId: string) => {
     if (!deviceId) return;
+    const seq = ++viewSeq.current;
     setError("");
     try {
       const r = await api.get<string>(`/configs/${encodeURIComponent(deviceId)}/content/${c.full_hash}`, {
         responseType: "text",
       });
+      if (seq !== viewSeq.current) return; // 古い応答
       setContent(r.data);
       setContentCommit(c);
       setView("content");
     } catch (e) {
-      setError(errorMessage(e));
+      if (seq === viewSeq.current) setError(errorMessage(e));
     }
   };
 

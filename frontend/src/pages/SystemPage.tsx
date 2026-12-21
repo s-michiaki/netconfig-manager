@@ -85,6 +85,10 @@ interface ImageInfo { name: string; created: string | null; age_days: number | n
 interface GitExportState {
   at: string; ok: boolean; message?: string; error?: string; pushed?: string | null; last_success?: string | null; devices?: string[];
 }
+/** detail.last が外部 Git の最後の結果の形か（型の断定ではなく、中身を見て判断する） */
+function isGitExportState(x: unknown): x is GitExportState {
+  return typeof x === "object" && x !== null && typeof (x as { at?: unknown }).at === "string" && typeof (x as { ok?: unknown }).ok === "boolean";
+}
 export interface SystemStatus {
   overall: Status; checked_at: string; components: Component[];
   settings: { watchdog: boolean; alert_after_min: number; stale_days: number; backup_stale_hours: number };
@@ -362,7 +366,7 @@ function OutboundDetail({ d }: { d: Component["detail"] }) {
 }
 
 function GitExportDetail({ d }: { d: Component["detail"] }) {
-  const st = d.last as unknown as GitExportState | null | undefined;
+  const st = isGitExportState(d.last) ? d.last : null;
   const [note, setNote] = useState("");
   const run = async () => {
     setNote("");

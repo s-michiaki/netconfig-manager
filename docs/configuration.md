@@ -39,6 +39,8 @@ cp .env.example .env
 | `AUDIT_SYSLOG_PORT` / `AUDIT_SYSLOG_PROTOCOL` / `AUDIT_SYSLOG_FACILITY` | | 転送先のポート（既定 514）・`udp`（既定）/ `tcp`（TLS には対応していない）・facility（`kern`〜`local7`。既定 `local6`） |
 | `AUDIT_HASH_CHAIN` | | `false`（既定）/ `true`。`true` なら監査ログの各行にハッシュの連鎖を付け、1 日 1 回確かめる（改ざん検知。syslog の転送を有効にしたときは `false` でも計算する）。[「監査ログの外部転送と改ざん検知」](security.md#監査ログの外部転送と改ざん検知)参照 |
 | `MAIL_VERIFY_RECIPIENTS` | | `true`（既定）/ `false`。`true` なら、オペレーター・閲覧者が自分の通知に登録・変更したメールアドレスへ確認のメールを送り、本人が確かめるまで通知・テスト通知・定期レポートを送らない（管理者が登録した宛先・ユーザーグループの宛先は確認なし）。`false` で以前と同じ（確認なしで送る）。[「メールの宛先の確認」](features.md#メールの宛先の確認)参照 |
+| `TIMEZONE` | | 日時の基準のタイムゾーン（IANA の名前。既定 `Asia/Tokyo`）。スケジュールの Cron・定期レポートの時刻・メンテナンスの時間帯・CSV や ZIP の日時に使います。正しくない名前（例 `Asia/Tokio`）だと、backend・worker・beat が起動時の設定の検査で止まります（空は既定の `Asia/Tokyo`）。以前の版の本番の構成（`docker-compose.prod.yml`）は、この値をコンテナへ渡していませんでした（常に既定の `Asia/Tokyo`） |
+| `ALLOWED_ORIGINS` | | 別のオリジン（ほかのサイトの画面）から API を呼ぶときだけ設定する（カンマ区切り）。既定は空 = CORS を使わない。本番は画面と API を同じ nginx から配信するので、通常は空のまま。設定しても Cookie は使いません（認証は `Authorization` ヘッダー）。以前の版の本番の構成は、この値を空に固定していました |
 
 ## 外部への接続（プロキシ・組織の CA）
 

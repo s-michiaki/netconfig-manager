@@ -84,7 +84,8 @@ export default function ActivityPage() {
   const [category, setCategory] = useState(params.get("category") ?? "");
   const [level, setLevel] = useState(params.get("level") ?? "");
   const [deviceId, setDeviceId] = useState(params.get("device") ?? "");
-  const [q, setQ] = useState("");
+  const [q, setQ] = useState(""); // 入力中の検索語（検索を押すまでは条件に使わない）
+  const [appliedQ, setAppliedQ] = useState(""); // 検索を押して確定した検索語（ページ送り・CSV はこちらを使う）
   const [since, setSince] = useState("");
   const [until, setUntil] = useState("");
   const [offset, setOffset] = useState(0);
@@ -100,10 +101,10 @@ export default function ActivityPage() {
   // 絞り込みの条件。load の依存になるので、条件が変わったときだけ作り直す（入力のたびに一覧を読み直さない設計は変えない）
   const filters = useCallback(() => ({
     category: category || undefined, level: level || undefined, device_id: deviceId || undefined,
-    ref: ref || undefined, q: q.trim() || undefined,
+    ref: ref || undefined, q: appliedQ || undefined,
     since: since ? new Date(`${since}T00:00:00`).toISOString() : undefined,
     until: until ? new Date(new Date(`${until}T00:00:00`).getTime() + 86400_000).toISOString() : undefined,
-  }), [category, level, deviceId, ref, q, since, until]);
+  }), [category, level, deviceId, ref, appliedQ, since, until]);
   const exportCsv = async () => {
     setError("");
     try {
@@ -125,8 +126,13 @@ export default function ActivityPage() {
 
   useEffect(() => {
     load(0);
-  }, [category, level, deviceId, ref, since, until]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [category, level, deviceId, ref, since, until, appliedQ]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  /** 入力中の検索語を確定する（変わらないときは、条件が同じなので読み直しだけ行う） */
+  const applySearch = () => {
+    const next = q.trim();
+    if (next === appliedQ) void load(0); else setAppliedQ(next); // 変わるときは effect が読み直す
+  };
   const toggle = (id: string) => {
     const n = new Set(open);
     if (n.has(id)) n.delete(id); else n.add(id);
@@ -150,7 +156,7 @@ export default function ActivityPage() {
             <button className="btn btn-sm" onClick={clearRef}>すべて表示</button>
           </div>
         )}
-        <form className="audit-filters" onSubmit={(e) => { e.preventDefault(); load(0); }}>
+        <form className="audit-filters" onSubmit={(e) => { e.preventDefault(); applySearch(); }}>
           <label className="audit-field">
             <span className="form-label">種類</span>
             <select value={category} onChange={(e) => setCategory(e.target.value)}>
@@ -186,6 +192,7 @@ export default function ActivityPage() {
             <input type="date" value={until} onChange={(e) => setUntil(e.target.value)} />
           </label>
           <button className="btn btn-primary" type="submit">検索</button>
+          <span className="topo-muted topo-small" role="status" data-testid="unapplied-note">{q.trim() !== appliedQ ? "未反映の条件があります（検索を押すと反映）" : ""}</span>
         </form>
         {error && <p className="form-error">{error}</p>}
         {page && (

@@ -1210,3 +1210,13 @@ def test_import_cert_stops_on_export_lines_before_touching_anything(tmp_path):
     assert "Zq9Pw" not in r.stdout + r.stderr
     assert (b.install / ".env").read_bytes() == text and not (b.install / "certs").exists() and not b.backup_dir.exists()
     assert b.count("podman-compose") == 0
+
+
+@pytest.mark.parametrize("name", ["outbound-ca.pem", "outbound-ca.crt", "outbound-ca.cer"])
+def test_ca_placed_without_setting_is_noticed_for_all_extensions(tmp_path, name):
+    """certs-outbound/ に置いただけで OUTBOUND_CA_FILE が空の CA に気づけるように（.cer も。setup.sh の権限の扱いと同じ拡張子）"""
+    (tmp_path / "certs-outbound").mkdir()
+    (tmp_path / "certs-outbound" / name).write_text(CA_PEM)
+    r = sh_lib(f'ncm_proxy_load "{tmp_path}"; printf "%s\\n" "${{_NCM_PX_NOTES[@]}}"')
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"certs-outbound/ に {name} がありますが、OUTBOUND_CA_FILE が空のため使いません" in r.stdout

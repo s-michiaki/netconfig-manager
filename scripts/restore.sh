@@ -26,7 +26,9 @@
 #   3. アプリのコンテナ（backend / worker / beat / frontend）を止める（db と redis は動かしたまま）
 #   4. DB を作り直してダンプを流し込む（Redis の rotate_key の最後の結果も消す。戻したデータには当てはまらないため）
 #   5. コンフィグ履歴・known_hosts・ターミナルの記録のボリュームを中身ごと入れ替え、所有者をアプリの利用者（uid 10001）にそろえる
-#   6. 証明書（certs/ の server.crt・server.key・ca.crt だけ）を戻す
+#   6. 証明書（certs/ の server.crt・server.key・ca.crt だけ）を戻す。外部への接続で追加で信頼する CA（certs-outbound/。
+#      v1.83.0 からのバックアップに入る）は、無いファイルだけを置く（今あるファイルは上書きしない。内容が違えば、バックアップの
+#      ものを控えの置き場に残して知らせる）。CA が入っていない古いバックアップで、.env の OUTBOUND_CA_FILE のファイルが無ければ警告する
 #   7. .env の DEVICE_ENCRYPTION_KEY・DEVICE_ENCRYPTION_KEY_OLD（暗号鍵の入れ替えの途中の古い鍵）がバックアップと違えば、
 #      .env を戻す（違う鍵では機器のパスワードを復号できないため。入れ替えの途中で取ったバックアップには、古い鍵で
 #      暗号化したデータが残っている）。DEVICE_ENCRYPTION_KEY_OLD は、無いのと空は同じとみなす
@@ -61,7 +63,7 @@ APP_SERVICES=(frontend beat worker backend)
 APP_UID="${NCM_APP_UID:-10001}"
 APP_GID="${NCM_APP_GID:-10001}"
 # バックアップ（backup.sh が作るもの。以前の版も同じ）に入っているファイル
-KNOWN_FILES="manifest.txt db.dump configs.tar ssh.tar terminal-logs.tar env certs.tar"
+KNOWN_FILES="manifest.txt db.dump configs.tar ssh.tar terminal-logs.tar env certs.tar certs-outbound.tar"
 # 証明書の書庫から戻すもの（import_cert.sh が置くもの）と、そのファイルの権限
 CERT_FILES="server.crt server.key ca.crt"
 # .env のうち、変わるときに特に注意が要るキー。種類ごと（重ならないようにまとめている）:
@@ -400,6 +402,46 @@ if [ -f "$X/certs.tar" ]; then
   [ -n "$CERTS_X" ] || echo "[INFO] 証明書（certs/）は戻しません"
 fi
 
+# 追加の CA（certs-outbound/）: 作業用のディレクトリに展開し、直下の普通のファイルで、名前の形（アプリと同じ）に合い、
+#   秘密鍵らしいもの（PRIVATE KEY）を含まないものだけを使う。openssl があれば、証明書として読めるもの（PEM か DER）だけ
+#   （backup.sh が入れるものと同じ条件。ほかのものは使わずに知らせる）
+CA_X=""; CA_FILES=()
+if [ -f "$X/certs-outbound.tar" ]; then
+  check_tar "$X/certs-outbound.tar" "certs-outbound.tar" \
+    || die "certs-outbound.tar（追加の CA の書庫）に想定外のものがあるため、復元を中止します（何も変えていません）"
+  CA_X="$WORK/certs-outbound-x"
+  mkdir "$CA_X"
+  tar -C "$CA_X" --no-same-owner --no-same-permissions -xf "$X/certs-outbound.tar" \
+    || die "certs-outbound.tar（追加の CA の書庫）を展開できません。復元を中止します（何も変えていません）"
+  # 一覧は fd 3 で読む（中の openssl などが標準入力を読んで、一覧の残りを食わないように。中のコマンドにも </dev/null）
+  while IFS= read -r -d '' p <&3; do
+    n="${p#"$CA_X"/certs-outbound/}"
+    if [ -L "$p" ] || [ ! -f "$p" ] || [[ "$n" == */* ]] || ! [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+      echo "[WARN] certs-outbound.tar の想定外のものは戻しません: $(printf '%q' "${p#"$CA_X"/}")"; continue
+    fi
+    if grep -q "PRIVATE KEY" "$p" </dev/null; then
+      echo "[WARN] certs-outbound.tar の $n は秘密鍵を含むようなので戻しません"; continue
+    fi
+    if command -v openssl >/dev/null 2>&1 && ! openssl x509 -noout -in "$p" </dev/null >/dev/null 2>&1 \
+       && ! openssl x509 -inform DER -noout -in "$p" </dev/null >/dev/null 2>&1; then
+      echo "[WARN] certs-outbound.tar の $n は証明書として読めないため戻しません"; continue
+    fi
+    CA_FILES+=("$n")
+  done 3< <(find "$CA_X" -mindepth 1 ! -type d ! -path "$CA_X/certs-outbound" -print0 | sort -z)
+fi
+# .env の OUTBOUND_CA_FILE（前後の空白・コンテナの中のパスの書き方を除いた名前）。引数: 値
+ca_name_of() { local v="$1"; v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"; printf '%s' "${v#/etc/netconfig/outbound/}"; }
+# OUTBOUND_CA_FILE のファイルが無ければ、起動しないことを知らせる（引数: 名前 いつの話か [backup=バックアップから戻すものも数える]）
+ca_missing_warn() {
+  [ -n "$1" ] || return 0
+  [ ! -f "$INSTALL_DIR/certs-outbound/$1" ] || return 0
+  if [ "${3:-}" = backup ] && [[ " ${CA_FILES[*]} " == *" $1 "* ]]; then return 0; fi
+  echo "[WARN] .env の OUTBOUND_CA_FILE（$1）のファイルが certs-outbound/ にありません$2$([ "${3:-}" != backup ] || echo "（バックアップにも入っていません）")。"
+  echo "       このままでは設定の検査で backend・worker・beat が起動しません。元のサーバーの $INSTALL_DIR/certs-outbound/$1 を"
+  echo "       同じ場所に置いてから、bash $SCRIPT_DIR/setup.sh を実行してください（docs/operations.md「バックアップと復元」）"
+  return 0
+}
+
 echo "----------------------------------------"
 cat "$X/manifest.txt"
 echo "----------------------------------------"
@@ -502,6 +544,10 @@ if [ -f "$X/env" ] && { ! same_key DEVICE_ENCRYPTION_KEY || ! same_value DEVICE_
     fi
   fi
 fi
+
+# 戻したあとの .env で使う追加の CA が無ければ、変える前に知らせる（v1.82 までのバックアップには CA が入っていない）
+if [ "$ENV_MODE" = "all" ]; then ca_missing_warn "$(ca_name_of "${B_DOT[OUTBOUND_CA_FILE]-}")" "（復元のあとの .env の値）" backup
+else ca_missing_warn "$(ca_name_of "$(cur_env_value OUTBOUND_CA_FILE)")" "" backup; fi
 
 echo ""
 echo "現在のデータ（DB・コンフィグ履歴など）をすべてこのバックアップの内容に置き換えます。"
@@ -614,7 +660,8 @@ restore_volume() {  # $1=ボリューム名の後半 $2=tar
   find "$mp" -mindepth 1 -delete
   tar -C "$mp" --numeric-owner -xf "$X/$2"
   # 所有者は、アプリを動かす利用者（uid 10001。#38）にそろえる（root で動いていた版のバックアップは root の持ち物のため）。
-  # -h: リンクはリンク自体を変える（書庫の検査で、リンクは入っていないことを確かめてある）
+  # -h: リンクはリンク自体を変え、リンク先をたどらない（書庫の検査で、リンクは書庫の中を指すもの＝絶対パス・.. を含まないもの
+  # だけを通してある。リンク先の所有者は変えない）
   VOL_STATE="中身は戻しましたが、所有者を合わせる途中です（$vol。もう一度復元するか、setup.sh を実行すると合わせます）"
   chown -R -h "$APP_UID:$APP_GID" "$mp"
   VOL_STATE="途中まで戻しました（$vol までは中身と所有者を戻しました。残りのボリュームは前の中身か、空か途中の可能性があります）"
@@ -635,6 +682,32 @@ if [ -n "$CERTS_X" ]; then
     install -m "$mode" "$CERTS_X/certs/$f" "$INSTALL_DIR/certs/$f"
   done
   CERT_STATE="バックアップのものに戻しました${CERTS_SAVED:+（元の証明書は $CERTS_SAVED/）}"
+fi
+# 追加の CA（certs-outbound/）: 無いファイルだけを置く。所有者と権限は setup.sh と同じ（root・ディレクトリ 755・ファイル 644。
+# アプリは root 以外で動くため、ほかの人が読める必要がある。CA の証明書は秘密ではない）
+if [ ${#CA_FILES[@]} -gt 0 ]; then
+  STAGE="追加の CA の配置"
+  CA_DST="$INSTALL_DIR/certs-outbound"
+  if [ -L "$CA_DST" ] || { [ -e "$CA_DST" ] && [ ! -d "$CA_DST" ]; }; then
+    echo "[WARN] $CA_DST がディレクトリではない（リンクなど）ため、追加の CA は戻しません"
+  else
+    [ -d "$CA_DST" ] || install -d -m 755 "$CA_DST"
+    CA_KEPT=""
+    for n in "${CA_FILES[@]}"; do
+      if [ -L "$CA_DST/$n" ] || [ -e "$CA_DST/$n" ]; then
+        if [ -f "$CA_DST/$n" ] && [ ! -L "$CA_DST/$n" ] \
+           && [ "$(sha256sum < "$CA_X/certs-outbound/$n")" = "$(sha256sum < "$CA_DST/$n")" ]; then continue; fi
+        # 今あるものは上書きしない。バックアップのものは控えの置き場（root だけが読める）に残す
+        [ -n "$CA_KEPT" ] || { CA_KEPT="$ENV_BACKUP_DIR/certs-outbound-from-backup-$TS"; mkdir -p -m 700 "$CA_KEPT"; }
+        install -m 644 "$CA_X/certs-outbound/$n" "$CA_KEPT/$n"
+        echo "[WARN] certs-outbound/$n はすでにあり、バックアップのものと内容が違うため上書きしません（バックアップのもの: $CA_KEPT/$n）"
+        echo "       バックアップのものに戻すなら: sudo install -m 644 $CA_KEPT/$n $CA_DST/$n（そのあと bash $SCRIPT_DIR/setup.sh）"
+        continue
+      fi
+      install -m 644 "$CA_X/certs-outbound/$n" "$CA_DST/$n"
+      log "[INFO] 追加の CA を戻しました: certs-outbound/$n"
+    done
+  fi
 fi
 
 # ---------------------------------------------------------------- 7. .env と DB のパスワード
@@ -700,6 +773,9 @@ else
       | $CONTAINER_CMD exec -i "$DB" psql -q -U netconfig -d postgres -v ON_ERROR_STOP=1 >/dev/null
   fi
 fi
+
+# 戻したあとの .env の OUTBOUND_CA_FILE のファイルがあるか（無いと backend・worker・beat が起動しない）
+ca_missing_warn "$(ca_name_of "$(cur_env_value OUTBOUND_CA_FILE)")" ""
 
 # ---------------------------------------------------------------- 8. 起動
 STAGE="アプリの起動"

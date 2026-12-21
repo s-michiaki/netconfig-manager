@@ -42,6 +42,7 @@ from app.worker import enqueue_command_run
 logger = logging.getLogger(__name__)
 
 router = APIRouter(dependencies=[Depends(require(Perm.COMMAND_RUN))])
+NO_STORE = {"Cache-Control": "no-store"}  # 実行結果の応答（出力を含む）をキャッシュさせない（configs.NO_STORE と同じ）
 
 MAX_LIST = 50  # 過去の実行の一覧に出す件数
 AUDIT_DEVICE_NAMES = 20  # 監査ログに残す機器名の数
@@ -241,7 +242,7 @@ async def _results(db: AsyncSession, run_id: str) -> list[CommandResult]:
 
 
 @router.get("/runs/{run_id}")
-async def get_run(run_id: str, outputs: bool = True, db: AsyncSession = Depends(get_db),
+async def get_run(run_id: str, response: Response, outputs: bool = True, db: AsyncSession = Depends(get_db),
                   audit: Audit = Depends(get_audit)):
     """実行の状態と、機器ごとの結果。outputs=true なら出力と、コマンドごとの「同じ出力の機器のまとめ（groups）」も返す
     （実行中の進み具合の確認では outputs=false にして、出力を毎回送らない）。
@@ -267,6 +268,8 @@ async def get_run(run_id: str, outputs: bool = True, db: AsyncSession = Depends(
         if outputs and r.status == STATUS_OK:
             ok_for_groups.append({"result_id": r.id, "device_id": r.device_id, "device_name": r.device_name, "outputs": items})
     body["results"] = devices
+    # 出力に設定の中身（show running-config などのパスワード）が入りうる。キャッシュさせない（configs の応答とそろえる）
+    response.headers.update(NO_STORE)
     if outputs:
         body["groups"] = svc.group_outputs(list(run.commands), ok_for_groups)
     return body
@@ -300,7 +303,7 @@ async def export_run(run_id: str, format: Literal["txt", "csv"] = "txt",
     stamp = export_name("command-run").removesuffix(".csv")
     if format == "txt":
         return Response(content=_text_export(run, results), media_type="text/plain; charset=utf-8",
-                        headers={"Content-Disposition": f'attachment; filename="{stamp}.txt"'})
+                        headers={"Content-Disposition": f'attachment; filename="{stamp}.txt"', **NO_STORE})
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\r\n")
     w.writerow(["機器名", "機種", "状態", "コマンド", "出力", "切り捨て", "エラー"])
@@ -314,4 +317,4 @@ async def export_run(run_id: str, format: Literal["txt", "csv"] = "txt",
                         csv_cell(it.get("command")), csv_cell(it.get("output")), "はい" if it.get("truncated") else "",
                         csv_cell(r.error)])
     return Response(content="﻿" + buf.getvalue(), media_type="text/csv; charset=utf-8",
-                    headers={"Content-Disposition": f'attachment; filename="{stamp}.csv"'})
+                    headers={"Content-Disposition": f'attachment; filename="{stamp}.csv"', **NO_STORE})

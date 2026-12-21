@@ -51,7 +51,8 @@ def known_revisions() -> set[str]:
 async def _db_revisions() -> set[str]:
     """DB の alembic_version の版（テーブルが無ければ空）。届かなければ例外"""
     connect_args = {"timeout": CONNECT_TIMEOUT_SEC} if "+asyncpg" in settings.DATABASE_URL else {}
-    engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool, connect_args=connect_args)
+    engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool, connect_args=connect_args,
+                                 hide_parameters=True)
     try:
         async with engine.connect() as conn:
             tables = await conn.run_sync(lambda c: inspect(c).get_table_names())

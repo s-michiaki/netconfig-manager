@@ -929,6 +929,7 @@ export default function CompliancePage() {
               </label>
             </div>
             <RedactedNote style={{ margin: "0 0 6px" }} />
+            <RedactedNote kind="rules" style={{ margin: "0 0 6px" }} />
             <div className="table-scroll">
               <table className="data-table">
                 <thead><tr><th>重要度</th><th>機器</th><th>ルール</th><th>違反箇所</th><th>検査</th><th /></tr></thead>
@@ -1026,6 +1027,8 @@ export default function CompliancePage() {
         )}
 
         {tab === "rules" && (
+          <>
+          <RedactedNote kind="rules" style={{ margin: "0 0 6px" }} />
           <div className="table-scroll">
             <table className="data-table">
               <thead><tr><th>ルール</th><th>重要度</th><th>対象</th><th>結果</th>{canWrite && <th />}</tr></thead>
@@ -1064,6 +1067,7 @@ export default function CompliancePage() {
               </tbody>
             </table>
           </div>
+          </>
         )}
 
         {tab === "exceptions" && (

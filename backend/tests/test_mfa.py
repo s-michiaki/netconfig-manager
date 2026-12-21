@@ -1,4 +1,5 @@
 """2 段階認証（ワンタイムパスワード）"""
+import json
 import uuid
 
 from fastapi.testclient import TestClient
@@ -178,4 +179,200 @@ def test_mfa_logins_do_not_fill_the_ip_counter(monkeypatch):
         t = _token(c, name, "password-1234").json()
         assert c.post("/api/auth/mfa/verify", json={"mfa_token": t["mfa_token"], "code": "000000"}).status_code == 401
         assert int(asyncio.run(login_limit.client().get(f"{login_limit.PREFIX}:fail:ip:testclient"))) == 2
+        assert c.delete(f"/api/users/{uid}", headers=admin).status_code == 204
+
+
+def test_same_code_sent_twice_at_once_passes_once(monkeypatch):
+    """同じ確認コード（ワンタイムパスワード・予備コード）を同時に 2 回送っても、通るのは 1 回だけ。
+    有効化・予備コードの作り直しも、同じコードで同時に 2 回送ると 1 回だけ通る"""
+    import asyncio
+
+    import httpx
+
+    from app.core.config import settings
+    from app.core.database import AsyncSessionLocal
+    from app.models.user import User
+    from app.services import login_limit
+
+    monkeypatch.setattr(settings, "LOGIN_MAX_FAILURES", 100)
+    monkeypatch.setattr(settings, "LOGIN_MAX_FAILURES_PER_IP", 100)
+    real_success, real_step_up = login_limit.record_success, login_limit.step_up_success
+
+    # コードを確かめたあと、commit の前で少し待つ（2 つの要求が確実に重なるように。直す前はここで両方が通っていた）
+    async def slow_success(*a, **k):
+        await asyncio.sleep(0.3)
+        return await real_success(*a, **k)
+
+    async def slow_step_up(*a, **k):
+        await asyncio.sleep(0.3)
+        return await real_step_up(*a, **k)
+
+    monkeypatch.setattr(login_limit, "record_success", slow_success)
+    monkeypatch.setattr(login_limit, "step_up_success", slow_step_up)
+
+    async def forget_last_step(uid):  # 同じ時間枠のコードは 2 度使えないため、試験では最後の時間枠を消す
+        async with AsyncSessionLocal() as db:
+            u = await db.get(User, uid)
+            u.mfa_last_step = None
+            await db.commit()
+
+    async def twice(method_url, bodies, headers=None):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as ac:
+            rs = await asyncio.gather(*(ac.post(method_url, json=b, headers=headers) for b in bodies))
+        return sorted(r.status_code for r in rs), rs
+
+    with TestClient(app) as c:
+        admin = {"Authorization": "Bearer " + _token(c, "admin", "initial-pass-123").json()["access_token"]}
+        name = f"mfad-{uuid.uuid4().hex[:6]}"
+        uid = c.post("/api/users/", json={"username": name, "password": "password-1234", "role": "viewer"},
+                     headers=admin).json()["id"]
+        h = {"Authorization": "Bearer " + _token(c, name, "password-1234").json()["access_token"]}
+        s = c.post("/api/auth/mfa/setup", json={"password": "password-1234"}, headers=h).json()
+
+        # 有効化: 同じコードで同時に 2 回 → 1 回だけ有効にし（予備コードは 1 組だけ）、もう 1 回は 409
+        code = {"code": _now_code(s["secret"])}
+        codes, rs = asyncio.run(twice("/api/auth/mfa/enable", [code, code], h))
+        assert codes == [200, 409], [r.text for r in rs]
+        enabled = next(r for r in rs if r.status_code == 200).json()
+        recovery = enabled["recovery_codes"]
+        h = {"Authorization": "Bearer " + enabled["access_token"]}
+
+        # ログインの 2 段目: 同じワンタイムパスワードを同時に 2 回 → 1 回だけ
+        asyncio.run(forget_last_step(uid))
+        mfa_token = _token(c, name, "password-1234").json()["mfa_token"]
+        body = {"mfa_token": mfa_token, "code": _now_code(s["secret"])}
+        codes, rs = asyncio.run(twice("/api/auth/mfa/verify", [body, body]))
+        assert codes == [200, 401], [r.text for r in rs]
+
+        # 同じ予備コードを同時に 2 回 → 1 回だけ。残りは 9 個
+        mfa_token = _token(c, name, "password-1234").json()["mfa_token"]
+        body = {"mfa_token": mfa_token, "code": recovery[0]}
+        codes, rs = asyncio.run(twice("/api/auth/mfa/verify", [body, body]))
+        assert codes == [200, 401], [r.text for r in rs]
+        # 別々の予備コードを同時に使えば、どちらも通る（一覧の書き換えがぶつかっても、読み直してやり直す）
+        codes, rs = asyncio.run(twice("/api/auth/mfa/verify", [{"mfa_token": mfa_token, "code": recovery[1]},
+                                                                {"mfa_token": mfa_token, "code": recovery[2]}]))
+        assert codes == [200, 200], [r.text for r in rs]
+        logs = c.get("/api/audit/logs", params={"action": "auth.login", "username": name}, headers=admin).json()["items"]
+        details = [x["detail"] if not isinstance(x["detail"], str) else json.loads(x["detail"]) for x in logs]
+        assert sorted(d.get("recovery_left") for d in details if d and d.get("mfa") == "予備コード") == [7, 8, 9]
+
+        # 予備コードの作り直し: 同じワンタイムパスワードで同時に 2 回 → 1 回だけ
+        asyncio.run(forget_last_step(uid))
+        code = {"code": _now_code(s["secret"])}
+        codes, rs = asyncio.run(twice("/api/auth/mfa/recovery-codes", [code, code], h))
+        assert codes == [200, 422], [r.text for r in rs]
+        new_codes = next(r for r in rs if r.status_code == 200).json()["recovery_codes"]
+        # 返した予備コードが使える（もう一方が上書きしていない）
+        mfa_token = _token(c, name, "password-1234").json()["mfa_token"]
+        assert c.post("/api/auth/mfa/verify", json={"mfa_token": mfa_token, "code": new_codes[0]}).status_code == 200
+        assert c.delete(f"/api/users/{uid}", headers=admin).status_code == 204
+
+
+def test_consume_code_on_postgresql():
+    """PostgreSQL で、同じコードを同時に使用済みにしても通るのは 1 回だけ（後の側は行ロックを待ち、評価し直して 0 件）。
+    別々の予備コードを同時に使えば、読み直してやり直すので、どちらも通る"""
+    import asyncio
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from test_metrics import _pg_server
+
+    from app.api.auth import consume_code
+    from app.models.base import Base
+    from app.models.user import User
+
+    secret = totp.new_secret()
+    recovery = totp.new_recovery_codes()
+    port, stop = _pg_server()
+    try:
+        async def go():
+            engine = create_async_engine(f"postgresql+asyncpg://pg@127.0.0.1:{port}/postgres")
+            try:
+                async with engine.begin() as conn:
+                    await conn.run_sync(Base.metadata.create_all)
+                Session = async_sessionmaker(engine, expire_on_commit=False)
+                async with Session() as db:
+                    db.add(User(id="u1", username="pg-user", hashed_password="x", mfa_enabled=True, mfa_secret=secret,
+                                mfa_recovery=json.dumps([totp.hash_recovery(x) for x in recovery])))
+                    await db.commit()
+
+                async def use(code):
+                    async with Session() as s:
+                        user = await s.get(User, "u1")
+                        await asyncio.sleep(0.05)  # 両方が読み終えてから使用済みにする
+                        kind = await consume_code(s, user, code)
+                        await asyncio.sleep(0.3)  # 行ロックを持ったまま、もう一方を待たせる
+                        await s.commit()
+                        return kind
+
+                code = _now_code(secret)
+                same_totp = await asyncio.gather(use(code), use(code))
+                same_recovery = await asyncio.gather(use(recovery[0]), use(recovery[0]))
+                different = await asyncio.gather(use(recovery[1]), use(recovery[2]))
+                async with Session() as s:
+                    left = len(json.loads((await s.get(User, "u1")).mfa_recovery))
+                return same_totp, same_recovery, different, left
+            finally:
+                await engine.dispose()
+        same_totp, same_recovery, different, left = asyncio.run(go())
+    finally:
+        stop()
+    assert sorted(same_totp, key=str) == [None, "totp"]
+    assert sorted(same_recovery, key=str) == [None, "recovery"]
+    assert different == ["recovery", "recovery"] and left == 7
+
+
+def test_setup_during_enable_does_not_leave_pending(monkeypatch):
+    """設定の開始（/mfa/setup）が、確かめている間に有効化が済んでいたら 409 にし、設定中の秘密鍵（mfa_pending）を残さない"""
+    import asyncio
+
+    import httpx
+
+    from app.core.database import AsyncSessionLocal
+    from app.models.user import User
+    from app.services import login_limit
+
+    real_step_up = login_limit.step_up_success
+    state: dict = {}
+
+    async def slow_first(*a, **k):
+        # 最初の呼び出し（競り合う側の設定の開始。パスワードを確かめたあと、書く前）だけ、有効化の応答が返る
+        # （commit まで済む）まで待たせる。時間ではなく Event で待つので、遅い環境でも順番が変わらない
+        if "waiting" not in state:
+            state["waiting"] = True
+            state["entered"].set()
+            await asyncio.wait_for(state["enabled"].wait(), 10)
+        return await real_step_up(*a, **k)
+
+    with TestClient(app) as c:
+        admin = {"Authorization": "Bearer " + _token(c, "admin", "initial-pass-123").json()["access_token"]}
+        name = f"mfae-{uuid.uuid4().hex[:6]}"
+        uid = c.post("/api/users/", json={"username": name, "password": "password-1234", "role": "viewer"},
+                     headers=admin).json()["id"]
+        h = {"Authorization": "Bearer " + _token(c, name, "password-1234").json()["access_token"]}
+        s = c.post("/api/auth/mfa/setup", json={"password": "password-1234"}, headers=h).json()
+        monkeypatch.setattr(login_limit, "step_up_success", slow_first)
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as ac:
+                state["entered"], state["enabled"] = asyncio.Event(), asyncio.Event()
+
+                async def enable():
+                    await state["entered"].wait()  # 設定の開始が待ちに入ってから
+                    try:
+                        return await ac.post("/api/auth/mfa/enable", json={"code": _now_code(s["secret"])}, headers=h)
+                    finally:
+                        state["enabled"].set()  # 応答が返った（有効化の commit が済んだ）ので、設定の開始を進める
+                return await asyncio.gather(
+                    ac.post("/api/auth/mfa/setup", json={"password": "password-1234"}, headers=h), enable())
+
+        setup, enable = asyncio.run(run())
+        assert enable.status_code == 200, enable.text
+        assert setup.status_code == 409, setup.text
+
+        async def pending():
+            async with AsyncSessionLocal() as db:
+                u = await db.get(User, uid)
+                return u.mfa_enabled, u.mfa_pending
+        assert asyncio.run(pending()) == (True, None)
         assert c.delete(f"/api/users/{uid}", headers=admin).status_code == 204

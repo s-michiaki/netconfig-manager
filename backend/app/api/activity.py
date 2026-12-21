@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.audit import MAX_OFFSET, naive_utc
 from app.api.deps import can_read_secrets, get_current_user, redact_or_fail, require
 from app.core.config import settings
 from app.core.csv_export import MAX_EXPORT_ROWS, csv_response, export_name
@@ -53,14 +54,16 @@ UNREADABLE_DETAIL = f"{REDACTED}（行の内容を含むため、伏せて表示
 
 
 def _redact_detail_json(detail: str | None, platform: str | None) -> str | None:
-    """detail（JSON の文字列）の matches（違反箇所の行）・ignore_pattern（例外のパターン）を伏せる。
+    """detail（JSON の文字列）の matches（違反箇所の行）・ignore_pattern（例外のパターン）・pattern（無視する行の
+    パターン）を伏せる。
     読めなければ、行が入っていそうなら全体を置き換える"""
     if not detail:
         return detail
     try:
         data = json.loads(detail)
     except ValueError:
-        return UNREADABLE_DETAIL if "行目: " in detail or '"ignore_pattern"' in detail else detail
+        return (UNREADABLE_DETAIL if "行目: " in detail or '"ignore_pattern"' in detail or '"pattern"' in detail
+                else detail)
     if not isinstance(data, dict):
         return detail
     changed = False
@@ -69,6 +72,11 @@ def _redact_detail_json(detail: str | None, platform: str | None) -> str | None:
         changed = True
     if isinstance(data.get("ignore_pattern"), str):
         data["ignore_pattern"] = redact_pattern(data["ignore_pattern"], platform)
+        changed = True
+    # 「無視する行」の正規表現を使えなかった記録（ignore.skipped など。worker が pattern に先頭 500 文字を入れる）。
+    # 管理者が書いたパターンに値が入りうるので、例外のパターンと同じく伏せる（保存してある記録は変えない）
+    if isinstance(data.get("pattern"), str):
+        data["pattern"] = redact_pattern(data["pattern"], platform)
         changed = True
     return json.dumps(data, ensure_ascii=False) if changed else detail
 
@@ -107,7 +115,7 @@ async def list_logs(
     since: datetime | None = None,
     until: datetime | None = None,
     limit: int = Query(100, ge=1, le=500),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -187,7 +195,7 @@ def _conditions(category, event, level, device_id, ref, q, since, until) -> list
         cond.append(or_(ActivityLog.device_name.like(pat, escape="\\"), ActivityLog.message.like(pat, escape="\\"),
                         ActivityLog.actor.like(pat, escape="\\")))
     if since:
-        cond.append(ActivityLog.at >= since.replace(tzinfo=None))
+        cond.append(ActivityLog.at >= naive_utc(since))
     if until:
-        cond.append(ActivityLog.at < until.replace(tzinfo=None))
+        cond.append(ActivityLog.at < naive_utc(until))
     return cond

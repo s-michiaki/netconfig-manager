@@ -28,7 +28,7 @@ def run_migrations_offline() -> None:
 
 
 async def run_migrations_online() -> None:
-    engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool)
+    engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool, hide_parameters=True)  # ログに値を出さない
     async with engine.connect() as connection:
         await connection.run_sync(_do_run)
     await engine.dispose()

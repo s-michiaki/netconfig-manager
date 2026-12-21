@@ -13,9 +13,9 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import require
+from app.api.deps import effective_permissions, require
 from app.core.database import get_db
-from app.core.permissions import Perm, has_permission
+from app.core.permissions import Perm
 from app.core.timeutil import utcnow
 from app.models.device import ConfigComment, Device
 from app.services.audit import Audit, get_audit
@@ -72,7 +72,8 @@ async def _target(db: AsyncSession, device_id: str, commit_hash: str) -> tuple[D
 
 def _ensure_editable(audit: Audit, comment: ConfigComment) -> None:
     user = audit.user
-    if comment.created_by_id != user.id and not has_permission(user.role, Perm.USER_ADMIN):
+    # API トークンの範囲も含めた実効の権限で判断する（ほかの API とそろえる）
+    if comment.created_by_id != user.id and Perm.USER_ADMIN not in effective_permissions(user):
         raise HTTPException(status_code=403, detail="他の人が書いたコメントは、書いた本人か管理者だけが変更・削除できます")
 
 

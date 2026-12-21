@@ -42,13 +42,37 @@ from app.services.compliance import (
     validate_ignore_pattern,
     validate_spec,
 )
-from app.services.config_redact import REDACTED_HEADER, RedactionError, redact_detail, redact_pattern
+from app.services.config_redact import (
+    REDACTED,
+    REDACTED_HEADER,
+    REDACTED_LONG_LINE,
+    RedactionError,
+    redact_detail,
+    redact_line,
+    redact_pattern,
+    redact_text,
+)
 
 router = APIRouter()
 
 Severity = Literal["high", "medium", "low"]
 MAX_REMEDIATION_LENGTH = 4000
 SEVERITY_ORDER = {"high": 3, "medium": 2, "low": 1}
+REDACTED_INPUT = "伏せ字を含むパターンは保存できません。伏せる前の内容で入力してください"
+
+
+def _check_not_redacted(*patterns: str | None) -> None:
+    """ルールの作成・変更で、伏せ字の印を含むパターンを 422 にする（直し方は説明の文なので対象外）"""
+    try:
+        _reject_redacted(*patterns)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+def _reject_redacted(*patterns: str | None) -> None:
+    """伏せて返したパターン（<伏せ字>）をそのまま保存させない（閲覧者に返した応答を編集して送り返した場合など）"""
+    if any(p and (REDACTED in p or REDACTED_LONG_LINE in p) for p in patterns):
+        raise ValueError(REDACTED_INPUT)
 
 
 class RuleIn(BaseModel):
@@ -191,6 +215,56 @@ def _rule_out(r: ComplianceRule, counts: dict[str, dict[str, int]] | None = None
     )
 
 
+def _rule_platform(platforms: list[str]) -> str | None:
+    """ルールの伏せ字に使う機種。対象の機種が 1 つならその機種、全機種・複数の機種なら None（すべての規則）"""
+    return platforms[0] if len(platforms) == 1 else None
+
+
+def redact_rule_fields(match_type: str, pattern: str, section_pattern: str | None, remediation: str | None,
+                       platforms: list[str]) -> tuple[str, str | None, str | None]:
+    """ルールの pattern・section_pattern・remediation（直し方）のうち、パスワード・ハッシュに当たる部分を伏せる
+
+    例外のパターンと同じく、保存してあるルールは変えずに返すときだけ伏せる（閲覧者に返すとき）。
+    正規表現（regex・セクションの見出し）は redact_pattern、文字列の一致（contains）は 1 行として redact_line、
+    直し方（複数行の設定の例）は本文と同じ redact_text で伏せる。失敗したら RedactionError
+    """
+    platform = _rule_platform(platforms)
+    if pattern not in _TEMPLATE_TEXTS:
+        pattern = redact_pattern(pattern, platform) if match_type == "regex" else redact_line(pattern, platform)
+    if section_pattern not in _TEMPLATE_TEXTS:
+        section_pattern = redact_pattern(section_pattern, platform)
+    if remediation and remediation not in _TEMPLATE_TEXTS:
+        remediation = redact_text(remediation, platform)
+    return pattern, section_pattern, remediation
+
+
+# ひな形（services/compliance_templates/）の pattern・section_pattern・remediation の文字列。コードに書いた値で
+# パスワードを含まないので、ひな形のままのルールは伏せない（\b・(?: ) を含むパターンは伏せ字の読める形の外で全体を
+# 伏せてしまい、「<パスワード>」のような直し方の書き方も伏せ字になって、閲覧者に不必要に伏せ字だらけになるため）
+_TEMPLATE_TEXTS: frozenset[str] = frozenset(
+    v for t in TEMPLATES for k in ("pattern", "section_pattern", "remediation") if isinstance(v := t.get(k), str) and v
+)
+
+
+async def _redact_rules(items: list[RuleOut], response: Response) -> None:
+    """閲覧者（config:read_secret なし）に返すルールを伏せる（ヘッダー X-Config-Redacted: true）"""
+
+    def run() -> None:
+        for it in items:
+            it.pattern, it.section_pattern, it.remediation = redact_rule_fields(
+                it.match_type, it.pattern, it.section_pattern, it.remediation, it.platforms)
+
+    await redact_or_fail(run)
+    response.headers[REDACTED_HEADER] = "true"
+
+
+async def _rules_response(items: list[RuleOut], user: User, response: Response) -> None:
+    """ルールを返す応答の共通の処理（ハッシュの値まで書いたルールがあるので、例外・違反箇所の応答とそろえる）"""
+    response.headers["Cache-Control"] = "no-store"
+    if not can_read_secrets(user):
+        await _redact_rules(items, response)
+
+
 def _apply(r: ComplianceRule, payload: RuleIn, username: str) -> None:
     r.name = payload.name
     r.description = payload.description or None
@@ -284,21 +358,26 @@ async def list_templates() -> list[dict]:
 
 
 @router.get("/rules", response_model=list[RuleOut], dependencies=[Depends(require(Perm.COMPLIANCE_READ))])
-async def list_rules(db: AsyncSession = Depends(get_db)):
+async def list_rules(response: Response, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """ルールの一覧。閲覧者には、パターン・直し方の中のパスワード・ハッシュを伏せて返す（ヘッダー X-Config-Redacted: true）"""
     rules = (await db.execute(select(ComplianceRule).order_by(ComplianceRule.name))).scalars().all()
     counts = await _rule_counts(db)
-    return [_rule_out(r, counts) for r in rules]
+    items = [_rule_out(r, counts) for r in rules]
+    await _rules_response(items, user, response)
+    return items
 
 
 @router.post("/rules", response_model=RuleOut, status_code=status.HTTP_201_CREATED)
 async def create_rule(
     payload: RuleIn,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require(Perm.COMPLIANCE_WRITE)),
     audit: Audit = Depends(get_audit),
     wait: WaitParam = False,
 ):
     await _check_rule(payload)
+    _check_not_redacted(payload.pattern, payload.section_pattern)
     r = ComplianceRule(id=str(uuid.uuid4()))
     _apply(r, payload, user.username)
     db.add(r)
@@ -308,13 +387,16 @@ async def create_rule(
     await _flush_or_409(db)
     await _schedule(db, [r.id], None, user.username, wait)
     await db.refresh(r)
-    return _rule_out(r, await _rule_counts(db))
+    out = _rule_out(r, await _rule_counts(db))
+    await _rules_response([out], user, response)  # 登録できるロールは伏せない閲覧の権限も持つ（念のため一覧と同じにする）
+    return out
 
 
 @router.put("/rules/{rule_id}", response_model=RuleOut)
 async def update_rule(
     rule_id: str,
     payload: RuleIn,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require(Perm.COMPLIANCE_WRITE)),
     audit: Audit = Depends(get_audit),
@@ -326,6 +408,9 @@ async def update_rule(
         # ルールの行の書き換えより前に取る（ロックの順序を揃えてデッドロックを避ける）
         await lock_result_writes(db)
     r = await _get_rule(db, rule_id)
+    # 保存してある値と同じものは検査しない（以前に保存した印を含むルールでも、名前・有効／無効だけの変更はできるように）
+    _check_not_redacted(payload.pattern if payload.pattern != r.pattern else None,
+                        payload.section_pattern if payload.section_pattern != r.section_pattern else None)
     _apply(r, payload, user.username)
     audit("compliance.rule_update", target_type="compliance_rule", target_id=r.id, target_name=r.name,
           detail=_rule_detail(payload))
@@ -340,7 +425,9 @@ async def update_rule(
         await _flush_or_409(db)
         await _schedule(db, [r.id], None, user.username, wait)
     await db.refresh(r)
-    return _rule_out(r, await _rule_counts(db))
+    out = _rule_out(r, await _rule_counts(db))
+    await _rules_response([out], user, response)
+    return out
 
 
 @router.delete("/rules/{rule_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -361,9 +448,13 @@ async def delete_rule(
 
 
 # ルールを作る人だけが使う（閲覧者が任意の正規表現を何度も評価させられないように）
-@router.post("/rules/test", response_model=RuleTestResult, dependencies=[Depends(require(Perm.COMPLIANCE_WRITE))])
-async def test_rule(payload: RuleTest, db: AsyncSession = Depends(get_db)):
-    """保存せずに、指定した機器の現在のコンフィグでルールを試す"""
+@router.post("/rules/test", response_model=RuleTestResult)
+async def test_rule(payload: RuleTest, response: Response, db: AsyncSession = Depends(get_db),
+                    user: User = Depends(require(Perm.COMPLIANCE_WRITE))):
+    """保存せずに、指定した機器の現在のコンフィグでルールを試す
+
+    違反箇所（details）には行の内容が入る。伏せない閲覧の権限（API トークンの範囲を含めた実効の権限）が無ければ、
+    検査の結果の一覧と同じく伏せて返す（いまの割り当てでは、ルールを試せるロールは伏せない閲覧の権限も持つ）"""
     await _check_rule(payload.rule)
     d = await db.get(Device, payload.device_id)
     if d is None:
@@ -376,7 +467,12 @@ async def test_rule(payload: RuleTest, db: AsyncSession = Depends(get_db)):
         return RuleTestResult(applicable=True, has_config=False)
     text, commit = loaded
     ev = await run_in_threadpool(evaluate, spec, text)
-    return RuleTestResult(applicable=True, has_config=True, status=ev.status, details=ev.details, commit_hash=commit)
+    out = RuleTestResult(applicable=True, has_config=True, status=ev.status, details=ev.details, commit_hash=commit)
+    response.headers["Cache-Control"] = "no-store"
+    if not can_read_secrets(user):
+        out.details = await redact_or_fail(lambda: [redact_detail(x, d.platform) for x in out.details])
+        response.headers[REDACTED_HEADER] = "true"
+    return out
 
 
 # ---------------------------------------------------------------- 例外
@@ -393,6 +489,7 @@ class ExceptionIn(BaseModel):
     def _valid(self):
         # 除外する箇所の正規表現の検証（compile）は route でスレッドで行う（イベントループを止めないため）
         self.ignore_pattern = self.ignore_pattern or None
+        _reject_redacted(self.ignore_pattern)
         if not self.ignore_pattern and not self.device_id:
             raise ValueError(
                 "全機器を対象にする場合は、除外する箇所（正規表現）を指定してください（ルールを無効にするのと同じになるため）"

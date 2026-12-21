@@ -34,7 +34,7 @@ async function withJsonError<T>(request: () => Promise<T>): Promise<T> {
 }
 
 /** ファイルをダウンロードする（認証ヘッダーが要るため blob で受け取る） */
-export async function downloadFile(path: string, params: Record<string, unknown>, fallback: string) {
+export async function downloadFile(path: string, params: Record<string, unknown> | URLSearchParams, fallback: string) {
   const r = await withJsonError(() => api.get<Blob>(path, { params, responseType: "blob" }));
   saveBlob(r.data, String(r.headers["content-disposition"] ?? ""), fallback);
 }

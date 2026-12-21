@@ -116,6 +116,7 @@ def test_terminal_session_is_recorded(ctx):
     assert item["end_reason"] == "利用者が切断" and item["has_recording"] and item["bytes_out"] > 0
     rec = c.get(f"/api/audit/terminal-sessions/{item['id']}/recording", headers=admin)
     assert rec.status_code == 200
+    assert rec.headers["cache-control"] == "no-store"  # 機器の画面の記録はキャッシュさせない
     lines = rec.text.splitlines()
     header = json.loads(lines[0])
     assert header["version"] == 2 and header["width"] == 100 and header["height"] == 30
@@ -247,6 +248,7 @@ def test_csv_export(ctx):
     assert r.headers["content-type"].startswith("text/csv")
     assert 'filename="audit_logs_' in r.headers["content-disposition"]
     assert r.content.startswith("﻿".encode())
+    assert r.headers["cache-control"] == "no-store"
     rows = list(csv.reader(io.StringIO(r.content.decode("utf-8-sig"))))
     assert rows[0][0].startswith("日時（") and rows[0][2] == "操作"
     assert len(rows) == 2
@@ -259,7 +261,7 @@ def test_csv_export(ctx):
     assert d["kind"] == "操作履歴" and d["rows"] == 1 and d["q"] == name
 
     r = c.get("/api/audit/terminal-sessions/export", headers=admin)
-    assert r.status_code == 200
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
     head = next(csv.reader(io.StringIO(r.content.decode("utf-8-sig"))))
     assert head[3] == "ユーザー" and head[-1] == "記録の打ち切り"
 
@@ -308,3 +310,43 @@ def test_csv_cell_is_cut(ctx, monkeypatch):
     cells = [row[7] for row in rows[1:]]
     assert max(len(x) for x in cells) <= audit_api.CSV_CELL_MAX
     assert any(x.endswith(audit_api.CSV_CUT_MARK) for x in cells)
+
+
+def test_since_until_with_timezone(ctx):
+    """since / until のタイムゾーン付きの入力（+09:00 など）は UTC に直して比べる。タイムゾーンなしは UTC とみなす"""
+    from datetime import UTC, timezone
+
+    c, admin = ctx["c"], ctx["admin"]
+    tag = uuid.uuid4().hex[:8]
+    at = utcnow().replace(microsecond=0) - timedelta(hours=3)
+    sid = str(uuid.uuid4())
+
+    async def add():
+        async with AsyncSessionLocal() as db:
+            db.add(AuditLog(at=at, username="admin", action="device.update", target_name=f"tz-{tag}", success=True))
+            db.add(TerminalSession(id=sid, started_at=at, username="admin", device_name=f"tz-{tag}",
+                                   device_host="192.0.2.9", bytes_out=0, truncated=False))
+            await db.commit()
+    asyncio.run(add())
+    jst = timezone(timedelta(hours=9))
+    local = at.replace(tzinfo=UTC).astimezone(jst)  # 同じ時刻を +09:00 で書いたもの
+
+    def found(since, until):
+        a = logs(c, admin, q=f"tz-{tag}", since=since.isoformat(), until=until.isoformat())["total"]
+        r = c.get("/api/audit/terminal-sessions", params={"device": f"tz-{tag}", "since": since.isoformat(),
+                                                          "until": until.isoformat()}, headers=admin)
+        assert r.status_code == 200, r.text
+        return a, r.json()["total"]
+
+    minute = timedelta(minutes=1)
+    assert found(local - minute, local + minute) == (1, 1)  # +09:00 の入力（以前は 9 時間ずれて 0 件）
+    assert found(local + minute, local + 2 * minute) == (0, 0)
+    assert found(at - minute, at + minute) == (1, 1)  # タイムゾーンなしは今までどおり UTC
+    assert found(at.replace(tzinfo=UTC) - minute, at.replace(tzinfo=UTC) + minute) == (1, 1)  # Z 付き（画面）
+
+
+def test_offset_has_upper_limit(ctx):
+    c, admin = ctx["c"], ctx["admin"]
+    assert c.get("/api/audit/logs", params={"offset": 100_000}, headers=admin).status_code == 200
+    assert c.get("/api/audit/logs", params={"offset": 100_001}, headers=admin).status_code == 422
+    assert c.get("/api/audit/terminal-sessions", params={"offset": 100_001}, headers=admin).status_code == 422

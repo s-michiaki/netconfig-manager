@@ -745,10 +745,11 @@ def test_heavy_rule_in_db_does_not_stop_checks(ctx, caplog):
                                    platforms='["cisco_ios"]')
             db.add(heavy)
             await db.flush()
-            db.add(ComplianceException(rule_id=good["id"], device_id=r1, ignore_pattern=HEAVY[1], reason="x"))
+            exc = ComplianceException(rule_id=good["id"], device_id=r1, ignore_pattern=HEAVY[1], reason="x")
+            db.add(exc)
             await db.commit()
-            return heavy.id
-    heavy_id = asyncio.run(insert())
+            return heavy.id, exc.id
+    heavy_id, exc_id = asyncio.run(insert())
     try:
         with caplog.at_level(logging.WARNING, logger="app.services.compliance"):
             _run_async(_check_compliance(r1))
@@ -756,7 +757,9 @@ def test_heavy_rule_in_db_does_not_stop_checks(ctx, caplog):
         assert res[heavy_id]["status"] == "error" and "重すぎます" in res[heavy_id]["details"][0]
         # 読み込めない除外は使わない（除外にならず違反のまま）。飛ばしたことはログに残す
         assert res[good["id"]]["status"] == "fail"
-        assert any("読み込めない除外" in r.getMessage() and HEAVY[1][:80] in r.getMessage() for r in caplog.records)
+        # ログには例外の ID だけを出す（パターンはパスワードを含みうるので出さない）
+        msgs = [r.getMessage() for r in caplog.records if "読み込めない除外" in r.getMessage()]
+        assert msgs and all(exc_id in m and HEAVY[1][:20] not in m for m in msgs)
     finally:
         c.delete(f"/api/compliance/rules/{heavy_id}", headers=op)
         c.delete(f"/api/compliance/rules/{good['id']}", headers=op)
@@ -935,3 +938,19 @@ def test_probe_unavailable(ctx, monkeypatch):
     assert ev.status == "error"
     monkeypatch.undo()
     assert evaluate(RuleSpec("regex", "absent", pattern), IOS).status == "fail"
+
+
+def test_unreadable_exception_pattern_is_not_logged(caplog):
+    """読めない例外のパターンは、ログに例外の ID だけを出す（パターン・エラーの文は出さない。パスワードを含みうるため）"""
+    import logging
+
+    from app.services.compliance import ExceptionSpec, RuleSpec, evaluate_with_exceptions
+
+    secret = "ExamplePass123"
+    bad = rf"^username user01 secret 9 \$9\${secret}("  # 閉じていない括弧（登録時の検証を通らない古い例外の想定）
+    with caplog.at_level(logging.WARNING, logger="app.services.compliance"):
+        ev = evaluate_with_exceptions(RuleSpec("contains", "absent", "username"),
+                                      f"username user01 secret 9 $9${secret}\n", [ExceptionSpec("古い例外", bad, "exc-0001")])
+    assert ev.status == "fail"  # その除外は使わない（検査は厳しい側）
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "exc-0001" in logged and secret not in logged and "username" not in logged

@@ -5,7 +5,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from cryptography.fernet import InvalidToken
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -85,6 +85,17 @@ class TerminalSessionPage(BaseModel):
     total: int
 
 
+def naive_utc(dt: datetime) -> datetime:
+    """絞り込みの日時を、DB の DateTime（UTC の naive）と比べる形にする。
+    タイムゾーン付き（+09:00 など）は UTC に直してから外す。タイムゾーンなしは今までどおり UTC とみなす"""
+    return dt.astimezone(UTC).replace(tzinfo=None) if dt.tzinfo is not None else dt
+
+
+MAX_OFFSET = 100_000  # 一覧の offset の上限（プロファイルの機器一覧などと同じ）
+# 記録の本文・テキスト・CSV の応答をキャッシュさせない（configs.NO_STORE と同じ）
+NO_STORE = {"Cache-Control": "no-store"}
+
+
 def _like(q: str) -> str:
     return "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
@@ -114,9 +125,9 @@ def _log_conditions(username, action, q, failed_only, since, until) -> list:
     if failed_only:
         cond.append(AuditLog.success.is_(False))
     if since:
-        cond.append(AuditLog.at >= since.replace(tzinfo=None))
+        cond.append(AuditLog.at >= naive_utc(since))
     if until:
-        cond.append(AuditLog.at < until.replace(tzinfo=None))
+        cond.append(AuditLog.at < naive_utc(until))
     return cond
 
 
@@ -129,7 +140,7 @@ async def list_logs(
     since: datetime | None = None,
     until: datetime | None = None,
     limit: int = Query(100, ge=1, le=500),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
     db: AsyncSession = Depends(get_db),
 ):
     cond = _log_conditions(username, action, q, failed_only, since, until)
@@ -172,7 +183,9 @@ async def export_logs(
               "接続元IP", "結果"]
     data = [[r.at, r.username, ACTIONS.get(r.action, r.action), r.action, r.target_type, r.target_name, r.target_id,
              _cut_cell(r.detail), r.ip, "成功" if r.success else "失敗"] for r in rows]
-    return csv_response(header, data, export_name("audit_logs"))
+    resp = csv_response(header, data, export_name("audit_logs"))
+    resp.headers.update(NO_STORE)  # 記録の詳細に操作の内容が入る
+    return resp
 
 
 @router.get("/logs/{log_id}", response_model=AuditLogItem, dependencies=[Depends(require(Perm.AUDIT_READ))])
@@ -205,9 +218,9 @@ def _session_conditions(username, device, since, until, end_kind=None) -> list:
         cond.append(or_(TerminalSession.device_name.like(pat, escape="\\"),
                         TerminalSession.device_host.like(pat, escape="\\")))
     if since:
-        cond.append(TerminalSession.started_at >= since.replace(tzinfo=None))
+        cond.append(TerminalSession.started_at >= naive_utc(since))
     if until:
-        cond.append(TerminalSession.started_at < until.replace(tzinfo=None))
+        cond.append(TerminalSession.started_at < naive_utc(until))
     return cond
 
 
@@ -221,7 +234,7 @@ async def list_terminal_sessions(
     since: datetime | None = None,
     until: datetime | None = None,
     limit: int = Query(100, ge=1, le=500),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
     db: AsyncSession = Depends(get_db),
 ):
     _check_end_kind(end_kind)
@@ -269,7 +282,9 @@ async def export_terminal_sessions(
              int((r.ended_at - r.started_at).total_seconds()) if r.ended_at else None,
              r.username, r.device_name, r.device_host, r.via, r.ip, r.end_reason, r.end_kind, r.bytes_out, r.truncated]
             for r in rows]
-    return csv_response(header, data, export_name("terminal_sessions"))
+    resp = csv_response(header, data, export_name("terminal_sessions"))
+    resp.headers.update(NO_STORE)
+    return resp
 
 
 @router.get(
@@ -293,7 +308,8 @@ async def get_recording(session_id: str, db: AsyncSession = Depends(get_db), aud
     audit("audit.view_recording", target_type="terminal_session", target_id=s.id,
           target_name=f"{s.username}@{s.device_name}")
     await db.commit()
-    return PlainTextResponse(text, media_type="application/x-asciicast")
+    # 機器の画面の記録（パスワード・設定の中身を含みうる）。ブラウザ・途中の中継にキャッシュさせない
+    return PlainTextResponse(text, media_type="application/x-asciicast", headers=NO_STORE)
 
 
 @router.get(
@@ -318,7 +334,7 @@ async def get_text(session_id: str, download: bool = False, db: AsyncSession = D
     audit("audit.view_recording", target_type="terminal_session", target_id=s.id,
           target_name=f"{s.username}@{s.device_name}", detail={"format": "テキスト", "download": download})
     await db.commit()
-    headers = {}
+    headers = dict(NO_STORE)  # 機器の画面の記録（記録の本文と同じ）
     if download:
         # DB の日時は UTC（タイムゾーンなし）。ファイル名はサーバーのタイムゾーンの時刻にする
         stamp = s.started_at.replace(tzinfo=UTC).astimezone(ZoneInfo(settings.TIMEZONE)).strftime("%Y%m%d-%H%M%S")
@@ -369,7 +385,8 @@ def _search_texts(targets: list[tuple[str, str]], body: TextSearchRequest) -> tu
 
 # 検索語を URL（アクセスログ）に残さないよう POST にしている
 @router.post("/terminal-sessions/search", dependencies=[Depends(require(Perm.AUDIT_READ))])
-async def search_texts(body: TextSearchRequest, db: AsyncSession = Depends(get_db), audit: Audit = Depends(get_audit)):
+async def search_texts(body: TextSearchRequest, response: Response, db: AsyncSession = Depends(get_db),
+                       audit: Audit = Depends(get_audit)):
     """ターミナルの記録（テキスト）の中を検索する。「このコマンドを打ったセッション」を探すため"""
     if not body.query.strip():
         raise HTTPException(status_code=422, detail="検索する文字列を入力してください")
@@ -406,6 +423,7 @@ async def search_texts(body: TextSearchRequest, db: AsyncSession = Depends(get_d
             item.has_recording = bool((p := recording_path(r)) and p.is_file())
             item.has_text = True
             items.append({**item.model_dump(), **hits[r.id]})
+    response.headers.update(NO_STORE)  # 一致した行（記録の本文）を返す
     return {
         "items": items,
         "searched": len(targets),  # テキストがあって調べたセッションの数

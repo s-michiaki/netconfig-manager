@@ -244,14 +244,17 @@ def _apply(line: str, rules: tuple[Rule, ...]) -> str:
 # そこで、前後の行が分かる経路（本文・本文で作った差分・行ごとの差分のハンクの中）では、
 # 字下げしない「username 利用者名」の行のあとに続く、字下げした「secret …」の行を、機種に関係なく伏せる
 # （コンプライアンスの「見出し → 行」は行を strip() してあるので、redact_detail が全体に当てる username の規則で伏せる）。
-# 字下げしない行（「!」など）が来たらブロックは終わり。1 行だけの入力（redact_line）では文脈が無いので当てない
+# 字下げしない行（「!」など）が来たらブロックは終わり。1 行だけの入力（redact_line）では文脈が無いので、
+# Cisco の機種に限って行頭の secret を常に伏せる（_contextless_rules）。行ごとに伏せる差分（redact_diff）では、
+# ハンクの先頭からの字下げした行は、ブロックの中か分からないので伏せる側に倒す（_block_unknown）
 _SECRET_RULES = tuple(r for r in RULES if r.name == "secret")  # 規則の組（_split の控えに使い回す）
 _USERNAME_HEAD = re.compile(r"username[ \t]++\S", _I)
 _INDENTED_SECRET = re.compile(r"[ \t]++secret[ \t]++\S", _I)
 
 
-def _next_user_block(line: str, in_block: bool) -> bool:
-    """この行のあと、username のブロックの中か（空の行はそのまま。字下げした行は続き。字下げしない行で決まる）"""
+def _next_user_block(line: str, in_block: bool | None) -> bool | None:
+    """この行のあと、username のブロックの中か（空の行はそのまま。字下げした行は続き。字下げしない行で決まる。
+    None は「分からない」（行ごとに伏せる差分のハンクの先頭）で、字下げしない行が来るまで None のまま）"""
     if not line.strip() or line[0] in " \t":
         return in_block
     return _USERNAME_HEAD.match(line) is not None
@@ -262,6 +265,35 @@ def _user_block_secret(line: str, done: str, in_block: bool) -> str:
     if in_block and _INDENTED_SECRET.match(line) and len(done) <= MAX_LINE_LENGTH:
         return _apply(done, _SECRET_RULES)
     return done
+
+
+# 前後の行が分からない入力（1 行だけ: コンプライアンスの違反箇所・例外とルールのパターン・差分のハンクの外の行）では、
+# username のブロックの中かどうかが分からない。IOS-XR の機器を Cisco のほかの機種で登録したときに
+# 「12行目: secret 10 $6$…」が見えないよう、Cisco の機種では行頭の secret を常に伏せる（伏せる側に倒す）。
+# Cisco の機種で行頭が「secret 値」の行は、ほぼ IOS-XR の username の下のパスワード（RADIUS などの鍵の行に当たるときは
+# 伏せすぎになるが、伏せる側に倒す）。Juniper（RADIUS の secret は伏せない仕様）・ほかの機種には当てない
+# （ほかの機種の行頭の secret を壊さないため）。本文・本文で作った差分・行ごとの差分のハンクの中では使わない
+# （username のブロックを前の行から追う。_user_block_secret）
+CISCO_PLATFORMS = frozenset(k for k, v in PLATFORMS.items() if v.vendor == "Cisco")
+# 行ごとに伏せる差分で、ハンクの先頭（username のブロックの中か分からない）の字下げした secret を
+# 伏せない機種（字下げした「secret 値」が RADIUS などの鍵で、伏せない仕様の機種）
+_SECRET_IS_KEY = frozenset(("juniper_junos", "juniper_screenos", "nokia_sros"))
+_CONTEXTLESS: dict[str, tuple[Rule, ...]] = {}
+
+
+def _contextless_rules(platform: str | None, rules: tuple[Rule, ...]) -> tuple[Rule, ...]:
+    """1 行だけの入力に当てる規則。Cisco の機種（IOS-XR を除く）には行頭の secret の規則を足す"""
+    if platform not in CISCO_PLATFORMS or any(r.name == "secret" for r in rules):
+        return rules
+    got = _CONTEXTLESS.get(platform)
+    if got is None:
+        got = _CONTEXTLESS[platform] = tuple(r for r in RULES if r in rules or r.name == "secret")
+    return got
+
+
+def _block_unknown(platform: str | None) -> bool:
+    """username のブロックの中か分からないとき（ハンクの先頭）に、中とみなす（伏せる側に倒す）機種か"""
+    return platform not in _SECRET_IS_KEY
 
 
 _NO_MIKROTIK: dict[str | None, tuple[Rule, ...]] = {}
@@ -330,14 +362,17 @@ def _section_of(line: str, section: str | None) -> str | None:
     return _mikrotik_ctx(line, section)[1]
 
 
-def _redact_in(line: str, platform: str | None, ctx: str | None) -> str:
-    """1 行を伏せる。ctx は MikroTik の行の文脈（None は分からない＝伏せる側）"""
+def _redact_in(line: str, platform: str | None, ctx: str | None, contextless: bool = False) -> str:
+    """1 行を伏せる。ctx は MikroTik の行の文脈（None は分からない＝伏せる側）。
+    contextless: 前後の行が分からない 1 行だけの入力（Cisco の機種では行頭の secret も伏せる。_contextless_rules）"""
     low = _fold(line)
     if _TRIGGERS_RE.search(low) is None:
         return line
     if len(line) > MAX_LINE_LENGTH:
         return line[: len(line) - len(line.lstrip(" \t"))] + REDACTED_LONG_LINE
     rules = rules_for(platform)
+    if contextless:
+        rules = _contextless_rules(platform, rules)
     # 見出しが分かって /user 以外なら password= を伏せない（PPP の認証などは伏せない仕様）。
     # ただし、行の中に /user（省略形も）がある行・値の中にコマンドを書ける見出し（/system script など）の下は伏せる
     if (ctx is not None and not _is_user_section(ctx) and not _is_script_section(ctx)
@@ -350,14 +385,21 @@ def _redact_in(line: str, platform: str | None, ctx: str | None) -> str:
     return _apply(line, rules)
 
 
+def _line_in_diff(line: str, platform: str | None) -> str:
+    """行ごとに伏せる差分のハンクの中の行（username のブロックの中かは redact_diff が前の行から追う）"""
+    ctx = _mikrotik_ctx(line, None)[0] if platform == MIKROTIK else None
+    return _redact_in(line, platform, ctx)
+
+
 def redact_line(line: str, platform: str | None, section: str | None = None) -> str:
     """1 行を伏せる（改行を含まない行。前後の行が分からない入力: コンプライアンスの違反箇所・差分の行など）
 
     section: MikroTik の直前の見出し。分からないとき（None）は password= を伏せる（安全側）。
-    MikroTik 以外の機種では見出しを追わない（password= はどこでも伏せる）
+    MikroTik 以外の機種では見出しを追わない（password= はどこでも伏せる）。
+    username のブロックの中か分からないので、Cisco の機種では行頭の secret も伏せる（_contextless_rules）
     """
     ctx = _mikrotik_ctx(line, section)[0] if platform == MIKROTIK else None
-    return _redact_in(line, platform, ctx)
+    return _redact_in(line, platform, ctx, contextless=True)
 
 
 def _continued(original: str, redacted: str) -> bool:
@@ -445,18 +487,35 @@ def redact_diff(diff_text: str, platform: str | None, new_platform: str | None =
     - ヘッダー（diff --git・index・--- / +++）・「\\ No newline at end of file」・想定外の形の行も、行として伏せる処理を通す
     - 伏せた行が「\\」で終わる（MikroTik の折り返し）ときは、同じ側の次の行も行ごと伏せる。ハンクをまたぐ続きは追えない
     """
-    def both(line: str) -> str:
+    def both(line: str) -> str:  # ハンクの外の行（ヘッダーなど）。1 行だけの入力として伏せる
         line = redact_line(line, platform)
         return redact_line(line, new_platform) if new_platform and new_platform != platform else line
 
+    # ハンクの中の行。行頭の secret は、1 行だけの入力の規則（_contextless_rules）ではなく、
+    # username のブロックを前の行から追って伏せる（ブロックの外と分かる RADIUS の secret などは本文と同じく残す）
+    def minus(line: str) -> str:
+        return _line_in_diff(line, platform)
+
     def plus(line: str) -> str:
-        return redact_line(line, new_platform or platform)
+        return _line_in_diff(line, new_platform or platform)
+
+    def common(line: str) -> str:
+        line = minus(line)
+        return _line_in_diff(line, new_platform) if new_platform and new_platform != platform else line
 
     try:
         out: list[str] = []
         in_hunk = False
         cont_old = cont_new = False  # 元（- と空白）・先（+ と空白）の側で、前の行の続きを伏せる途中か
-        user_old = user_new = False  # 元・先の側で、username のブロックの中か（ハンクの先頭では分からないので False）
+        # 元・先の側で、username のブロックの中か。ハンクの先頭では分からない（None）。分からない間は、
+        # 字下げした secret を伏せる側に倒す（_block_unknown。Juniper などの鍵の secret の機種は除く）。
+        # 字下げしない行が来たら、そこから先は分かる
+        user_old: bool | None = None
+        user_new: bool | None = None
+        old_p, new_p = platform, new_platform or platform
+
+        def known(state: bool | None, plat: str | None) -> bool:
+            return _block_unknown(plat) if state is None else state
         for raw in diff_text.splitlines(keepends=True):
             body = raw.rstrip("\r\n")
             eol = raw[len(body):]
@@ -465,15 +524,17 @@ def redact_diff(diff_text: str, platform: str | None, new_platform: str | None =
             if m:
                 in_hunk = True
                 out.append(m.group(1) + eol)  # 後ろの文脈の行は捨てる（git の版・設定・切り詰めに左右されないように）
-                cont_old = cont_new = user_old = user_new = False
+                cont_old = cont_new = False
+                user_old = user_new = None
             elif in_hunk and mark in ("-", "+", " "):  # ハンクの中の「---」「+++」で始まる行も本文の行
                 content = body[1:]
                 follow = (cont_old if mark == "-" else cont_new if mark == "+" else cont_old or cont_new)
                 if follow:
                     done, more = _whole(content)
                 else:
-                    done = redact_line(content, platform) if mark == "-" else plus(content) if mark == "+" else both(content)
-                    in_user = user_old if mark == "-" else user_new if mark == "+" else user_old or user_new
+                    done = minus(content) if mark == "-" else plus(content) if mark == "+" else common(content)
+                    in_user = (known(user_old, old_p) if mark == "-" else known(user_new, new_p) if mark == "+"
+                               else known(user_old, old_p) or known(user_new, new_p))
                     done = _user_block_secret(content, done, in_user)
                     more = _continued(content, done)
                 if mark in ("-", " "):
@@ -932,7 +993,7 @@ def _plain(alt: str) -> str:
 
 
 def _keyword_across(alts: list[str], done: list[str]) -> bool:
-    """| をまたいでキーワードがある（「^enable pass|word 7 値$」）、または伏せる所の無かったつなぎがキーワードで終わり、
+    """| をまたいでキーワードがある（「^enable pass|word 7 値$」）、またはつなぎがキーワードで終わり、
     そのあとに別のつなぎが続く（「^username admin password|7 値$」）か。どちらも、つなぎごとには値と分からない。
     done: つなぎごとに伏せた結果"""
     for k, (left, right) in enumerate(pairwise(alts)):
@@ -941,8 +1002,12 @@ def _keyword_across(alts: list[str], done: list[str]) -> bool:
         for m in _WORDS_RE.finditer(tail + head):
             if m.start() < len(tail) < m.end():
                 return True
+        # つなぎの最後の語がキーワードなら、次のつなぎは値かもしれない。
+        # - 伏せる所の無かったつなぎ: 最後の語がキーワードを含めば（「password|7 値」）
+        # - 伏せる所のあったつなぎ: 最後の語がキーワードそのものなら（「^ secret 10 x secret|9 値$」で前の secret を
+        #   伏せた形）。最後の語が値（キーワードを含む値「…Pass123」など）のときは、伏せすぎないよう含めない
         words = lp.split()
-        if done[k] == left and words and _TRIGGERS_RE.search(words[-1]):
+        if words and (_TRIGGERS_RE.search(words[-1]) if done[k] == left else _WORDS_RE.fullmatch(words[-1])):
             return True
     return False
 
@@ -996,7 +1061,9 @@ def _trigger_then_value(tokens: list[tuple[str, str, str]], covered: range) -> b
                for i, (_, char, kind) in enumerate(tokens))
 
 
-def _redact_alternative(pattern: str, platform: str | None) -> str:
+def _redact_alternative(pattern: str, platform: str | None, contextless: bool = True) -> str:
+    """つなぎ 1 つを伏せる。contextless=False は、1 行だけの入力として足した Cisco の secret の規則
+    （_contextless_rules）を当てない（redact_pattern が、足す前と同じ結果と比べるため）"""
     tokens = _pattern_tokens(pattern)
     if tokens is None or _split_trigger(pattern):
         return REDACTED if _has_trigger(pattern) else pattern
@@ -1008,7 +1075,8 @@ def _redact_alternative(pattern: str, platform: str | None) -> str:
         for ows in owss:
             chars = [wild if kind in ("wild", "word") else ows if kind == "ows" else char for _, char, kind in tokens]
             line = "".join(chars)
-            done = redact_line(line, platform)
+            done = (redact_line(line, platform) if contextless
+                    else _redact_in(line, platform, _mikrotik_ctx(line, None)[0] if platform == MIKROTIK else None))
             if done == line:
                 continue
             span = _span(line, done)
@@ -1057,6 +1125,14 @@ def redact_pattern(pattern: str | None, platform: str | None) -> str | None:
         if alts is None:
             return REDACTED
         done = [_redact_alternative(a, platform) for a in alts]
+        if platform in CISCO_PLATFORMS and platform != "cisco_xr":
+            # Cisco の機種は、1 行だけの入力として行頭の secret の規則を足している（_contextless_rules）。
+            # 規則を足したことで、全体を伏せていた形が一部だけの伏せ字にならないよう（伏せ漏れを増やさないよう）、
+            # 足す前の結果も求め、つなぎごと・つなぎをまたぐ判定のどちらかで全体を伏せるなら、そちらに倒す
+            base = [_redact_alternative(a, platform, contextless=False) for a in alts]
+            if len(alts) > 1 and _keyword_across(alts, base):
+                return REDACTED
+            done = [b if b == REDACTED else d for b, d in zip(base, done, strict=True)]
         if len(alts) > 1 and _keyword_across(alts, done):
             return REDACTED
         return prefix + "|".join(done)

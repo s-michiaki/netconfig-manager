@@ -123,6 +123,7 @@ def test_text_is_saved_viewed_downloaded_and_searched():
             assert "\x1b" not in text and "\r" not in text
             assert "R1#show running-config" in text and "hostname R1" in text and "日本語の説明" in text
             assert "content-disposition" not in r.headers
+            assert r.headers["cache-control"] == "no-store"  # 記録の本文はキャッシュさせない
             # ファイルは暗号化して保存している（そのままでは読めない）
             f = next(Path(settings.TERMINAL_LOG_PATH).rglob(f"{item['id']}.txt.enc"))
             raw = f.read_text(encoding="utf-8")
@@ -131,6 +132,7 @@ def test_text_is_saved_viewed_downloaded_and_searched():
             r = c.get(url, params={"download": True}, headers=admin)
             cd = r.headers["content-disposition"]
             assert r.status_code == 200 and "attachment" in cd and f"terminal_admin_{name}_" in cd and ".txt" in cd
+            assert r.headers["cache-control"] == "no-store"
             # 見たこと・持ち出したことは操作履歴に残る
             views = c.get("/api/audit/logs", params={"action": "audit.view_recording", "q": name}, headers=admin).json()
             assert views["total"] >= 2 and "テキスト" in str(views["items"][0]["detail"])
@@ -142,6 +144,7 @@ def test_text_is_saved_viewed_downloaded_and_searched():
             def search(**kw):
                 return c.post("/api/audit/terminal-sessions/search", json=kw, headers=admin)
 
+            assert search(query="hostname r1", device=name).headers["cache-control"] == "no-store"  # 一致した行を返す
             res = search(query="hostname r1", device=name).json()
             assert res["searched"] == 1 and [x["id"] for x in res["items"]] == [item["id"]]
             hit = res["items"][0]

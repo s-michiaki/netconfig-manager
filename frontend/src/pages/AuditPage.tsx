@@ -149,18 +149,19 @@ function LogsTab({ actions }: { actions: Record<string, string> }) {
   const [failedOnly, setFailedOnly] = useState(false);
   const [since, setSince] = useState("");
   const [until, setUntil] = useState("");
+  const [applied, setApplied] = useState({ username: "", q: "" }); // 検索を押して確定したユーザー・検索語（ページ送り・CSV はこちらを使う）
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<Page<AuditLog> | null>(null);
   const [error, setError] = useState("");
 
   // 絞り込みの条件。load の依存になるので、条件が変わったときだけ作り直す（入力のたびに一覧を読み直さない設計は変えない）
-  const filters = useCallback(() => ({
-    username: username.trim() || undefined, action: category || undefined, q: q.trim() || undefined,
+  const filters = useCallback((a = applied) => ({
+    username: a.username || undefined, action: category || undefined, q: a.q || undefined,
     failed_only: failedOnly || undefined,
     // 日付はローカル時刻の 0:00 として扱い、UTC に変換して渡す
     since: since ? new Date(`${since}T00:00:00`).toISOString() : undefined,
     until: until ? new Date(new Date(`${until}T00:00:00`).getTime() + 86400_000).toISOString() : undefined,
-  }), [username, category, q, failedOnly, since, until]);
+  }), [applied, category, failedOnly, since, until]);
   const exportCsv = async () => {
     setError("");
     try {
@@ -169,18 +170,18 @@ function LogsTab({ actions }: { actions: Record<string, string> }) {
       setError(errorMessage(e));
     }
   };
-  const load = useCallback(async (o: number) => {
+  const load = useCallback(async (o: number, a = applied) => {
     setError("");
     try {
       const r = await api.get<Page<AuditLog>>("/audit/logs", {
-        params: { ...filters(), limit: PAGE_SIZE, offset: o },
+        params: { ...filters(a), limit: PAGE_SIZE, offset: o },
       });
       setPage(r.data);
       setOffset(o);
     } catch (e) {
       setError(errorMessage(e));
     }
-  }, [filters]);
+  }, [filters, applied]);
 
   useEffect(() => {
     load(0);
@@ -189,7 +190,12 @@ function LogsTab({ actions }: { actions: Record<string, string> }) {
 
   return (
     <>
-      <form className="audit-filters" onSubmit={(e) => { e.preventDefault(); load(0); }}>
+      <form className="audit-filters" onSubmit={(e) => {
+        e.preventDefault();
+        const a = { username: username.trim(), q: q.trim() };
+        setApplied(a);
+        void load(0, a);
+      }}>
         <label className="audit-field">
           <span className="form-label">操作</span>
           <select value={category} onChange={(e) => setCategory(e.target.value)}>
@@ -217,11 +223,12 @@ function LogsTab({ actions }: { actions: Record<string, string> }) {
           失敗のみ
         </label>
         <button className="btn btn-primary" type="submit">検索</button>
+        <span className="topo-muted topo-small" role="status" data-testid="unapplied-note">{(username.trim() !== applied.username || q.trim() !== applied.q) ? "未反映の条件があります（検索を押すと反映）" : ""}</span>
       </form>
       {error && <p className="form-error">{error}</p>}
       {page && (
         <>
-          <div className="audit-bar"><CsvButton onClick={exportCsv} /><Pager total={page.total} offset={offset} onChange={load} /></div>
+          <div className="audit-bar"><CsvButton onClick={exportCsv} /><Pager total={page.total} offset={offset} onChange={(o) => load(o)} /></div>
           <div className="table-scroll">
             <table className="data-table audit-table">
               <thead>
@@ -510,6 +517,7 @@ function SessionsTab() {
   const [username, setUsername] = useState("");
   const [device, setDevice] = useState("");
   const [endKind, setEndKind] = useState(""); // 終了の理由の種類（"" はすべて）
+  const [applied, setApplied] = useState({ username: "", device: "", endKind: "" }); // 検索を押して確定した条件（ページ送り・CSV はこちらを使う）
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<Page<TerminalSessionItem> | null>(null);
   const [error, setError] = useState("");
@@ -538,19 +546,19 @@ function SessionsTab() {
     }
   };
 
-  const load = useCallback(async (o: number) => {
+  const load = useCallback(async (o: number, a = applied) => {
     setError("");
     try {
       const r = await api.get<Page<TerminalSessionItem>>("/audit/terminal-sessions", {
-        params: { username: username.trim() || undefined, device: device.trim() || undefined,
-          end_kind: endKind || undefined, limit: PAGE_SIZE, offset: o },
+        params: { username: a.username || undefined, device: a.device || undefined,
+          end_kind: a.endKind || undefined, limit: PAGE_SIZE, offset: o },
       });
       setPage(r.data);
       setOffset(o);
     } catch (e) {
       setError(errorMessage(e));
     }
-  }, [username, device, endKind]);
+  }, [applied]);
 
   useEffect(() => {
     load(0);
@@ -560,7 +568,12 @@ function SessionsTab() {
     <>
       {playing && <Player session={playing} onClose={() => setPlaying(null)} />}
       {reading && <TextViewer session={reading.session} line={reading.line} onClose={() => setReading(null)} />}
-      <form className="audit-filters" onSubmit={(e) => { e.preventDefault(); load(0); }}>
+      <form className="audit-filters" onSubmit={(e) => {
+        e.preventDefault();
+        const a = { username: username.trim(), device: device.trim(), endKind };
+        setApplied(a);
+        void load(0, a);
+      }}>
         <label className="audit-field">
           <span className="form-label">ユーザー</span>
           <input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="完全一致" />
@@ -578,6 +591,7 @@ function SessionsTab() {
           </select>
         </label>
         <button className="btn btn-primary" type="submit">検索</button>
+        <span className="topo-muted topo-small" role="status" data-testid="unapplied-note">{(username.trim() !== applied.username || device.trim() !== applied.device || endKind !== applied.endKind) ? "未反映の条件があります（検索を押すと反映）" : ""}</span>
       </form>
       <p className="topo-muted topo-small" style={{ marginBottom: 8 }}>
         画面に表示された内容を記録しています（入力したコマンドは機器のエコーとして残ります）。キー入力そのものは、パスワードなどが含まれるため記録しません。
@@ -646,13 +660,13 @@ function SessionsTab() {
               setError("");
               try {
                 await downloadCsv("/audit/terminal-sessions/export",
-                  { username: username.trim() || undefined, device: device.trim() || undefined, end_kind: endKind || undefined },
+                  { username: applied.username || undefined, device: applied.device || undefined, end_kind: applied.endKind || undefined },
                   "terminal_sessions.csv");
               } catch (e) {
                 setError(errorMessage(e));
               }
             }} />
-            <Pager total={page.total} offset={offset} onChange={load} />
+            <Pager total={page.total} offset={offset} onChange={(o) => load(o)} />
           </div>
           <div className="table-scroll">
             <table className="data-table audit-table">

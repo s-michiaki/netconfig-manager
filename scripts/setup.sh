@@ -237,6 +237,8 @@ ask "IP Address Please Enter [${IPADD}]: " Red_IPADD
 if [ -n "${Red_IPADD}" ]; then IPADD="${Red_IPADD}" ; fi
 # URL と .env（sed の置き換え）に入れるので、ホスト名・IPv4・IPv6 の文字だけを許す
 [[ "$IPADD" =~ ^[A-Za-z0-9.:-]+$ ]] || { echo "IP Address が不正です（英数字と . : - だけ）: $IPADD"; exit 1; }
+# URL に入れるときのホストの書き方（IPv6 のアドレスは [ ] で囲む。囲まないと :ポート と区別できず、URL が壊れる）
+if [[ "$IPADD" == *:* ]]; then URL_HOST="[$IPADD]"; else URL_HOST="$IPADD"; fi
 
 # 2回目以降は .env の値を既定にする（Enter だけで今のポートを維持）
 if [ -f "$INSTALL_DIR/.env" ]; then
@@ -708,9 +710,9 @@ sudo test -s "$INSTALL_DIR/certs/server.crt" && sudo test -s "$INSTALL_DIR/certs
 
 # 通知に付ける画面へのリンク（PUBLIC_URL）。未設定のときだけ、IP アドレスとポートから設定する
 if [ "$HTTPS_ENABLED" -eq 1 ]; then
-  if [ "$HTTPS_PORT" = "443" ]; then AUTO_URL="https://${IPADD}"; else AUTO_URL="https://${IPADD}:${HTTPS_PORT}"; fi
+  if [ "$HTTPS_PORT" = "443" ]; then AUTO_URL="https://${URL_HOST}"; else AUTO_URL="https://${URL_HOST}:${HTTPS_PORT}"; fi
 else
-  if [ "$HTTP_PORT" = "80" ]; then AUTO_URL="http://${IPADD}"; else AUTO_URL="http://${IPADD}:${HTTP_PORT}"; fi
+  if [ "$HTTP_PORT" = "80" ]; then AUTO_URL="http://${URL_HOST}"; else AUTO_URL="http://${URL_HOST}:${HTTP_PORT}"; fi
 fi
 CUR_URL=$(sudo sed -n 's/^PUBLIC_URL=//p' "$INSTALL_DIR/.env" | tail -1)
 if [ -z "$CUR_URL" ]; then
@@ -1019,10 +1021,10 @@ if [ "$ASK" -eq 0 ] && [ -n "$SHOW_URL" ]; then
   # 更新では IP アドレスを聞かないので、.env の PUBLIC_URL（通知のリンク先）を表示する
   echo "${SHOW_URL%/}/"
 elif [ "$HTTPS_ENABLED" -eq 1 ]; then
-  if [ "$HTTPS_PORT" = "443" ]; then echo "https://${IPADD}/"; else echo "https://${IPADD}:${HTTPS_PORT}/"; fi
+  if [ "$HTTPS_PORT" = "443" ]; then echo "https://${URL_HOST}/"; else echo "https://${URL_HOST}:${HTTPS_PORT}/"; fi
   echo "（HTTP は HTTPS へ転送されます）"
 else
-  if [ "$HTTP_PORT" = "80" ]; then echo "http://${IPADD}/"; else echo "http://${IPADD}:${HTTP_PORT}/"; fi
+  if [ "$HTTP_PORT" = "80" ]; then echo "http://${URL_HOST}/"; else echo "http://${URL_HOST}:${HTTP_PORT}/"; fi
   echo "（HTTPS 化: bash $INSTALL_DIR/scripts/import_cert.sh で証明書を取り込む）"
 fi
 echo ""
@@ -1042,9 +1044,16 @@ echo "■ 設定ファイル（暗号化キーを含むため、サーバー外�
 echo "$INSTALL_DIR/.env"
 echo "$ENV_BACKUP_DIR/env-$TS"
 echo ""
-echo "■ バックアップ（毎日自動。保存先は .env の BACKUP_DIR、既定 /var/backups/netconfig-manager）"
+# 定期バックアップの状態に合わせて書く（無効・設定の誤りで登録しなかったときに「自動」と書かない）
+case "$BACKUP_TIMER" in
+  on)
+    if [ "$BACKUP_ON_CALENDAR" = "*-*-* 03:15:00" ]; then BK_WHEN="毎日 3:15 に自動"; else BK_WHEN="自動（BACKUP_ON_CALENDAR=$BACKUP_ON_CALENDAR）"; fi ;;
+  off) BK_WHEN="定期バックアップは無効（.env の BACKUP_ON_CALENDAR=off）。手で実行してください" ;;
+  *) BK_WHEN="⚠ 定期バックアップは登録していません（.env の BACKUP_ON_CALENDAR の形式が正しくありません）" ;;
+esac
+echo "■ バックアップ（${BK_WHEN}。保存先は .env の BACKUP_DIR、既定 /var/backups/netconfig-manager）"
 echo "今すぐ実行: sudo bash $INSTALL_DIR/scripts/backup.sh  / 一覧: sudo bash $INSTALL_DIR/scripts/backup.sh --list"
-echo "次回の実行: systemctl list-timers netconfig-backup.timer"
+[ "$BACKUP_TIMER" != "on" ] || echo "次回の実行: systemctl list-timers netconfig-backup.timer"
 echo "復元: sudo bash $INSTALL_DIR/scripts/restore.sh <バックアップファイル>"
 echo "サーバー外への保管: .env の BACKUP_COPY_DIR（NAS などをマウントした場所）・BACKUP_POST_COMMAND（docs/operations.md「バックアップと復元」）"
 echo "結果: 画面の「システム状態」（失敗したときは「システムの異常」の通知先へ送ります）"

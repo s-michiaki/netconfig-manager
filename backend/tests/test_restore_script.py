@@ -1000,3 +1000,94 @@ def test_empty_volume_location_is_skipped(ev):
     assert "場所が分かりません（スキップ）" in r.stdout
     assert not [c for c in ev.calls() if c.startswith(("chown", "VIOLATION"))]
     assert (ev.voldir("config_repo") / "old.txt").exists()
+
+
+# ------------------------------------------------------------------ #6: 追加の CA（certs-outbound/）
+CA_PEM = pair("ca")[0]   # 本物の証明書（openssl があれば、証明書として読めるものだけを戻すため）
+
+
+def test_outbound_ca_is_restored_to_new_server(ev):
+    """別のサーバーへ戻す: .env（all）の OUTBOUND_CA_FILE と一緒に CA のファイルも戻る（無いと backend などが起動しない）"""
+    ca = ev.install / "certs-outbound"
+    ca.mkdir()
+    (ca / "outbound-ca.pem").write_bytes(CA_PEM)
+    ev.env_file.write_text(ENV_A + "OUTBOUND_CA_FILE=outbound-ca.pem\n")
+    f = ev.backup()
+    # 戻す先: CA が無く、.env も別のもの
+    shutil.rmtree(ca)
+    ev.env_file.write_text(ENV_A.replace(KEY_A, KEY_B))
+    r = ev.restore(f, RESTORE_ENV="all")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (ca / "outbound-ca.pem").read_bytes() == CA_PEM
+    assert (ca / "outbound-ca.pem").stat().st_mode & 0o777 == 0o644 and ca.stat().st_mode & 0o777 == 0o755
+    assert "追加の CA を戻しました: certs-outbound/outbound-ca.pem" in r.stdout
+    assert "OUTBOUND_CA_FILE（outbound-ca.pem）のファイルが" not in r.stdout
+
+
+def test_outbound_ca_existing_file_is_not_overwritten(ev):
+    ca = ev.install / "certs-outbound"
+    ca.mkdir()
+    (ca / "outbound-ca.pem").write_bytes(CA_PEM)
+    f = ev.backup()
+    (ca / "outbound-ca.pem").write_bytes(CRT_X)  # バックアップのあとに差し替えたもの
+    r = ev.restore(f)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (ca / "outbound-ca.pem").read_bytes() == CRT_X
+    assert "内容が違うため上書きしません" in r.stdout and "戻すなら: sudo install -m 644 " in r.stdout
+    [kept] = list(ev.rootbackup.glob("certs-outbound-from-backup-*"))
+    assert (kept / "outbound-ca.pem").read_bytes() == CA_PEM and kept.stat().st_mode & 0o777 == 0o700
+    # 同じ内容なら何も言わない
+    (ca / "outbound-ca.pem").write_bytes(CA_PEM)
+    r = ev.restore(f)
+    assert r.returncode == 0 and "上書きしません" not in r.stdout and "追加の CA を戻しました" not in r.stdout
+
+
+def test_old_backup_without_ca_warns_when_ca_file_is_missing(ev):
+    """CA が入っていない古いバックアップ: 戻したあとの .env の OUTBOUND_CA_FILE のファイルが無ければ、変える前と起動の前に警告する"""
+    env = ENV_A.replace(KEY_A, KEY_B) + "OUTBOUND_CA_FILE=outbound-ca.pem\n"
+    f = make_archive(ev.tmp / "netconfig-backup-20990101-000000.tar.gz", base_members(env=env.encode()))
+    r = ev.restore(f, RESTORE_ENV="all")
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = r.stdout
+    assert out.count("OUTBOUND_CA_FILE（outbound-ca.pem）のファイルが certs-outbound/ にありません") == 2
+    assert out.index("ありません（復元のあとの .env の値）（バックアップにも入っていません）") < out.index("現在のデータ")
+    # ファイルがあれば言わない
+    (ev.install / "certs-outbound").mkdir()
+    (ev.install / "certs-outbound" / "outbound-ca.pem").write_bytes(CA_PEM)
+    ev.env_file.write_text(ENV_A)
+    r = ev.restore(f, RESTORE_ENV="all")
+    assert r.returncode == 0 and "ファイルが certs-outbound/ にありません" not in r.stdout
+
+
+def test_outbound_ca_archive_with_keys_links_or_odd_names_is_filtered(ev):
+    key = CA_PEM + b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
+    cao = inner_tar([reg("certs-outbound/ok.pem", CA_PEM), reg("certs-outbound/with-key.pem", key),
+                     reg("certs-outbound/sub/deep.pem", CA_PEM), reg("certs-outbound/.hidden.pem", CA_PEM),
+                     link("certs-outbound/link.pem", "ok.pem"), reg("certs-outbound/not-cert.pem", b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n")])
+    f = make_archive(ev.tmp / "netconfig-backup-20990101-000000.tar.gz", base_members(**{"certs-outbound.tar": cao}))
+    r = ev.restore(f)
+    assert r.returncode == 0, r.stdout + r.stderr
+    ca = ev.install / "certs-outbound"
+    expect = ["ok.pem"] if shutil.which("openssl") else ["not-cert.pem", "ok.pem"]
+    assert sorted(p.name for p in ca.iterdir()) == expect
+    assert "with-key.pem は秘密鍵を含むよう" in r.stdout and "想定外のものは戻しません" in r.stdout
+
+
+def test_outbound_ca_archive_with_absolute_path_stops_before_any_change(ev):
+    cao = inner_tar([reg("/etc/cron.d/x", b"x")])
+    f = make_archive(ev.tmp / "netconfig-backup-20990101-000000.tar.gz", base_members(**{"certs-outbound.tar": cao}))
+    r = ev.restore(f)
+    assert r.returncode == 1 and "certs-outbound.tar" in r.stdout and not ev.changed_anything()
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="openssl が必要")
+def test_outbound_ca_after_pkcs12_is_restored(ev):
+    """PKCS#12 を読ませた openssl が標準入力（find の一覧）を食って、名前順で後ろの CA が黙って抜けない"""
+    from test_backup_script import _p12
+    cao = inner_tar([reg("certs-outbound/p12.crt", _p12()), reg("certs-outbound/single.pem", CA_PEM),
+                     reg("certs-outbound/zz-last.pem", CA_PEM)])
+    f = make_archive(ev.tmp / "netconfig-backup-20990101-000000.tar.gz", base_members(**{"certs-outbound.tar": cao}))
+    r = ev.restore(f)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert sorted(p.name for p in (ev.install / "certs-outbound").iterdir()) == ["single.pem", "zz-last.pem"]
+    assert "p12.crt は証明書として読めない" in r.stdout

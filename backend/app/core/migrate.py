@@ -30,7 +30,7 @@ def _alembic_config() -> Config:
 
 
 async def _table_names() -> list[str]:
-    engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool)
+    engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool, hide_parameters=True)  # ログに値を出さない
     try:
         async with engine.connect() as conn:
             return await conn.run_sync(lambda sync_conn: inspect(sync_conn).get_table_names())

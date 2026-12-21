@@ -137,6 +137,8 @@ read -r -p "IP Address Please Enter [${IPADD}]: " Red_IPADD
 if [ -n "${Red_IPADD}" ]; then IPADD="${Red_IPADD}" ; fi
 # URL と .env（sed の置き換え）に入れるので、ホスト名・IPv4・IPv6 の文字だけを許す
 [[ "$IPADD" =~ ^[A-Za-z0-9.:-]+$ ]] || { echo "IP Address が不正です（英数字と . : - だけ）: $IPADD"; exit 1; }
+# URL に入れるときのホストの書き方（IPv6 のアドレスは [ ] で囲む。囲まないと :ポート と区別できず、URL が壊れる）
+if [[ "$IPADD" == *:* ]]; then URL_HOST="[$IPADD]"; else URL_HOST="$IPADD"; fi
 
 read -r -p "HTTPS_PORT Please Enter [${HTTPS_PORT}]: " Red_HTTPS_PORT
 if [ -n "${Red_HTTPS_PORT}" ]; then HTTPS_PORT="${Red_HTTPS_PORT}" ; fi
@@ -284,7 +286,7 @@ fi
 # 通知のリンク先（PUBLIC_URL）が未設定、または http のままなら HTTPS の URL にする
 PUBLIC_URL_CHANGED=0
 if sudo test -f "$INSTALL_DIR/.env"; then
-  if [ "$HTTPS_PORT" = "443" ]; then NEW_URL="https://${IPADD}"; else NEW_URL="https://${IPADD}:${HTTPS_PORT}"; fi
+  if [ "$HTTPS_PORT" = "443" ]; then NEW_URL="https://${URL_HOST}"; else NEW_URL="https://${URL_HOST}:${HTTPS_PORT}"; fi
   if [ -z "$CUR_URL" ] || [[ "$CUR_URL" == http://* ]]; then
     if sudo grep -q '^PUBLIC_URL=' "$INSTALL_DIR/.env"; then
       sudo sed -i "s|^PUBLIC_URL=.*|PUBLIC_URL=${NEW_URL}|" "$INSTALL_DIR/.env"
@@ -345,8 +347,8 @@ fi
 # 起動確認
 # =========================
 echo "[INFO] Waiting for HTTPS to become ready..."
-if [ "$HTTPS_PORT" = "443" ]; then BASE="https://${IPADD}"; else BASE="https://${IPADD}:${HTTPS_PORT}"; fi
-if [ "$HTTP_PORT" = "80" ]; then HTTP_BASE="http://${IPADD}"; else HTTP_BASE="http://${IPADD}:${HTTP_PORT}"; fi
+if [ "$HTTPS_PORT" = "443" ]; then BASE="https://${URL_HOST}"; else BASE="https://${URL_HOST}:${HTTPS_PORT}"; fi
+if [ "$HTTP_PORT" = "80" ]; then HTTP_BASE="http://${URL_HOST}"; else HTTP_BASE="http://${URL_HOST}:${HTTP_PORT}"; fi
 CURL_TRUST=()
 [ "$HAS_CA" -eq 1 ] && CURL_TRUST=(--cacert "$WORK/ca.crt")
 READY=0
@@ -366,7 +368,7 @@ fi
 
 VERIFIED=0
 # サーバー自身への確認なので、プロキシ（ncm_proxy_apply が export したもの）を通さない
-if curl --noproxy '*' -fsS -m 5 "${CURL_TRUST[@]}" "${BASE}/api/health" 2>/dev/null | grep -q '"ok"'; then VERIFIED=1; fi
+if curl --noproxy '*' -g -fsS -m 5 "${CURL_TRUST[@]}" "${BASE}/api/health" 2>/dev/null | grep -q '"ok"'; then VERIFIED=1; fi
 
 # =========================
 # 完了

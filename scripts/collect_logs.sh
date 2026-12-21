@@ -10,7 +10,7 @@
 #   bash scripts/collect_logs.sh --days 7       # さかのぼる日数を変える
 #   bash scripts/collect_logs.sh --lines 20000  # コンテナごとの行数の上限を変える
 #   bash scripts/collect_logs.sh --full         # 行数の上限なし（期間の指定は有効。大きくなることがある）
-#   bash scripts/collect_logs.sh --out /tmp     # 保存先を変える（既定: /var/tmp/netconfig-logs）
+#   bash scripts/collect_logs.sh --out /root/netconfig-logs  # 保存先を変える（既定: /var/tmp/netconfig-logs。自分か root だけが書ける場所）
 #   bash scripts/collect_logs.sh --keep 5       # 保存先に残す数（既定 5。古いものから消す）
 #
 # 集めるもの:
@@ -49,7 +49,8 @@ CMD_TIMEOUT=30          # 1 つのコマンドの制限時間（秒）。応答�
 WARN_MB=50              # これを超えたら、絞り込みを案内する
 
 usage() { sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
-need_number() { [[ "${2:-}" =~ ^[0-9]+$ ]] || { echo "$1 には数（整数）を指定してください"; exit 1; }; }
+# 7 桁まで（大きすぎる数は $(( )) であふれて負の数になるため）
+need_number() { [[ "${2:-}" =~ ^[0-9]{1,7}$ ]] || { echo "$1 には数（7 桁までの整数）を指定してください"; exit 1; }; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --days)  need_number "$1" "${2:-}"; DAYS="$2"; shift 2 ;;
@@ -61,8 +62,106 @@ while [ $# -gt 0 ]; do
     *) echo "不明なオプションです: $1（--help で使い方を表示）"; exit 1 ;;
   esac
 done
+# 0 で始まる数（08 など）を 8 進数として読まないよう、10 進数に直す
+DAYS=$((10#$DAYS)); LINES=$((10#$LINES)); KEEP=$((10#$KEEP))
 [ "$DAYS" -ge 1 ] || DAYS=1
 HOURS=$((DAYS * 24))   # podman logs --since は「時間」で指定する（日の単位は使えない）
+
+# 保存先のフォルダーを確かめる（root で書き込み・古いものの削除をするため、ほかの人が手を入れられる場所には書かない）
+#   - 書き方をそろえる: 相対パスは今のフォルダーからの絶対パスにし、末尾の / と /. を取り除く（「x/」と書くと test -L が
+#     リンクをたどってしまい、リンクの確認をすり抜けるため）。途中に . や .. を含むパスは使わない
+#   - 無ければ 700 で作る（sudo で動くなら root の持ち物の 711）。mkdir -p は既にあるものの権限を変えない
+#     （install -d は既にあるパスの権限を、リンクをたどって変えるため使わない）
+#   - 最後の部分がリンクなら止める。作ったあと realpath -e で実際の場所に直し、以降はその場所を使う
+#   - 保存先そのもの: 所有者が自分か root で、グループ・ほかの人が書けないこと。違えば止める（先回りして作られたフォルダーに書かない）
+#   - 上の階層（/ まで）: どれも所有者が自分か root で、グループ・ほかの人が書けないか、sticky ビットつき（/tmp の形）であること
+#     （ほかの人が書き換えられる階層があると、確かめたあとで途中をすり替えられるため）。違えば止める
+#   - /tmp のような「誰でも書けて sticky ビットつき」の場所そのものを指定されたら、その下の netconfig-logs/ を使う
+#     （--out /tmp の以前の使い方のまま動くように。そのフォルダーにも同じ確かめをする）
+#   引数: 何回目か（内部用）。決まった場所は OUT_DIR に入れる。だめなら理由を出して終了する
+out_dir_stop() {
+  echo "❌ 保存先 $OUT_DIR は使えません: $1"
+  [ -z "${2:-}" ] || echo "   $2"
+  echo "   自分（または root）だけが書けるフォルダーを --out で指定してください（例: --out /root/netconfig-logs。既定は /var/tmp/netconfig-logs）"
+  exit 1
+}
+# 所有者と権限を DS_UID・DS_MODE（8 進数）に入れる。読めなければ止める（$( ) の中で止めても終わらないため、変数で返す）
+dir_stat() {
+  local st
+  st=$($SUDO stat -c '%u %a' -- "$1" 2>/dev/null) || out_dir_stop "状態を読めません: $1"
+  [[ "$st" =~ ^([0-9]+)\ ([0-7]+)$ ]] || out_dir_stop "状態を読めません: $1"
+  DS_UID="${BASH_REMATCH[1]}"; DS_MODE="${BASH_REMATCH[2]}"
+}
+# 上の階層の確認（引数: 実際の場所。その場所自身は含めず、上から / まで）。どれも所有者が自分か root で、グループ・ほかの人が
+# 書けないか、sticky ビットつきであること（ほかの人が書き換えられる階層があると、確かめたあとで途中をすり替えられるため）
+check_parents() {
+  local p="$1" uid mode
+  while [ "$p" != / ]; do
+    p=$(dirname -- "$p")
+    dir_stat "$p"; uid="$DS_UID"; mode="$DS_MODE"
+    if [ "$uid" != 0 ] && [ "$uid" != "$(id -u)" ]; then
+      out_dir_stop "上の階層 $p の所有者が自分でも root でもありません（uid $uid。確かめたあとで途中をすり替えられるため）。" \
+        "sudo で実行しているなら、sudo を付けずに実行するか、root の場所（例 --out /root/netconfig-logs）を指定してください"
+    fi
+    if [ $(( 8#$mode & 8#022 )) -ne 0 ] && [ $(( 8#$mode & 8#1000 )) -eq 0 ]; then
+      out_dir_stop "上の階層 $p をほかの人が書き換えられます（権限 $mode。確かめたあとで途中をすり替えられるため）"
+    fi
+  done
+}
+check_out_dir() {
+  local uid mode real p asked
+  case "$OUT_DIR" in /*) ;; *) OUT_DIR="$PWD/$OUT_DIR" ;; esac
+  while :; do
+    case "$OUT_DIR" in
+      /) break ;;
+      */) OUT_DIR="${OUT_DIR%/}" ;;
+      */.) OUT_DIR="${OUT_DIR%/.}" ;;
+      *) break ;;
+    esac
+  done
+  case "$OUT_DIR/" in */./*|*/../*) out_dir_stop "途中に . や .. を含むパスは使えません" ;; esac
+  [ "$OUT_DIR" != / ] || out_dir_stop "/ そのものには置けません"
+  if $SUDO test -L "$OUT_DIR"; then out_dir_stop "シンボリックリンクです"; fi
+  if ! $SUDO test -e "$OUT_DIR"; then
+    # 作る前に、既にある上の階層を確かめる（止まったときに空のフォルダーを残さないように）
+    p="$OUT_DIR"
+    while [ "$p" != / ] && ! $SUDO test -e "$p"; do p=$(dirname -- "$p"); done
+    if [ "$p" != / ]; then
+      real=$($SUDO realpath -e -- "$p" 2>/dev/null) && [ -n "$real" ] || out_dir_stop "実際の場所を確かめられません: $p"
+      check_parents "$real/x"   # $real 自身とその上
+    fi
+    # sudo で動くときは 711（root の持ち物。実行した人は、自分の持ち物にしたファイルを名前で取り出せるが、一覧は見えない）
+    local newmode=700
+    [ -z "$SUDO" ] || newmode=711
+    $SUDO mkdir -p -m "$newmode" -- "$OUT_DIR" 2>/dev/null || out_dir_stop "フォルダーを作れません"
+  fi
+  # 作った直後に差し替えられていないかも含めて、ここで確かめる
+  if $SUDO test -L "$OUT_DIR"; then out_dir_stop "シンボリックリンクです"; fi
+  $SUDO test -d "$OUT_DIR" || out_dir_stop "フォルダーではありません"
+  real=$($SUDO realpath -e -- "$OUT_DIR" 2>/dev/null) && [ -n "$real" ] || out_dir_stop "実際の場所を確かめられません"
+  asked="$OUT_DIR"
+  OUT_DIR="$real"
+  # 途中にリンクがあれば、実際の場所に置く（その場所も下で確かめる）。どこに置くかを知らせる
+  [ "$OUT_DIR" = "$asked" ] || log "実際の保存先: $OUT_DIR（指定: $asked）"
+  dir_stat "$OUT_DIR"; uid="$DS_UID"; mode="$DS_MODE"
+  if [ $(( 8#$mode & 8#022 )) -ne 0 ]; then
+    # 誰でも書けて sticky ビットつき（/tmp・/var/tmp の形）: その下に自分だけのフォルダーを使う（1 回だけ）
+    if [ "${1:-0}" -eq 0 ] && [ $(( 8#$mode & 8#1002 )) -eq $(( 8#1002 )) ]; then
+      OUT_DIR="${OUT_DIR%/}/netconfig-logs"
+      log "指定の保存先は誰でも書ける場所のため、その下の $OUT_DIR に保存します"
+      check_out_dir 1
+      return
+    fi
+    out_dir_stop "ほかの人が書き込めます（権限 $mode）"
+  fi
+  if [ "$uid" != 0 ] && [ "$uid" != "$(id -u)" ]; then
+    out_dir_stop "所有者が自分でも root でもありません（uid $uid）"
+  fi
+  # 上の階層（実際の場所なので、途中にリンクは無い）。作ったあとにもう一度確かめる
+  check_parents "$OUT_DIR"
+  $SUDO test -w "$OUT_DIR" || out_dir_stop "書き込めません"
+  return 0
+}
 
 STAMP=$(date +%Y%m%d-%H%M%S)
 NAME="netconfig-logs-$STAMP"
@@ -73,6 +172,7 @@ mkdir -p "$ROOT/containers" "$ROOT/system" "$ROOT/app"
 ERRORS="$ROOT/collect-errors.txt"   # 集められなかったものの記録
 
 log() { echo "$(date '+%T') $*"; }
+check_out_dir   # 集め始める前に確かめる（長い収集のあとで止まらないように）
 
 # 秘密らしい文字列を伏せる（Webhook の URL、URL に埋め込んだパスワード、トークン、鍵）
 #   規則は 2 つのロケールで 2 回通す: (1) 今のロケール（以前と同じ） (2) LC_ALL=C（UTF-8 として正しくないバイトを
@@ -532,11 +632,9 @@ REDACT_FAILS=$(grep -c "伏せ字の処理に失敗" "$ERRORS" || true)
   (cd "$ROOT" && find . -type f -printf '%8s バイト  %P\n' | sort -k3)
 } >> "$ROOT/summary.txt"
 
-$SUDO mkdir -p "$OUT_DIR" 2>/dev/null
-if ! $SUDO test -w "$OUT_DIR"; then
-  OUT_DIR="${TMPDIR:-/tmp}"
-  log "保存先に書き込めないため、$OUT_DIR に保存します"
-fi
+# 収集のあいだに差し替えられていないか、置く直前にもう一度確かめる（書き込めない場所の代わりに /tmp へ置く、はしない。
+# 誰でも書ける場所に root で書くことになるため）
+check_out_dir 1
 OUT="$OUT_DIR/$NAME.tar.gz"
 RAW_KB=$(du -sk "$ROOT" | cut -f1)
 # テキストなので gzip でよく縮む（最高の圧縮率を使う）。まず自分だけが読める作業用のディレクトリ（mktemp -d の 700）に
@@ -550,13 +648,18 @@ if ! $SUDO install -m 600 "$PACK" "$OUT"; then
   echo "❌ ファイルを作れませんでした: $OUT"
   exit 1
 fi
-[ -n "$SUDO" ] && $SUDO chown "$(id -u):$(id -g)" "$OUT" 2>/dev/null   # 実行した人が持ち出せるように
+# 実行した人が持ち出せるように。-h: リンクをたどらない（保存先は確かめてあるが、念のため）
+[ -n "$SUDO" ] && $SUDO chown -h "$(id -u):$(id -g)" -- "$OUT" 2>/dev/null
 SIZE_KB=$($SUDO du -k "$OUT" | cut -f1)
 
 # 古いものを消す（保存先にたまり続けないように）
+#   消すのは、このスクリプトが作る名前の形（netconfig-logs-YYYYmmdd-HHMMSS.tar.gz）の普通のファイルだけ（-type f。リンクはたどらず、
+#   消しもしない）。名前は NUL で区切って渡す（改行を含む名前のファイルを置かれても、別のファイルを消さない）
 if [ "$KEEP" -gt 0 ]; then
-  $SUDO find "$OUT_DIR" -maxdepth 1 -name 'netconfig-logs-*.tar.gz' -printf '%T@ %p\n' 2>/dev/null \
-    | sort -rn | tail -n +"$((KEEP + 1))" | cut -d' ' -f2- | while read -r old; do $SUDO rm -f "$old"; done
+  D='[0-9]'
+  # shellcheck disable=SC2086  # SUDO が空なら付けない
+  $SUDO find "$OUT_DIR" -mindepth 1 -maxdepth 1 -type f -name "netconfig-logs-$D$D$D$D$D$D$D$D-$D$D$D$D$D$D.tar.gz" -printf '%T@ %p\0' 2>/dev/null \
+    | sort -z -rn | tail -z -n +"$((KEEP + 1))" | cut -z -d' ' -f2- | xargs -0 -r $SUDO rm -f --
 fi
 
 fmt_kb() { awk -v k="$1" 'BEGIN { if (k >= 1024) printf "%.1f MB", k / 1024; else printf "%d KB", k }'; }
@@ -575,6 +678,6 @@ if [ "$SIZE_KB" -gt $((WARN_MB * 1024)) ]; then
   echo "   ※ ${WARN_MB} MB を超えています。--days や --lines を小さくすると減らせます"
 fi
 echo
-echo "   中身を見る   : tar -xzf $OUT -C /tmp && less /tmp/$NAME/summary.txt"
+echo "   中身を見る   : d=\$(mktemp -d) && tar -xzf $OUT -C \"\$d\" && less \"\$d/$NAME/summary.txt\""
 echo "   まず見る場所 : summary.txt（概要と集められなかったもの）→ containers/*.state.txt（止まった理由）→ containers/*.log"
 echo "   ※ 機器名・IP アドレス・ユーザー名が含まれます。秘密の値は伏せていますが、外部へ渡す前に中身を確かめてください"

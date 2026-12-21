@@ -197,3 +197,58 @@ def test_csv_export(ctx):
     a = c.get("/api/audit/logs", params={"action": "activity.export"}, headers=admin).json()["items"][0]
     assert json.loads(a["detail"])["rows"] == 1
     assert c.get("/api/activity/logs/export").status_code == 401
+
+
+def test_since_until_with_timezone_and_offset_limit(ctx):
+    """since / until のタイムゾーン付きの入力は UTC に直して比べる（タイムゾーンなしは UTC）。offset には上限がある"""
+    from datetime import UTC, timezone
+
+    from app.models.activity import ActivityLog
+
+    c, admin = ctx["c"], ctx["admin"]
+    tag = uuid.uuid4().hex[:8]
+    at = utcnow().replace(microsecond=0) - timedelta(hours=3)
+
+    async def add():
+        async with AsyncSessionLocal() as db:
+            db.add(ActivityLog(at=at, category="system", event="system.test", level="info", message=f"tz-{tag}"))
+            await db.commit()
+    asyncio.run(add())
+    local = at.replace(tzinfo=UTC).astimezone(timezone(timedelta(hours=9)))
+    minute = timedelta(minutes=1)
+
+    def count(since, until):
+        return len(logs(c, admin, q=f"tz-{tag}", since=since.isoformat(), until=until.isoformat()))
+
+    assert count(local - minute, local + minute) == 1  # +09:00 の入力（以前は 9 時間ずれて 0 件）
+    assert count(local + minute, local + 2 * minute) == 0
+    assert count(at - minute, at + minute) == 1  # タイムゾーンなしは UTC
+    csv = c.get("/api/activity/logs/export", params={"q": f"tz-{tag}", "since": (local - minute).isoformat()},
+                headers=admin)
+    assert csv.status_code == 200 and f"tz-{tag}" in csv.text
+    assert c.get("/api/activity/logs", params={"offset": 100_000}, headers=admin).status_code == 200
+    assert c.get("/api/activity/logs", params={"offset": 100_001}, headers=admin).status_code == 422
+
+
+def test_db_errors_do_not_include_parameters():
+    """DB のエラーの文（ログ・トレースバックに出る）に、SQL のパラメーター（違反の行など）を入れない（hide_parameters）"""
+    from sqlalchemy.exc import IntegrityError
+
+    from app.models.activity import ActivityLog
+
+    secret = "2行目: enable secret 5 $1$ExamplePass123"
+    log_id = str(uuid.uuid4())
+
+    async def run():
+        async with AsyncSessionLocal() as db:
+            db.add(ActivityLog(id=log_id, category="system", event="system.test", message="x", detail=secret))
+            await db.commit()
+        async with AsyncSessionLocal() as db:
+            db.add(ActivityLog(id=log_id, category="system", event="system.test", message="x", detail=secret))
+            try:
+                await db.commit()
+            except IntegrityError as e:
+                return str(e)
+        return None
+    text = asyncio.run(run())
+    assert text is not None and "ExamplePass123" not in text and "hidden due to hide_parameters" in text

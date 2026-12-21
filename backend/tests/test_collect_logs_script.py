@@ -893,3 +893,281 @@ def test_save_ok_rc_applies_only_to_that_save(env):
     errors = bundle(tmp_path)["collect-errors.txt"]
     assert "memory.txt: 「free -m」が終了コード 3" in errors
     assert "systemd-netconfig-backup.service.txt" not in errors
+
+
+# ---- 保存先と古いものの削除（セキュリティチェック #4）
+def test_rotation_never_removes_files_outside_by_newline_names(env):
+    """名前に改行を含むファイルを保存先に置かれても、実行時のフォルダーのファイル（.env）を消さない。
+    以前は find の出力を改行で区切って rm -f していたため、「netconfig-logs-x<改行>.env<改行>.tar.gz」で
+    実行時のフォルダーの .env が消えた"""
+    tmp_path, e = env
+    out = tmp_path / "out"
+    out.mkdir(mode=0o700)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    (cwd / ".env").write_text("keep")
+    (cwd / ".tar.gz").write_text("keep")
+    evil = out / "netconfig-logs-x\n.env\n.tar.gz"
+    evil.write_text("x")
+    os.utime(evil, (1_600_000_000, 1_600_000_000))
+    olds = []
+    for i in range(3):
+        p = out / f"netconfig-logs-20260101-00000{i}.tar.gz"
+        p.write_bytes(b"x")
+        os.utime(p, (1_700_000_000 + i, 1_700_000_000 + i))
+        olds.append(p)
+    # 形の違う名前・リンクは消さない
+    other = out / "netconfig-logs-memo.tar.gz"
+    other.write_text("x")
+    os.utime(other, (1_500_000_000, 1_500_000_000))
+    link = out / "netconfig-logs-20200101-000000.tar.gz"
+    link.symlink_to(cwd / ".env")
+    r = subprocess.run(["bash", str(SCRIPT), "--keep", "1"], env=e, cwd=cwd, capture_output=True, text=True, timeout=180)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (cwd / ".env").read_text() == "keep" and (cwd / ".tar.gz").exists()
+    assert evil.exists() and other.exists() and link.is_symlink()
+    assert not any(p.exists() for p in olds)  # 正規の名前の古いものは消える
+    assert len(list(out.glob("netconfig-logs-2*.tar.gz"))) == 2  # いま作ったもの＋リンク（消さない）
+
+
+def test_out_dir_writable_by_others_is_refused(env):
+    tmp_path, e = env
+    out = tmp_path / "shared"
+    out.mkdir()
+    out.chmod(0o777)  # sticky ビットなし: 止める
+    r = run(e, "--out", str(out))
+    assert r.returncode == 1 and "ほかの人が書き込めます" in r.stdout
+    assert not list(out.glob("**/netconfig-logs-*.tar.gz"))
+    out.chmod(0o775)  # グループが書ける: 止める
+    r = run(e, "--out", str(out))
+    assert r.returncode == 1 and "ほかの人が書き込めます" in r.stdout
+
+
+def test_out_dir_symlink_is_refused(env):
+    tmp_path, e = env
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    r = run(e, "--out", str(link))
+    assert r.returncode == 1 and "シンボリックリンク" in r.stdout
+    assert not list(real.iterdir())
+    # 既定の場所に、先回りしてリンクを置かれた場合も同じ
+    r = run(e, COLLECT_OUT_DIR=str(link))
+    assert r.returncode == 1 and "シンボリックリンク" in r.stdout
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="ほかの利用者の持ち物のフォルダーを作るには root が要る")
+def test_out_dir_owned_by_someone_else_is_refused(env):
+    tmp_path, e = env
+    out = tmp_path / "planted"
+    out.mkdir(mode=0o755)
+    os.chown(out, 65534, 65534)
+    r = run(e, "--out", str(out))
+    assert r.returncode == 1 and "所有者" in r.stdout and not list(out.iterdir())
+
+
+def test_world_writable_sticky_out_dir_uses_own_subdir(env):
+    """--out /tmp の形（誰でも書けて sticky ビットつき）: その下に自分だけのフォルダーを作って置く。
+    そのフォルダーを先回りして作られていれば（ほかの人が書ける・リンク）止める"""
+    tmp_path, e = env
+    tmpdir = tmp_path / "pubtmp"
+    tmpdir.mkdir()
+    tmpdir.chmod(0o1777)
+    r = run(e, "--out", str(tmpdir))
+    assert r.returncode == 0, r.stdout + r.stderr
+    sub = tmpdir / "netconfig-logs"
+    assert sub.is_dir() and not sub.is_symlink() and sub.stat().st_mode & 0o777 == 0o700
+    [f] = list(sub.glob("netconfig-logs-*.tar.gz"))
+    assert f.stat().st_mode & 0o777 == 0o600 and str(f) in r.stdout
+    assert not list(tmpdir.glob("netconfig-logs-*.tar.gz"))
+    # 先回りして作られたフォルダー（誰でも書ける）
+    shutil.rmtree(sub)
+    sub.mkdir()
+    sub.chmod(0o777)
+    r = run(e, "--out", str(tmpdir))
+    assert r.returncode == 1 and "ほかの人が書き込めます" in r.stdout and not list(sub.iterdir())
+    # 先回りして置かれたリンク
+    sub.rmdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    sub.symlink_to(elsewhere)
+    r = run(e, "--out", str(tmpdir))
+    assert r.returncode == 1 and "シンボリックリンク" in r.stdout and not list(elsewhere.iterdir())
+
+
+def test_new_out_dir_is_private(env):
+    tmp_path, e = env
+    r = run(e)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (tmp_path / "out").stat().st_mode & 0o777 == 0o700
+    # 中身を見る手順は、決まった名前で /tmp に展開しない
+    assert "mktemp -d" in r.stdout and "-C /tmp" not in r.stdout
+
+
+def test_rotation_and_chown_do_not_follow_links_in_script():
+    """古いものの削除は NUL 区切り・正規の名前の普通のファイルだけ、chown は -h（ソースの形で確かめる）"""
+    src = SCRIPT.read_text()
+    assert "while read -r old" not in src
+    assert "-type f" in src and "-printf '%T@ %p\\0'" in src and "xargs -0 -r" in src
+    assert 'chown -h "$(id -u):$(id -g)" -- "$OUT"' in src
+    assert 'OUT_DIR="${TMPDIR:-/tmp}"' not in src  # 書き込めないときに /tmp へ置く、はしない
+
+
+# ---- 保存先の書き方・上の階層・所有者（レビューの指摘）
+def _old_files(d: Path, n: int, base=1_700_000_000):
+    out = []
+    for i in range(n):
+        p = d / f"netconfig-logs-20260101-0000{i:02d}.tar.gz"
+        p.write_bytes(b"x")
+        os.utime(p, (base + i, base + i))
+        out.append(p)
+    return out
+
+
+@pytest.mark.parametrize("suffix", ["/", "//", "/.", "/./"])
+def test_trailing_slash_does_not_bypass_link_check(env, suffix):
+    """sticky のフォルダーの下に置かれたリンクを「…/netconfig-logs/」の形で指定しても、リンク先に書かず、消さない"""
+    tmp_path, e = env
+    pub = tmp_path / "pub"
+    pub.mkdir()
+    pub.chmod(0o1777)
+    target = tmp_path / "rootonly"
+    target.mkdir(mode=0o700)
+    [old] = _old_files(target, 1)
+    (pub / "netconfig-logs").symlink_to(target)
+    r = run(e, "--out", str(pub / "netconfig-logs") + suffix, "--keep", "1")
+    assert r.returncode == 1 and "シンボリックリンク" in r.stdout, r.stdout + r.stderr
+    assert old.exists() and [p.name for p in target.iterdir()] == [old.name]
+    # sticky の場所そのもの（--out pub/）でも、下のリンクで止まる
+    r = run(e, "--out", str(pub) + "/", "--keep", "1")
+    assert r.returncode == 1 and "シンボリックリンク" in r.stdout and old.exists()
+
+
+def test_dot_dot_in_path_is_refused(env):
+    tmp_path, e = env
+    (tmp_path / "a").mkdir()
+    r = run(e, "--out", str(tmp_path / "a" / ".." / "out"))
+    assert r.returncode == 1 and ". や .. を含む" in r.stdout
+
+
+def test_parent_writable_by_others_is_refused_unless_sticky(env):
+    tmp_path, e = env
+    mid = tmp_path / "mid"
+    mid.mkdir()
+    mid.chmod(0o777)  # sticky なし: 確かめたあとで out をすり替えられる
+    r = run(e, "--out", str(mid / "out"))
+    assert r.returncode == 1 and f"上の階層 {mid} をほかの人が書き換えられます" in r.stdout, r.stdout
+    mid.chmod(0o1777)  # sticky つき（/tmp の形）: 自分の持ち物の out は通る
+    r = run(e, "--out", str(mid / "out"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert list((mid / "out").glob("netconfig-logs-*.tar.gz"))
+
+
+def test_relative_out_dir_works(env):
+    tmp_path, e = env
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    r = subprocess.run(["bash", str(SCRIPT), "--out", "rel/logs/"], env=e, cwd=cwd, capture_output=True, text=True, timeout=180)
+    assert r.returncode == 0, r.stdout + r.stderr
+    [f] = list((cwd / "rel" / "logs").glob("netconfig-logs-*.tar.gz"))
+    assert str(f) in r.stdout  # 実際の場所（絶対パス）で表示する
+
+
+def _fake_stat(tmp_path, path: Path, owner: int):
+    """指定のフォルダーだけ、所有者を owner と答える偽の stat（root でなくても、他人の持ち物の場合を試せる）"""
+    stubs = tmp_path / "stubs"
+    stubs.mkdir(exist_ok=True)
+    real = shutil.which("stat")
+    (stubs / "stat").write_text(f'#!/bin/bash\nif [ "${{@: -1}}" = "{path}" ]; then echo "{owner} 755"; exit 0; fi\nexec {real} "$@"\n')
+    (stubs / "stat").chmod(0o755)
+    return stubs
+
+
+def test_out_dir_owned_by_someone_else_is_refused_with_fake_stat(env):
+    tmp_path, e = env
+    out = tmp_path / "planted"
+    out.mkdir(mode=0o755)
+    stubs = _fake_stat(tmp_path, out, 54321)
+    r = run(e, "--out", str(out), PATH=f"{stubs}:{os.environ['PATH']}")
+    assert r.returncode == 1 and "所有者が自分でも root でもありません（uid 54321）" in r.stdout and not list(out.iterdir())
+
+
+def test_parent_owned_by_someone_else_is_refused_with_fake_stat(env):
+    tmp_path, e = env
+    parent = tmp_path / "theirs"
+    parent.mkdir(mode=0o755)
+    stubs = _fake_stat(tmp_path, parent, 54321)
+    r = run(e, "--out", str(parent / "out"), PATH=f"{stubs}:{os.environ['PATH']}")
+    assert r.returncode == 1 and f"上の階層 {parent} の所有者" in r.stdout
+
+
+def test_sudo_flow_creates_711_and_chowns_without_following_links(env):
+    """sudo で動くとき（偽の sudo）: 保存先は 711 で作り、できたファイルは chown -h で実行した人に渡す"""
+    tmp_path, e = env
+    stubs = tmp_path / "sudostub"
+    stubs.mkdir()
+    (stubs / "sudo").write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$FAKE_SUDO_LOG"\nexec "$@"\n')
+    (stubs / "sudo").chmod(0o755)
+    log = tmp_path / "sudo.log"
+    r = run(e, SUDO="sudo", FAKE_SUDO_LOG=str(log), PATH=f"{stubs}:{os.environ['PATH']}")
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = tmp_path / "out"
+    assert out.stat().st_mode & 0o777 == 0o711
+    calls = log.read_text().splitlines()
+    assert f"mkdir -p -m 711 -- {out}" in calls
+    [f] = list(out.glob("netconfig-logs-*.tar.gz"))
+    assert f"chown -h {os.getuid()}:{os.getgid()} -- {f}" in calls
+
+
+def test_numbers_with_leading_zero_are_decimal(env):
+    """--keep 08・--days 08 は 8 進数として読まない（以前は削除が飛び、終了コードは 0 だった）"""
+    tmp_path, e = env
+    out = tmp_path / "out"
+    out.mkdir(mode=0o700)
+    _old_files(out, 10)
+    r = run(e, "--keep", "08", "--days", "08", "--lines", "010")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "--since 192h --tail 10 bect" in (tmp_path / "calls.log").read_text()
+    assert len(list(out.glob("netconfig-logs-*.tar.gz"))) == 8
+
+
+def test_refused_parent_leaves_no_new_folder(env):
+    """上の階層で止まるときは、作る前に止まる（空のフォルダーを残さない）"""
+    tmp_path, e = env
+    mid = tmp_path / "mid"
+    mid.mkdir()
+    mid.chmod(0o777)
+    r = run(e, "--out", str(mid / "a" / "b"))
+    assert r.returncode == 1 and "上の階層" in r.stdout
+    assert not (mid / "a").exists()
+
+
+def test_parent_owned_by_someone_else_suggests_what_to_do(env):
+    tmp_path, e = env
+    parent = tmp_path / "home-user"
+    parent.mkdir(mode=0o755)
+    stubs = _fake_stat(tmp_path, parent, 54321)
+    r = run(e, "--out", str(parent / "logs"), PATH=f"{stubs}:{os.environ['PATH']}")
+    assert r.returncode == 1 and "sudo を付けずに実行するか、root の場所（例 --out /root/netconfig-logs）" in r.stdout
+    assert not (parent / "logs").exists()
+
+
+def test_link_in_the_middle_uses_real_place_and_says_so(env):
+    tmp_path, e = env
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    (tmp_path / "via").symlink_to(real)
+    r = run(e, "--out", str(tmp_path / "via" / "logs"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"実際の保存先: {real / 'logs'}" in r.stdout
+    [f] = list((real / "logs").glob("netconfig-logs-*.tar.gz"))
+    assert f"ファイル : {f}" in r.stdout
+
+
+@pytest.mark.parametrize("opt", ["--keep", "--days", "--lines"])
+def test_too_large_numbers_are_refused(env, opt):
+    _, e = env
+    r = run(e, opt, "9" * 20)
+    assert r.returncode == 1 and "7 桁までの整数" in r.stdout
+    assert run(e, opt, "1234567").returncode == 0  # 7 桁は通る

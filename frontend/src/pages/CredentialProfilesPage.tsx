@@ -273,7 +273,7 @@ export default function CredentialProfilesPage() {
   const takeOver = async (p: CredentialProfile) => {
     const who = p.owner_name ? `現在の所有者は ${p.owner_name} です。` : "現在、所有者がいません。";
     if (!confirm(`認証情報プロファイル「${p.name}」の所有者を自分に変えますか？\n\n${who}`
-      + "\nこの操作は監査ログに残り、前の所有者へ通知されます。所有者が不在で編集できないときに使ってください。")) return;
+      + "\nこの操作は監査ログに残り、前の所有者へ通知されます。所有者が不在で編集できないときに使ってください（所有者がいても引き継げます）。")) return;
     setError("");
     try {
       await api.post(`/credential-profiles/${p.id}/takeover`);
@@ -375,7 +375,7 @@ export default function CredentialProfilesPage() {
                           {p.can_use ? "使用のみ" : "操作できません"}
                         </span>
                         <button className="btn" style={{ padding: "2px 8px", fontSize: 11 }} onClick={() => takeOver(p)}
-                          title="所有者が不在で編集できないときに、所有者を自分に変えます（監査ログに残り、前の所有者へ通知されます）">
+                          title="所有者が不在で編集できないときに、所有者を自分に変えます（所有者がいても引き継げます。監査ログに残り、前の所有者へ通知されます）">
                           引き継ぐ
                         </button>
                       </div>

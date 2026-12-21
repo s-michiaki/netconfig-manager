@@ -84,6 +84,7 @@ class Evaluation:
 class ExceptionSpec:
     reason: str
     ignore_pattern: str | None = None  # None なら機器単位の除外
+    id: str | None = None  # ログに出す例外の ID（パターンはパスワードを含みうるのでログに出さない）
 
 
 class RegexTimeout(Exception):
@@ -291,8 +292,11 @@ def evaluate_with_exceptions(spec: RuleSpec, config_text: str, exceptions: list[
                 # 一時的に確かめられない除外を飛ばすと、違反に変わって偽の通知になるため、その回はエラーにする
                 return Evaluation("error", [UNAVAILABLE_DETAIL])
             except (regex.error, PatternTooHeavy) as err:
-                # 登録時に検証しているので通常は起きない（その除外は使わない＝検査は厳しい側になる）
-                logger.warning("読み込めない除外の正規表現を飛ばしました（%s）: %s", err, e.ignore_pattern[:80])
+                # 登録時に検証しているので通常は起きない（その除外は使わない＝検査は厳しい側になる）。
+                # パターン・エラーの文（パターンの一部を含みうる）は出さない。違反の行から作った古い例外には
+                # パスワードが入りうるうえ、ログは collect_logs.sh で第三者に渡るため。例外の ID と種類だけを出す
+                logger.warning("読み込めない除外の正規表現を飛ばしました exception=%s error=%s",
+                               e.id or "不明", type(err).__name__)
                 continue
     ev = evaluate(spec, config_text, ignore if pattern_allowed(spec) else None)
     reasons = "・".join(dict.fromkeys(e.reason for e in exceptions))
@@ -464,7 +468,7 @@ async def run_checks(
     for e in (await db.execute(select(ComplianceException).where(
             ComplianceException.rule_id.in_(rule_id_list)))).scalars():
         if active_exception(e, now):
-            exceptions.setdefault((e.rule_id, e.device_id), []).append(ExceptionSpec(e.reason, e.ignore_pattern))
+            exceptions.setdefault((e.rule_id, e.device_id), []).append(ExceptionSpec(e.reason, e.ignore_pattern, e.id))
             started_sets.setdefault((e.rule_id, e.device_id), set()).add((e.id, e.expires_at))
     exc_started = {k: frozenset(v) for k, v in started_sets.items()}  # 照合に使った例外（書き込みの前に比べる）
     # 1. コンフィグの読み込みと照合（この間は DB に書かない。以前の結果もそのまま残る）

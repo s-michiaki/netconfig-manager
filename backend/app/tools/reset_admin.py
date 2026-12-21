@@ -38,7 +38,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from app.api.auth import NewPassword, clear_mfa
+from app.api.auth import NewPassword, bump_token_version, clear_mfa
 from app.api.users import lock_admins_stmt
 from app.core.config import settings
 from app.core.permissions import Role
@@ -80,7 +80,8 @@ class Stop(Exception):
 def make_engine() -> AsyncEngine:
     """アプリと同じ DB（settings.DATABASE_URL）。届かない宛先で長く止まらないよう、接続の上限を付ける"""
     connect_args = {"timeout": CONNECT_TIMEOUT_SEC} if "+asyncpg" in settings.DATABASE_URL else {}
-    return create_async_engine(settings.DATABASE_URL, poolclass=NullPool, connect_args=connect_args)
+    return create_async_engine(settings.DATABASE_URL, poolclass=NullPool, connect_args=connect_args,
+                               hide_parameters=True)  # パスワードのハッシュをエラーの文に出さない
 
 
 def os_actor() -> dict:
@@ -315,7 +316,7 @@ async def reset(engine: AsyncEngine, args: argparse.Namespace) -> int:
                 clear_mfa(user)
                 changes.append("mfa reset")
             # パスワードの指紋でも古いトークンは無効になるが、2 段階認証の解除と同じく世代も上げる
-            user.token_version = (user.token_version or 0) + 1
+            await bump_token_version(db, user)
             detail.update(changes=changes, must_change_password=True,
                           revoked_tokens=await api_tokens.revoke_all(db, user.id))
         # 変更と同じトランザクション（書けなければ変更も戻る）

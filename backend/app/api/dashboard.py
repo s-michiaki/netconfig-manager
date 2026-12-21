@@ -9,10 +9,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.config_baselines import count_baselines
 from app.api.config_reviews import count_unexpected, count_unreviewed, first_commits, review_dict
-from app.api.deps import get_current_user, require
+from app.api.deps import effective_permissions, get_current_user, require
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.permissions import Perm, has_permission
+from app.core.permissions import Perm
 from app.core.timeutil import utcnow
 from app.models.compliance import ComplianceRule
 from app.models.device import (
@@ -62,6 +62,8 @@ KIND_LABELS = {"collect": "コンフィグ収集", "compliance": "コンプラ�
 @router.get("", dependencies=[Depends(require(Perm.DEVICE_READ))])
 async def dashboard(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     now = utcnow()
+    # コンフィグを閲覧できるか（API トークンの範囲を含めた実効の権限。ほかの API の判定とそろえる）
+    config_read = Perm.CONFIG_READ in effective_permissions(user)
     devices = (await db.execute(select(Device).order_by(Device.name))).scalars().all()
     names = {d.id: d.name for d in devices}
     active = [d for d in devices if d.is_active]
@@ -118,7 +120,7 @@ async def dashboard(db: AsyncSession = Depends(get_db), user: User = Depends(get
 
     # 世代へのコメント（作業内容のメモ）。コンフィグを閲覧できる人にだけ出す。改行は空白にして短くする
     comments: dict[tuple[str, str], str] = {}
-    if snaps and has_permission(user.role, Perm.CONFIG_READ):
+    if snaps and config_read:
         rows = await db.execute(select(ConfigComment).where(
             ConfigComment.device_id.in_({s.device_id for s in snaps}),
             ConfigComment.commit_hash.in_({s.commit_hash for s in snaps}),
@@ -131,7 +133,7 @@ async def dashboard(db: AsyncSession = Depends(get_db), user: User = Depends(get
     reviews = None
     recent_reviews: dict[tuple[str, str], dict | None] = {}
     firsts: dict[str, str] = {}
-    if has_permission(user.role, Perm.CONFIG_READ):
+    if config_read:
         reviews = {"days": settings.CHANGE_REVIEW_DAYS,
                    "unreviewed": await count_unreviewed(db, settings.CHANGE_REVIEW_DAYS),
                    "unexpected": await count_unexpected(db)}
@@ -144,7 +146,7 @@ async def dashboard(db: AsyncSession = Depends(get_db), user: User = Depends(get
             recent_reviews = {(r.device_id, r.commit_hash): review_dict(r) for r in found.scalars()}
 
     # 基準の世代: 基準を指定した機器の数とずれている機器の数（コンフィグを閲覧できる人にだけ出す）
-    baselines = await count_baselines(db) if has_permission(user.role, Perm.CONFIG_READ) else None
+    baselines = await count_baselines(db) if config_read else None
 
     # 保存し忘れ（startup と running の不一致）。対象の機種の機器が無く、未保存も無ければ画面には出さない
     startup_targets, startup_unsaved = overview.startup_counts(devices)

@@ -667,12 +667,79 @@ def test_secret_under_username_block_any_platform(platform):
 
 
 def test_secret_without_username_context_is_kept():
-    """文脈が無い・username のブロックでないときの字下げした secret は、IOS-XR 以外では今までどおり伏せない"""
+    """username のブロックの外と分かる字下げした secret は、IOS-XR 以外では今までどおり伏せない。
+    1 行だけの入力（文脈なし）は、Cisco の機種以外では伏せない"""
     junos = f'radius-server {{\n    192.0.2.5 {{\n        secret "$9${SECRET}"; ## SECRET-DATA\n    }}\n}}\n'
     assert redact_text(junos, "juniper_junos") == junos
-    assert redact_line(f" secret 10 $6${SECRET}", "cisco_ios") == f" secret 10 $6${SECRET}"  # 1 行だけ（文脈なし）
+    assert redact_line(f" secret 10 $6${SECRET}", "arista_eos") == f" secret 10 $6${SECRET}"  # 1 行だけ（文脈なし）
     text = f"username user01 privilege 15 secret 9 $9${SECRET}\ninterface Gi1\n secret-x 1\n"
     assert redact_text(text, "cisco_ios").split("\n")[1:] == ["interface Gi1", " secret-x 1", ""]
+
+
+CISCO_SAMPLE = ["cisco_ios", "cisco_xe", "cisco_xr", "cisco_nxos", "cisco_asa"]
+JUNIPER_AND_OTHERS = ["juniper_junos", "juniper_screenos", "arista_eos", "huawei", "nokia_sros"]
+
+
+@pytest.mark.parametrize("platform", [*CISCO_SAMPLE, None])
+def test_contextless_secret_is_redacted_on_cisco(platform):
+    """IOS-XR の機器を Cisco のほかの機種で登録したとき、前後の行が分からない入力（違反箇所・例外のパターン）の
+    行頭の secret を伏せる（伏せる側に倒す）"""
+    for detail in (f"12行目: secret 10 $6${SECRET}", f"12行目: secret {SECRET}", f"除外: 3行目: secret 5 {SECRET}"):
+        out = redact_detail(detail, platform)
+        assert SECRET not in out and out.endswith(f"secret {REDACTED}")
+    assert redact_line(f" secret 10 $6${SECRET}", platform) == f" secret {REDACTED}"
+    for pattern in (rf"^secret 10 \$6\${SECRET}$", rf"^\s*secret 10 \$6\${SECRET}$", rf"^ secret {SECRET}$"):
+        out = redact_pattern(pattern, platform)
+        assert SECRET not in out and REDACTED in out, pattern
+    # 伏せすぎない形（secret で始まるが値ではない語・コメント・説明の行）
+    for line in ("secret-key-encryption", " secret-key-encryption on", "! secret 5 は使わない", "description secret 1 room"):
+        assert redact_line(line, platform) == line, line
+        assert redact_detail(f"3行目: {line.strip()}", platform) == f"3行目: {line.strip()}", line
+
+
+@pytest.mark.parametrize("platform", JUNIPER_AND_OTHERS)
+def test_contextless_secret_is_kept_on_other_platforms(platform):
+    """Cisco 以外の機種（Juniper の RADIUS の secret など）は、1 行だけの入力の行頭の secret を今までどおり伏せない"""
+    assert redact_detail(f"12行目: secret 10 $6${SECRET}", platform) == f"12行目: secret 10 $6${SECRET}"
+    assert redact_pattern(rf"^\s*secret 10 \$6\${SECRET}$", platform) == rf"^\s*secret 10 \$6\${SECRET}$"
+
+
+@pytest.mark.parametrize("platform", [*CISCO_SAMPLE, "arista_eos", "allied_telesis_awplus", None])
+def test_line_diff_hunk_starting_inside_username_block(platform):
+    """本文の無い差分でハンクが username のブロックの途中から始まるとき（前の行が分からない）も secret を伏せる"""
+    diff = (f"@@ -3,4 +3,4 @@\n   group root-lr\n-  secret 10 $6${SECRET}\n+  secret 10 $6${SECRET}X\n"
+            f"   password 7 {SECRET}\n !\n radius-server host 192.0.2.5\n  secret RadiusKey01\n")
+    out = redact_diff(diff, platform)
+    assert SECRET not in out
+    assert f"-  secret {REDACTED}" in out.split("\n") and f"+  secret {REDACTED}" in out.split("\n")
+    if platform not in ("cisco_xr", None):  # ブロックの外と分かった後の secret は本文と同じく残す
+        assert "  secret RadiusKey01" in out.split("\n")
+    # 2 台の比較（機種が違う）の共通の行も
+    out2 = redact_diff(diff, platform, "juniper_junos")
+    assert f"-  secret {REDACTED}" in out2.split("\n")
+
+
+@pytest.mark.parametrize("platform", ["juniper_junos", "juniper_screenos", "nokia_sros"])
+def test_line_diff_hunk_start_keeps_key_secret(platform):
+    """RADIUS などの鍵を字下げした secret で書く機種は、ハンクの先頭が分からなくても伏せない（今までどおり）"""
+    diff = '@@ -3,3 +3,3 @@\n         secret "$9$abc"; ## SECRET-DATA\n-    }\n+    }}\n'
+    assert redact_diff(diff, platform) == diff
+
+
+@pytest.mark.parametrize(("old", "new"), [("juniper_junos", "cisco_ios"), ("cisco_ios", "juniper_junos"),
+                                          ("juniper_screenos", "arista_eos")])
+def test_line_diff_common_line_at_hunk_start_two_platforms(old, new):
+    """2 台の比較で、ハンクの先頭の共通の行は、どちらかの機種でブロックの中とみなせば伏せる（片方が Juniper の形でも）"""
+    diff = f"@@ -3,2 +3,2 @@\n  secret 10 $6${SECRET}\n-!\n+!x\n"
+    out = redact_diff(diff, old, new)
+    assert SECRET not in out and f"  secret {REDACTED}" in out.split("\n")
+
+
+def test_contextless_rules_touch_only_cisco_platforms():
+    """1 行だけの入力の規則を変えるのは Cisco の機種だけ（対応機種の一覧で確かめる）"""
+    changed = [p for p in cs.PLATFORMS if cr._contextless_rules(p, rules_for(p)) is not rules_for(p)]
+    assert set(changed) == {p for p, s in cs.PLATFORMS.items() if s.vendor == "Cisco"} - {"cisco_xr"}
+    assert not any(p.startswith("juniper") for p in changed)
 
 
 # ---------------------------------------------------------------- コンプライアンスの例外のパターン
@@ -705,6 +772,8 @@ PATTERN_CASES = [
     ("juniper_junos", rf'^\s*encrypted-password .* "\$6\${SECRET}";$', rf"^\s*encrypted-password {REDACTED};$"),
     ("paloalto_panos", rf"^set mgt-config users admin phash \S+ \$5\${SECRET}$", rf"^set mgt-config users admin phash {REDACTED}$"),
     # .* がキーワードの前の語・引用符をのみ込んで規則が当たらない形は、全体を伏せる
+    ("arista_eos", rf"^.*secret.*5 \$1\$abcd\${SECRET}$", REDACTED),
+    # Cisco の機種は 1 行だけの入力で行頭の secret も伏せるが、足す前に全体を伏せていた形は全体のまま（伏せ漏れを増やさない）
     ("cisco_ios", rf"^.*secret.*5 \$1\$abcd\${SECRET}$", REDACTED),
     ("juniper_junos", rf'^.*encrypted-password.*" : "\$6\${SECRET}",$', REDACTED),
     # キーワードを正規表現で割った形は、読めない書き方として全体を伏せる
@@ -738,7 +807,22 @@ PATTERN_CASES = [
     ("cisco_ios", r"^username \S+ password 0 .*$", rf"^username \S+ password {REDACTED}$"),
     ("yamaha", r"^login user \S+ encrypted .*$", rf"^login user \S+ {REDACTED}$"),
     # どの戻し方でも規則が当たらないときは、語 1 つぶんのワイルドカードも規則の語（enable・add など）をのみ込んだとみなす
-    ("cisco_ios", rf"^\S+ secret 5 \$1\${SECRET}$", REDACTED),
+    ("arista_eos", rf"^\S+ secret 5 \$1\${SECRET}$", REDACTED),
+    ("cisco_ios", rf"^\S+ secret 5 \$1\${SECRET}$", REDACTED),  # 規則を足す前と同じく全体を伏せる
+    # 左のつなぎの最後の語がキーワードなら、左のつなぎの中で別の所を伏せても、次のつなぎ（値かもしれない）ごと全体を伏せる
+    ("cisco_ios", rf"^ secret 10 x secret|9 {SECRET}$", REDACTED),
+    ("cisco_ios", rf"^ secret 10 x password|9 {SECRET}$", REDACTED),
+    (None, rf"^ secret 10 x secret|9 {SECRET}$", REDACTED),
+    # 最後の語がキーワードを含むがキーワードそのものではない形（Cisco の secret の規則を足す前と同じく全体を伏せる）
+    ("cisco_ios", rf"^ secret 10 x secret5|9 {SECRET}$", REDACTED),
+    ("cisco_ios", rf"^ secret 10 x enable-secret|{SECRET}$", REDACTED),
+    ("cisco_ios", rf"^ secret 10 x password:|{SECRET}$", REDACTED),
+    ("cisco_ios", rf"^ secret 10 x secret:|9 {SECRET}$", REDACTED),
+    ("cisco_xe", rf"^ secret 10 x secret-1|^x$|9 {SECRET}$", REDACTED),
+    ("cisco_nxos", rf"^a|^\s*secret password:|9 {SECRET}$|^b$", REDACTED),
+    ("cisco_asa", rf"^ secret 10 x (secret)|9 {SECRET}$", REDACTED),
+    ("cisco_ios", rf"(?:^ secret 10 x secret|9 {SECRET})$", REDACTED),
+    ("arista_eos", rf"^username a secret 5 x password|9 {SECRET}$", REDACTED),
     ("cisco_wlc", rf"^config mgmtuser \S+ admin {SECRET} read-write$", REDACTED),
     # （伏せすぎ: 値が無くても、規則の当たらないパターンで \S+ の後ろに語が残ると全体を伏せる）
     ("juniper_junos", r"^set system login user \S+ class super-user$", REDACTED),
@@ -1483,6 +1567,7 @@ def test_failure_returns_no_content(env, violation, exception_with_secret, monke
         _search(env, "viewer", "hostname", export=True),
         c.get("/api/compliance/results", params={"rule_id": violation}, headers=env["viewer"]),
         c.get("/api/compliance/exceptions", params={"rule_id": violation}, headers=env["viewer"]),
+        c.get("/api/compliance/rules", headers=env["viewer"]),
         c.get("/api/activity/logs", params={"device_id": sw}, headers=env["viewer"]),
         c.get("/api/activity/logs/export", params={"device_id": sw}, headers=env["viewer"]),
     ]
@@ -1541,3 +1626,189 @@ def test_差分の保存は権限が無いと使えない(env):
     assert c.get(f"/api/configs/{env['sw']}/diff",
                  params={"from_hash": "0" * 40, "to_hash": env["h2"], "download": "true"},
                  headers=env["admin"]).status_code == 404
+
+
+# ---------------------------------------------------------------- コンプライアンスのルールの本体（pattern・直し方）
+
+
+@pytest.fixture(scope="module")
+def rules_with_secret(env):
+    """ハッシュ値まで書いたルール（regex・contains・セクションの見出し・直し方）と、ひな形のままのルール"""
+    from app.services.compliance import TEMPLATES
+
+    c = env["c"]
+    tpl = next(t for t in TEMPLATES if t["name"] == "ログイン失敗の制限（login block-for）")
+    bodies = {
+        "regex": {"name": "rd-rule-regex", "platforms": ["cisco_ios"], "match_type": "regex", "expect": "absent",
+                  "pattern": rf"^username netops privilege 15 secret 9 \$9\${SECRET}$",
+                  "remediation": f"# 値を変える\nusername netops privilege 15 secret 9 $9${SECRET}\nenable secret 5 $1${SECRET}"},
+        "contains": {"name": "rd-rule-contains", "platforms": ["cisco_ios"], "match_type": "contains",
+                     "expect": "absent", "pattern": f"enable secret 5 $1${SECRET}A"},
+        "section": {"name": "rd-rule-section", "platforms": [], "match_type": "regex", "expect": "present",
+                    "scope": "section", "section_pattern": rf"^username netops secret 9 \$9\${SECRET}$",
+                    "pattern": "privilege"},
+        "template": {**{k: v for k, v in tpl.items() if k != "reference"}, "name": "rd-rule-template"},
+    }
+    ids = {}
+    for key, body in bodies.items():
+        r = c.post("/api/compliance/rules", json=body, headers=env["operator"])
+        assert r.status_code == 201, r.text
+        ids[key] = r.json()["id"]
+    wait_checks(c, env["operator"], list(ids.values()))
+    yield ids, bodies, tpl
+    for rid in ids.values():
+        c.delete(f"/api/compliance/rules/{rid}", headers=env["operator"])
+
+
+@pytest.mark.parametrize("who", FULL + REDACTED_WHO)
+def test_rule_body_is_redacted_for_viewers(env, rules_with_secret, who):
+    """ルールの pattern・section_pattern・remediation も、閲覧者には例外のパターンと同じく伏せる"""
+    ids, bodies, tpl = rules_with_secret
+    r = env["c"].get("/api/compliance/rules", headers=env[who])
+    assert r.status_code == 200, r.text
+    assert r.headers["cache-control"] == "no-store"
+    got = {x["id"]: x for x in r.json()}
+    rx, ct, sec, tp = (got[ids[k]] for k in ("regex", "contains", "section", "template"))
+    # ひな形のままのルールは、誰にもそのまま返す（ひな形は値を含まない。閲覧者に不必要に伏せ字だらけにしない）
+    assert tp["pattern"] == tpl["pattern"] and tp["remediation"] == tpl["remediation"]
+    if who in REDACTED_WHO:
+        assert SECRET not in r.text and r.headers["x-config-redacted"] == "true"
+        assert rx["pattern"] == rf"^username netops privilege 15 secret {REDACTED}$"
+        assert rx["remediation"] == f"# 値を変える\nusername netops privilege 15 secret {REDACTED}\nenable secret {REDACTED}"
+        assert ct["pattern"] == f"enable secret {REDACTED}"
+        assert sec["section_pattern"] == rf"^username netops secret {REDACTED}$" and sec["pattern"] == "privilege"
+    else:
+        assert "x-config-redacted" not in r.headers
+        assert rx["pattern"] == bodies["regex"]["pattern"] and rx["remediation"] == bodies["regex"]["remediation"]
+        assert ct["pattern"] == bodies["contains"]["pattern"]
+        assert sec["section_pattern"] == bodies["section"]["section_pattern"]
+
+
+def test_template_rules_are_not_redacted():
+    """ひな形（108 件）は、ひな形のままなら伏せない。ひな形をもとに書き換えたもの（ひな形と違う文字列）は伏せる対象"""
+    from app.api.compliance import redact_rule_fields
+    from app.services.compliance import TEMPLATES
+
+    for t in TEMPLATES:
+        got = redact_rule_fields(t["match_type"], t["pattern"], t.get("section_pattern"), t.get("remediation"),
+                                 t.get("platforms") or [])
+        assert got == (t["pattern"], t.get("section_pattern"), t.get("remediation")), t["name"]
+    # ひな形のパターンを含むだけ（部分一致）のものは伏せる対象
+    base = next(t for t in TEMPLATES if t["name"] == "ログイン失敗の制限（login block-for）")
+    pat, _, _ = redact_rule_fields("regex", base["pattern"] + rf"|^enable secret 5 \$1\${SECRET}$", None, None, ["cisco_ios"])
+    assert SECRET not in pat
+    tpl = next(t for t in TEMPLATES if t["name"] == "enable secret を使う")
+    _, _, rem = redact_rule_fields("regex", "x", None, tpl["remediation"] + f"\nenable secret 5 {SECRET}", ["cisco_ios"])
+    assert SECRET not in rem
+
+
+def _narrow(monkeypatch, drop: set, scope_only: bool = False):
+    """実効の権限（API トークンの範囲を含む）から drop を外す。scope_only なら API トークンのときだけ"""
+    import app.api.deps as deps
+
+    real = deps.token_permissions
+
+    def narrowed(role, scope):
+        perms = real(role, scope)
+        return perms - drop if (scope is not None or not scope_only) else perms
+    monkeypatch.setattr(deps, "token_permissions", narrowed)
+
+
+def test_rules_redacted_by_effective_permissions(env, rules_with_secret, monkeypatch):
+    """管理者が発行した閲覧だけの API トークンでも、実効の権限に伏せない閲覧の権限が無ければ伏せて返す
+    （いまの割り当てでは read の範囲は config:read_secret を含むので全文。範囲から外した場合を確かめる）"""
+    assert rules_with_secret
+    c = env["c"]
+    assert SECRET in c.get("/api/compliance/rules", headers=env["admin_tok"]).text
+    _narrow(monkeypatch, {Perm.CONFIG_READ_SECRET}, scope_only=True)
+    r = c.get("/api/compliance/rules", headers=env["admin_tok"])
+    assert r.status_code == 200 and SECRET not in r.text and r.headers["x-config-redacted"] == "true"
+    assert SECRET in c.get("/api/compliance/rules", headers=env["admin"]).text  # ログインのセッションはそのまま
+
+
+def test_rule_test_and_create_redacted_without_secret_permission(env, monkeypatch):
+    """ルールの試し・作成・変更の応答も、伏せない閲覧の権限が無ければ伏せる（いまの割り当てでは起きない。念のため）"""
+    c = env["c"]
+    body = {"name": "rd-rule-try", "platforms": ["cisco_ios"], "match_type": "regex", "expect": "absent",
+            "pattern": r"^enable secret"}
+    full = c.post("/api/compliance/rules/test", json={"rule": body, "device_id": env["sw"]}, headers=env["operator"])
+    assert full.status_code == 200 and SECRET in full.text and "x-config-redacted" not in full.headers
+    assert full.headers["cache-control"] == "no-store"
+    _narrow(monkeypatch, {Perm.CONFIG_READ_SECRET})
+    r = c.post("/api/compliance/rules/test", json={"rule": body, "device_id": env["sw"]}, headers=env["operator"])
+    assert r.status_code == 200, r.text
+    assert r.json()["details"] == [f"2行目: enable secret {REDACTED}"] and r.headers["x-config-redacted"] == "true"
+    created = c.post("/api/compliance/rules", headers=env["operator"],
+                     json={**body, "name": "rd-rule-try2", "pattern": rf"^enable secret 5 \$1\${SECRET}A$"})
+    try:
+        assert created.status_code == 201, created.text
+        assert SECRET not in created.text and created.headers["x-config-redacted"] == "true"
+        upd = c.put(f"/api/compliance/rules/{created.json()['id']}", headers=env["operator"],
+                    json={**body, "name": "rd-rule-try2", "pattern": rf"^enable secret 5 \$1\${SECRET}B$"})
+        assert upd.status_code == 200 and SECRET not in upd.text and upd.headers["x-config-redacted"] == "true"
+    finally:
+        monkeypatch.undo()
+        if created.status_code == 201:
+            c.delete(f"/api/compliance/rules/{created.json()['id']}", headers=env["operator"])
+
+
+def test_redacted_patterns_cannot_be_saved(env, violation):
+    """伏せて返したパターン（<伏せ字>）をそのまま保存させない（ルールの pattern・section_pattern・例外の ignore_pattern）"""
+    c = env["c"]
+    base = {"name": "rd-rule-redacted", "platforms": ["cisco_ios"], "match_type": "regex", "expect": "absent",
+            "pattern": rf"^enable secret {REDACTED}$"}
+    for body in (base, {**base, "pattern": "privilege", "scope": "section", "section_pattern": rf"^username {REDACTED}"},
+                 {**base, "match_type": "contains", "pattern": f"enable secret {cr.REDACTED_LONG_LINE}"}):
+        r = c.post("/api/compliance/rules", json=body, headers=env["operator"])
+        assert r.status_code == 422 and "伏せ字を含むパターンは保存できません" in r.text, r.text
+    r = c.put(f"/api/compliance/rules/{violation}", json=base, headers=env["operator"])
+    assert r.status_code == 422
+    r = c.post("/api/compliance/exceptions", headers=env["operator"],
+               json={"rule_id": violation, "ignore_pattern": rf"^enable secret {REDACTED}$", "reason": "rd"})
+    assert r.status_code == 422 and "伏せ字を含むパターンは保存できません" in r.text
+    # 直し方（説明の文）は対象外
+    r = c.post("/api/compliance/rules", json={**base, "pattern": r"^rd-no-such-line", "remediation": f"enable secret {REDACTED}"},
+               headers=env["operator"])
+    assert r.status_code == 201, r.text
+    c.delete(f"/api/compliance/rules/{r.json()['id']}", headers=env["operator"])
+
+
+def test_ignore_rule_pattern_in_activity_is_redacted():
+    """「無視する行」の正規表現を使えなかった記録（detail の pattern）も、閲覧者には伏せる"""
+    from app.api.activity import UNREADABLE_DETAIL, _redact_detail_json
+
+    detail = json.dumps({"pattern": rf"^username user01 secret 9 \$9\${SECRET}(", "reason": "invalid"})
+    got = json.loads(_redact_detail_json(detail, "cisco_ios"))
+    assert SECRET not in json.dumps(got) and got["reason"] == "invalid"
+    plain = json.dumps({"pattern": r"^ntp clock-period \d+", "reason": "invalid"})
+    assert json.loads(_redact_detail_json(plain, "cisco_ios"))["pattern"] == r"^ntp clock-period \d+"
+    assert _redact_detail_json(detail[:-5], "cisco_ios") == UNREADABLE_DETAIL
+
+
+def test_rule_with_stored_marker_can_still_be_renamed(env):
+    """以前に保存した、伏せ字の印を含むルールでも、パターンを変えない変更（名前・有効／無効）はできる"""
+    from app.models.compliance import ComplianceRule
+
+    c = env["c"]
+    body = {"name": "rd-rule-marker", "platforms": ["cisco_ios"], "match_type": "regex", "expect": "absent",
+            "pattern": r"^rd-marker-line"}
+    r = c.post("/api/compliance/rules", json=body, headers=env["operator"])
+    assert r.status_code == 201, r.text
+    rid = r.json()["id"]
+    stored = rf"^enable secret {REDACTED}$"
+
+    async def put_marker(db):
+        rule = await db.get(ComplianceRule, rid)
+        rule.pattern = stored
+    _db(put_marker)
+    try:
+        same = {**body, "pattern": stored}
+        r = c.put(f"/api/compliance/rules/{rid}", json={**same, "name": "rd-rule-marker2", "enabled": False},
+                  headers=env["operator"])
+        assert r.status_code == 200, r.text
+        # パターンを（別の）印を含むものに変えるのは 422
+        r = c.put(f"/api/compliance/rules/{rid}", json={**same, "pattern": rf"^username {REDACTED}$"},
+                  headers=env["operator"])
+        assert r.status_code == 422 and "伏せ字を含むパターンは保存できません" in r.text
+    finally:
+        c.delete(f"/api/compliance/rules/{rid}", headers=env["operator"])

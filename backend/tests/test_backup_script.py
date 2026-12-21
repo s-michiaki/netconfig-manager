@@ -3,11 +3,14 @@
 podman の代わりに偽のコマンド（CONTAINER_CMD）を使う。偽のコマンドは pg_dump・tar に適当な中身を返し、
 app.tools.backup_report の呼び出しを記録する。systemd・実際の NAS は使わない
 """
+import functools
+import io
 import json
 import os
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import time
 from pathlib import Path
 
@@ -451,3 +454,169 @@ def test_list_copy_dir_same_rule(env):
     assert "コピーはありません" not in r.stdout and "20261203-031553" in r.stdout
     (dest / "netconfig-backup-20261203-031553.tar.gz").unlink()
     assert "コピーはありません" in run(e, "--list", BACKUP_COPY_DIR=str(dest)).stdout
+
+
+HAS_OPENSSL = shutil.which("openssl") is not None
+
+
+@functools.cache
+def _real_ca() -> tuple[str, bytes]:
+    """本物の自己署名の証明書（PEM と DER）。openssl が無ければ形だけのもの"""
+    if not HAS_OPENSSL:
+        return "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", b"0\x82der"
+    d = Path(tempfile.mkdtemp(prefix="ncm-ca-"))
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=Example CA",
+                    "-keyout", str(d / "k"), "-out", str(d / "c")], check=True, capture_output=True)
+    subprocess.run(["openssl", "x509", "-in", str(d / "c"), "-outform", "DER", "-out", str(d / "c.der")], check=True)
+    out = ((d / "c").read_text(), (d / "c.der").read_bytes())
+    shutil.rmtree(d)
+    return out
+
+
+def test_outbound_ca_is_backed_up_without_private_keys(env):
+    """外部への接続で追加で信頼する CA（certs-outbound/）を入れる。.pem・.crt・.cer と OUTBOUND_CA_FILE が指すファイルだけ。
+    秘密鍵らしいもの・リンク・ほかの拡張子・形の違う名前は入れない（#6）"""
+    tmp, e = env
+    install = Path(e["INSTALL_DIR"])
+    ca = install / "certs-outbound"
+    ca.mkdir()
+    pem, der = _real_ca()
+    (ca / "outbound-ca.pem").write_text(pem)
+    (ca / "second.crt").write_text(pem)
+    (ca / "third.cer").write_bytes(der)  # DER の .cer も証明書として読める
+    (ca / "org-ca.bundle").write_text(pem)  # OUTBOUND_CA_FILE が指す（拡張子は問わない）
+    (ca / "other.txt").write_text("memo")
+    (ca / "with-key.pem").write_text(pem + "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n")
+    (ca / "link.pem").symlink_to(install / ".env")
+    (ca / "-bad name.pem").write_text(pem)
+    (ca / "not-a-cert.pem").write_text("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n")
+    (ca / "key.cer").write_bytes(b"0\x82\x01\x00binary-key-like")  # DER の鍵・PKCS#12 などは PRIVATE KEY の文字が無い
+    (install / ".env").write_text("DEVICE_ENCRYPTION_KEY=abc\nOUTBOUND_CA_FILE= org-ca.bundle \n")
+    r = run(e)
+    assert r.returncode == 0, r.stdout + r.stderr
+    [f] = list((tmp / "backups").glob("netconfig-backup-*.tar.gz"))
+    with tarfile.open(f) as tar:
+        inner = tar.extractfile("./certs-outbound.tar").read()
+    with tarfile.open(fileobj=io.BytesIO(inner)) as t:
+        names = sorted(m.name for m in t.getmembers())
+        assert all(m.isfile() for m in t.getmembers())
+    expect = ["certs-outbound/org-ca.bundle", "certs-outbound/outbound-ca.pem", "certs-outbound/second.crt",
+              "certs-outbound/third.cer"]
+    if not HAS_OPENSSL:  # openssl が無い環境では、PRIVATE KEY の文字の判定だけ
+        expect = sorted([*expect, "certs-outbound/key.cer", "certs-outbound/not-a-cert.pem"])
+    assert names == expect
+    assert "with-key.pem は秘密鍵を含むよう" in r.stdout and "名前の形が違う" in r.stdout
+    if HAS_OPENSSL:
+        assert "not-a-cert.pem は証明書として読めない" in r.stdout and "key.cer は証明書として読めない" in r.stdout
+
+
+def test_outbound_ca_missing_file_is_warned_and_no_archive_without_ca(env):
+    tmp, e = env
+    install = Path(e["INSTALL_DIR"])
+    (install / ".env").write_text("DEVICE_ENCRYPTION_KEY=abc\nOUTBOUND_CA_FILE=gone.pem\n")
+    (install / "certs-outbound").mkdir()
+    r = run(e)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "OUTBOUND_CA_FILE（gone.pem）のファイルが certs-outbound/ にありません" in r.stdout
+    [f] = list((tmp / "backups").glob("netconfig-backup-*.tar.gz"))
+    with tarfile.open(f) as tar:
+        assert "./certs-outbound.tar" not in tar.getnames()
+
+
+def test_prune_keeps_newest_and_ignores_links_and_odd_names(env):
+    """古いバックアップの削除: 普通のファイルだけ（リンクは消さない・たどらない）、改行を含む名前があっても最新のものは残す"""
+    tmp, e = env
+    b = tmp / "backups"
+    b.mkdir()
+    old = b / "netconfig-backup-20200101-000000.tar.gz"
+    old.write_text("old")
+    os.utime(old, (1_600_000_000, 1_600_000_000))
+    target = tmp / "precious.txt"
+    target.write_text("keep")
+    lnk = b / "netconfig-backup-20200102-000000.tar.gz"
+    lnk.symlink_to(target)
+    os.utime(lnk, (1_600_000_000, 1_600_000_000), follow_symlinks=False)
+    odd = b / "netconfig-backup-x\nnetconfig-backup-20200103-000000.tar.gz"
+    odd.write_text("odd")
+    os.utime(odd, (1_600_000_000, 1_600_000_000))
+    r = run(e, BACKUP_KEEP_DAYS="3")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not old.exists() and not odd.exists()  # 古い普通のファイルは消える（名前に改行があっても、そのファイル自体だけ）
+    assert lnk.is_symlink() and target.read_text() == "keep"
+    assert len(list(b.glob("netconfig-backup-2*.tar.gz"))) == 2  # いま作ったもの＋リンク
+    assert "削除: " in r.stdout and "netconfig-backup-x?netconfig-backup-20200103" in r.stdout  # 改行は ? にして 1 行で出す
+
+
+def test_outbound_ca_fifo_does_not_hang_and_backup_continues(env):
+    """名前の形が合う FIFO（確かめたあとに差し替えられた形）があっても止まらず、本体のバックアップは作る"""
+    tmp, e = env
+    install = Path(e["INSTALL_DIR"])
+    ca = install / "certs-outbound"
+    ca.mkdir()
+    (ca / "ok.pem").write_text(_real_ca()[0])
+    os.mkfifo(ca / "fifo.pem")
+    # find -type f が FIFO を拾うように、find を偽のものにして FIFO も返す（差し替えの競合を再現する）
+    stubs = tmp / "stubs"
+    stubs.mkdir()
+    real = shutil.which("find")
+    (stubs / "find").write_text(f'#!/bin/bash\nif [ "$1" = "{ca}" ]; then printf "%s\\0" "{ca}/fifo.pem" "{ca}/ok.pem"; exit 0; fi\nexec {real} "$@"\n')
+    (stubs / "find").chmod(0o755)
+    t0 = time.monotonic()
+    r = run(e, PATH=f"{stubs}:{os.environ['PATH']}")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert time.monotonic() - t0 < 50
+    assert "fifo.pem を写せない" in r.stdout
+    [f] = list((tmp / "backups").glob("netconfig-backup-*.tar.gz"))
+    with tarfile.open(f) as tar:
+        assert {"./db.dump", "./env", "./certs-outbound.tar"} <= set(tar.getnames())
+        inner = tar.extractfile("./certs-outbound.tar").read()
+    with tarfile.open(fileobj=io.BytesIO(inner)) as t:
+        assert t.getnames() == ["certs-outbound/ok.pem"]
+
+
+@pytest.mark.parametrize("mode", [0o777, 0o775])
+def test_outbound_ca_dir_writable_by_others_is_skipped(env, mode):
+    tmp, e = env
+    install = Path(e["INSTALL_DIR"])
+    ca = install / "certs-outbound"
+    ca.mkdir()
+    (ca / "ok.pem").write_text(_real_ca()[0])
+    ca.chmod(mode)
+    r = run(e)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "root 以外が書き換えられる" in r.stdout
+    [f] = list((tmp / "backups").glob("netconfig-backup-*.tar.gz"))
+    with tarfile.open(f) as tar:
+        assert "./certs-outbound.tar" not in tar.getnames() and "./db.dump" in tar.getnames()
+
+
+@functools.cache
+def _p12() -> bytes:
+    """パスフレーズつきの PKCS#12（openssl が標準入力からパスフレーズを読もうとする形）"""
+    d = Path(tempfile.mkdtemp(prefix="ncm-p12-"))
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=p12",
+                    "-keyout", str(d / "k"), "-out", str(d / "c")], check=True, capture_output=True)
+    subprocess.run(["openssl", "pkcs12", "-export", "-in", str(d / "c"), "-inkey", str(d / "k"), "-passout", "pass:x",
+                    "-out", str(d / "p.p12")], check=True, capture_output=True)
+    out = (d / "p.p12").read_bytes()
+    shutil.rmtree(d)
+    return out
+
+
+@pytest.mark.skipif(not HAS_OPENSSL, reason="openssl が必要")
+def test_outbound_ca_after_pkcs12_is_not_dropped(env):
+    """PKCS#12 を読ませた openssl が標準入力（find の一覧）を食って、名前順で後ろの CA が黙って抜けない"""
+    tmp, e = env
+    ca = Path(e["INSTALL_DIR"]) / "certs-outbound"
+    ca.mkdir()
+    (ca / "p12.crt").write_bytes(_p12())
+    (ca / "single.pem").write_text(_real_ca()[0])
+    (ca / "zz-last.pem").write_text(_real_ca()[0])
+    r = run(e)
+    assert r.returncode == 0, r.stdout + r.stderr
+    [f] = list((tmp / "backups").glob("netconfig-backup-*.tar.gz"))
+    with tarfile.open(f) as tar:
+        inner = tar.extractfile("./certs-outbound.tar").read()
+    with tarfile.open(fileobj=io.BytesIO(inner)) as t:
+        assert t.getnames() == ["certs-outbound/single.pem", "certs-outbound/zz-last.pem"]
+    assert "p12.crt は証明書として読めない" in r.stdout

@@ -1949,3 +1949,38 @@ def test_update_stops_when_env_has_export_lines(box, line):
     assert env_file.read_bytes() == text.encode()
     assert box.count("podman-compose -f docker-compose.prod.yml up") == 0
     assert box.count("podman-compose -f docker-compose.prod.yml build") == 0
+
+
+# ------------------------------------------------------------------ IPv6 のアドレス・最後の案内（セキュリティチェック #13）
+def test_first_install_ipv6_address_is_bracketed_in_public_url(alma):
+    """IPv6 のアドレスは URL で [ ] で囲む（囲まないと :ポート と区別できず、PUBLIC_URL が壊れる）"""
+    alma.preinstall(*BASE_PKGS)
+    answers = ["", "2001:db8::10", "8080", "8443", "", "", ""]
+    r = alma.run(stdin="\n".join(answers) + "\n")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "PUBLIC_URL=http://[2001:db8::10]:8080" in (alma.install / ".env").read_text().splitlines()
+    assert "http://[2001:db8::10]:8080/" in r.stdout
+
+
+def test_final_notice_follows_backup_schedule(alma):
+    all_installed(alma)
+    alma.env_file(OLD_ENV + "BACKUP_ON_CALENDAR=off\n")
+    r = alma.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "■ バックアップ（定期バックアップは無効" in r.stdout and "毎日" not in r.stdout.split("■ バックアップ")[1].splitlines()[0]
+    assert "list-timers" not in r.stdout
+    alma.env_file(OLD_ENV)
+    r = alma.run()
+    assert r.returncode == 0 and "■ バックアップ（毎日 3:15 に自動" in r.stdout and "list-timers" in r.stdout
+    alma.env_file(OLD_ENV + "BACKUP_ON_CALENDAR=*-*-* 01:30:00\n")
+    r = alma.run()
+    assert r.returncode == 0 and "■ バックアップ（自動（BACKUP_ON_CALENDAR=*-*-* 01:30:00）" in r.stdout
+
+
+def test_import_cert_ipv6_address_is_bracketed_in_public_url(alma_import):
+    b = alma_import
+    r = run_import(b, stdin="\n\n\n\n2001:db8::10\n\ny\n")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "PUBLIC_URL=https://[2001:db8::10]" in (b.install / ".env").read_text().splitlines()
+    assert "https://[2001:db8::10]/" in r.stdout
+    assert any(" -g " in c and "https://[2001:db8::10]/api/health" in c for c in b.calls() if c.startswith("curl"))

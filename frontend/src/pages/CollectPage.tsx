@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, errorMessage } from "../api/client";
+import { runCollect, type JobPatch, type JobState } from "../collectRun";
 import { usePlatforms } from "../platforms";
 import HelpLink from "../components/HelpLink";
 import TagSelector from "../components/TagSelector";
@@ -8,23 +9,9 @@ interface Device { id: string; name: string; hostname: string; platform: string;
 interface Group { id: string; name: string; }
 const UNGROUPED = "__none__";
 
-type JobState = "queued" | "running" | "retry" | "success" | "unchanged" | "failed";
 interface Job { device: Device; taskId?: string; state: JobState; message?: string; }
 
-interface TaskResult {
-  success?: boolean;
-  skipped?: boolean;
-  commit_hash?: string | null;
-  added?: number;
-  removed?: number;
-  error?: string | null;
-}
-
-const POLL_INTERVAL_MS = 2000;
-const POLL_TIMEOUT_MS = 15 * 60 * 1000;
 const FINISHED: JobState[] = ["success", "unchanged", "failed"];
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const ICON: Record<JobState, string> = {
   queued: "⏳", running: "🔄", retry: "🔁", success: "✅", unchanged: "➖", failed: "❌",
@@ -32,10 +19,10 @@ const ICON: Record<JobState, string> = {
 
 function describe(job: Job): string {
   switch (job.state) {
-    case "queued": return "キュー投入済み";
+    case "queued": return job.message ?? "キュー投入済み";
     case "running": return "収集中";
     case "retry": return `リトライ待ち${job.message ? `（${job.message}）` : ""}`;
-    case "success": return `完了 — 新しい世代を保存 ${job.message ?? ""}`;
+    case "success": return job.message ? `完了 — 新しい世代を保存 ${job.message}` : "完了";
     case "unchanged": return "完了 — 変更なし";
     case "failed": return `失敗 — ${job.message ?? "不明なエラー"}`;
   }
@@ -73,6 +60,8 @@ export default function CollectPage() {
   const [running, setRunning] = useState(false);
   const [error, setError] = useState("");
   const mounted = useRef(true);
+  const [posted, setPosted] = useState({ done: 0, total: 0 }); // 収集の依頼を出し終えた台数
+  const runId = useRef(0); // 収集の実行ごとの連番（新しく始めた・画面を離れたあとは、前の実行の更新を捨てる）
 
   useEffect(() => {
     mounted.current = true;
@@ -119,60 +108,42 @@ export default function CollectPage() {
     });
   }, []);
 
-  const updateJob = (deviceId: string, patch: Partial<Job>) =>
-    setJobs((prev) => prev.map((j) => (j.device.id === deviceId ? { ...j, ...patch } : j)));
-
-  /** タスクが終わるまでポーリングする（キュー投入＝完了ではないため） */
-  const waitForTask = async (deviceId: string, taskId: string) => {
-    const deadline = Date.now() + POLL_TIMEOUT_MS;
-    while (mounted.current && Date.now() < deadline) {
-      await sleep(POLL_INTERVAL_MS);
-      try {
-        const { data } = await api.get<{ state: string; result: TaskResult | null }>(`/tasks/${taskId}`);
-        const r = data.result;
-        if (data.state === "SUCCESS") {
-          if (r?.success && r.commit_hash) {
-            updateJob(deviceId, { state: "success", message: `(+${r.added ?? 0} / -${r.removed ?? 0})` });
-          } else if (r?.success) {
-            updateJob(deviceId, { state: "unchanged" });
-          } else {
-            updateJob(deviceId, { state: "failed", message: r?.error ?? undefined });
-          }
-          return;
-        }
-        if (data.state === "FAILURE") {
-          updateJob(deviceId, { state: "failed", message: r?.error ?? undefined });
-          return;
-        }
-        if (data.state === "RETRY") updateJob(deviceId, { state: "retry", message: r?.error ?? undefined });
-        else if (data.state === "STARTED") updateJob(deviceId, { state: "running" });
-      } catch (e) {
-        updateJob(deviceId, { state: "failed", message: errorMessage(e) });
-        return;
-      }
-    }
-    if (mounted.current) updateJob(deviceId, { state: "failed", message: "タイムアウト（結果を確認できませんでした）" });
-  };
+  /** 機器ごとの更新をまとめて 1 回で反映する（変わった機器だけ新しいオブジェクトにする） */
+  const applyPatches = useCallback((patches: Map<string, JobPatch>) => {
+    setJobs((prev) => {
+      let changed = false;
+      const next = prev.map((j) => {
+        const p = patches.get(j.device.id);
+        if (!p) return j;
+        const state = p.state ?? j.state;
+        const message = "message" in p ? p.message : j.message;
+        const taskId = p.taskId ?? j.taskId;
+        if (state === j.state && message === j.message && taskId === j.taskId) return j;
+        changed = true;
+        return { ...j, state, message, taskId };
+      });
+      return changed ? next : prev;
+    });
+  }, []);
 
   const startCollect = async () => {
     if (selected.size === 0) return;
     const targets = shown.filter((d) => d.is_active && selected.has(d.id)); // 絞り込み中は表示している機器だけ
+    const run = ++runId.current;
     setRunning(true);
     setError("");
+    setPosted({ done: 0, total: targets.length });
     setJobs(targets.map((device) => ({ device, state: "queued" })));
-
-    await Promise.all(
-      targets.map(async (device) => {
-        try {
-          const { data } = await api.post<{ task_id: string }>(`/devices/${device.id}/collect`);
-          updateJob(device.id, { taskId: data.task_id });
-          await waitForTask(device.id, data.task_id);
-        } catch (e) {
-          updateJob(device.id, { state: "failed", message: errorMessage(e) });
-        }
-      })
-    );
-    if (mounted.current) setRunning(false);
+    // 画面を離れても、依頼は最後の機器まで出す（止めるのは画面の更新だけ）
+    try {
+      await runCollect(targets, {
+        isAlive: () => mounted.current && run === runId.current,
+        apply: applyPatches,
+        posted: (done, total) => setPosted((p) => (p.done === done && p.total === total ? p : { done, total })),
+      });
+    } finally {
+      if (mounted.current && run === runId.current) setRunning(false); // 例外で終わっても、開始ボタンを戻す
+    }
   };
 
   const finished = jobs.filter((j) => FINISHED.includes(j.state)).length;
@@ -193,7 +164,7 @@ export default function CollectPage() {
         {jobs.length > 0 && (
           <div className="card" style={{ marginBottom: 16, display: "flex", alignItems: "center", gap: 12 }}>
             <span style={{ fontSize: 12, color: "var(--color-muted)", whiteSpace: "nowrap" }}>
-              {running ? "収集中..." : failed ? `完了（失敗 ${failed} 件）` : "完了"}
+              {running && posted.done < posted.total ? `依頼済み ${posted.done} / ${posted.total} 台` : running ? "収集中..." : failed ? `完了（失敗 ${failed} 件）` : "完了"}
             </span>
             <div className="progress-wrap">
               <div className="progress-bar" style={{ width: `${progress}%` }} />

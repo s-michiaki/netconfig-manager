@@ -1,6 +1,7 @@
 import re
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -292,6 +293,19 @@ class Settings(BaseSettings):
         if v not in _SYSLOG_FACILITIES:
             raise ValueError("AUDIT_SYSLOG_FACILITY は kern・user・mail・daemon・auth・syslog・lpr・news・uucp・cron・"
                              "authpriv・ftp・local0〜local7 のどれかにしてください")
+        return v
+
+    @field_validator("TIMEZONE")
+    @classmethod
+    def _check_timezone(cls, v: str) -> str:
+        # 書き間違い（Asia/Tokio など）を、使う所（スケジュール・メンテナンスの時間帯など）で初めて例外にせず、起動時に止める。
+        # 空は既定の Asia/Tokyo（compose の ${TIMEZONE:-Asia/Tokyo} と同じ扱い）
+        v = v.strip() or "Asia/Tokyo"
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, ValueError) as e:
+            raise ValueError("TIMEZONE はタイムゾーンの名前（IANA の名前。例 Asia/Tokyo・UTC）にしてください。"
+                             "この名前のタイムゾーンはありません") from e
         return v
 
     @field_validator("IDLE_TIMEOUT_MIN")

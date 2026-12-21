@@ -176,3 +176,37 @@ def test_device_delete_removes_comments(client, env):
     assert client.put(f"/api/configs/{did}/comments/{c}", json={"body": "撤去予定"}, headers=env["op"]).status_code == 200
     assert client.delete(f"/api/devices/{did}", headers=admin).status_code == 204
     assert _db_rows(did) == []
+
+
+def test_effective_permissions_of_api_tokens(client, env, monkeypatch):
+    """コメントの変更・削除の可否とダッシュボードのコメント・確認の表示は、ロールではなく実効の権限
+    （API トークンの範囲を含む）で判断する。いまの割り当てでは差が出ないので、トークンの範囲から権限を外して確かめる"""
+    import app.api.deps as deps
+    from app.core.permissions import Perm
+
+    did = env["a"]
+    url = f"/api/configs/{did}/comments/{env['a2']}"
+    assert client.put(url, json={"body": "CHG-300 作業メモ"}, headers=env["op"]).status_code == 200
+    r = client.post("/api/auth/tokens", json={"name": "cmt-full", "scope": "full", "days": 1,
+                                              "password": "initial-pass-123"}, headers=env["admin"])
+    assert r.status_code == 201, r.text
+    tok = {"Authorization": f"Bearer {r.json()['token']}"}
+    real = deps.token_permissions
+
+    def narrowed(role, scope):
+        perms = real(role, scope)
+        return perms - {Perm.USER_ADMIN, Perm.CONFIG_READ} if scope is not None else perms
+    monkeypatch.setattr(deps, "token_permissions", narrowed)
+    # 管理者のロールでも、トークンの実効の権限に USER_ADMIN が無ければ、他の人のコメントは変えられない
+    assert client.put(url, json={"body": "上書き"}, headers=tok).status_code == 403
+    assert client.delete(url, headers=tok).status_code == 403
+    # コンフィグの閲覧の権限が無いトークンには、ダッシュボードのコメント・確認・基準の世代を出さない
+    dash = client.get("/api/dashboard", headers=tok)
+    assert dash.status_code == 200, dash.text
+    d = dash.json()
+    assert d["reviews"] is None and d["baselines"] is None
+    assert all(x["comment"] is None for x in d["changes"]["recent"])
+    # ログインのセッション（ロールの権限そのまま）は今までどおり
+    assert client.get("/api/dashboard", headers=env["admin"]).json()["reviews"] is not None
+    monkeypatch.undo()
+    assert client.delete(url, headers=tok).status_code == 204

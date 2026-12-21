@@ -410,7 +410,7 @@ ncm_proxy_load() {
     fi
   elif [ -z "$name" ] && [ -d "$dir/certs-outbound" ]; then
     # 置いただけで設定していない CA に気づけるように
-    for x in "$dir"/certs-outbound/*.pem "$dir"/certs-outbound/*.crt; do
+    for x in "$dir"/certs-outbound/*.pem "$dir"/certs-outbound/*.crt "$dir"/certs-outbound/*.cer; do
       [ -e "$x" ] || continue
       _NCM_PX_NOTES+=("certs-outbound/ に $(basename "$x") がありますが、OUTBOUND_CA_FILE が空のため使いません（使うときは .env に OUTBOUND_CA_FILE=$(basename "$x")）")
       break
