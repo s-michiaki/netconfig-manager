@@ -687,12 +687,15 @@ def test_exception_deleted_during_long_check_notifies_once(ctx, made, delay):
     device, rule = made
     x = device(HTTP_ON.replace(GATE, ""))
     r = rule()
+    wait_checks(c, admin, [r["id"]])  # ルールの作成で始まる初回の検査を待つ（待たないと、例外の登録との前後で違反の記録の数が変わる）
+    settle(c)
     asyncio.run(_add_exception(r["id"], x["id"]))
     c.post("/api/compliance/run", headers=admin)
     wait_checks(c, admin, [r["id"]])
     settle(c)
     assert results(c, admin, r["id"])[x["id"]]["status"] == "exempt"
     delay.reset_mock()
+    before = len(activity(c, admin, x["id"], "compliance.violation"))  # ここまでの違反の記録（初回の検査の分を含みうる）
     w = _start_long_check([x["id"]], r["id"])
     assert w["started"].wait(10)
     asyncio.run(_drop_exceptions(r["id"]))  # 削除（削除した側の検査は、まだ走らせない）
@@ -704,7 +707,7 @@ def test_exception_deleted_during_long_check_notifies_once(ctx, made, delay):
     wait_checks(c, admin, [r["id"]])
     assert results(c, admin, r["id"])[x["id"]]["status"] == "fail"
     assert notified(delay, r["name"]) == [x["id"]]
-    assert len(activity(c, admin, x["id"], "compliance.violation")) == 1
+    assert len(activity(c, admin, x["id"], "compliance.violation")) == before + 1
 
 
 def test_exception_added_on_failing_pair_during_long_check(ctx, made, delay):
