@@ -115,7 +115,7 @@ function HistoryModal({ m, maxHours, onClose }: { m: Monitor; maxHours: number; 
       .then((r) => setH(r.data)).catch((e) => setError(errorMessage(e)));
   }, [m.key, hours]);
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal pmon-modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{m.name} <span className="topo-muted mono" style={{ fontWeight: 400 }}>{m.address}</span></p>
         <div className="pmon-head">

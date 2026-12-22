@@ -892,6 +892,116 @@ def test_redact_output_hides_secrets_with_invalid_utf8_bytes(locale):
         "podman run -e DB_PASSWORD=***", "x http://***@h.example.test/x 日本語", "[INFO] コンテナを作り直しました　（全角の空白）"]
 
 
+def _redact_output(data: bytes, locale: str = "C.UTF-8", lib: Path = PROXY_LIB) -> bytes:
+    r = subprocess.run(["bash", "-c", f'. "{lib}"; ncm_redact_output'], input=data, capture_output=True, timeout=60,
+                       env={**os.environ, "LC_ALL": locale})
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+# ---- v1.84.0: -e キー=URL の認証情報を、引数の中の最後の @ まで伏せる（キーの名前を問わない）
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+@pytest.mark.parametrize("line, expect", [
+    # エンコードしていない / ? # 引用符・生の @ を含むパスワード（以前は / ・空白の手前で止まって残った）
+    (f"podman run -e GIT_EXPORT_URL=https://user01:a/{MARK}@git.example.test/x.git img",
+     "podman run -e GIT_EXPORT_URL=https://***@git.example.test/x.git img"),
+    (f"podman run -e GIT_EXPORT_URL=https://user01:a?{MARK}@git.example.test/x.git img",
+     "podman run -e GIT_EXPORT_URL=https://***@git.example.test/x.git img"),
+    (f"podman run -e GIT_EXPORT_URL=https://user01:a#{MARK}@git.example.test/x.git img",
+     "podman run -e GIT_EXPORT_URL=https://***@git.example.test/x.git img"),
+    (f"podman run -e GIT_EXPORT_URL=https://user01:a/b@{MARK}@git.example.test/x.git img",
+     "podman run -e GIT_EXPORT_URL=https://***@git.example.test/x.git img"),
+    (f"podman run --env=GIT_EXPORT_URL=https://user01:a/{MARK}@git.example.test/x.git img",
+     "podman run --env=GIT_EXPORT_URL=https://***@git.example.test/x.git img"),
+    (f"podman run --env GIT_EXPORT_URL=https://user01:a/{MARK}@git.example.test/x.git img",
+     "podman run --env GIT_EXPORT_URL=https://***@git.example.test/x.git img"),
+    (f"['podman', 'run', '-e', 'GIT_EXPORT_URL=https://user01:a/b c#{MARK}@git.example.test/x.git', 'img']",
+     "['podman', 'run', '-e', 'GIT_EXPORT_URL=https://***@git.example.test/x.git', 'img']"),
+    # 今までどおり: 秘密のキーは値ごと、@ の無い URL・-e でない行の URL はそのまま（伏せ方を広げない）
+    (f"podman run -e OUTBOUND_PROXY=http://user01:a/{MARK}@proxy:3128 -e PUBLIC_URL=https://ncm.example.test/x img",
+     "podman run -e OUTBOUND_PROXY=*** -e PUBLIC_URL=https://ncm.example.test/x img"),
+    ("Get:1 http://deb.example.test/debian/a@b bookworm", "Get:1 http://deb.example.test/debian/a@b bookworm"),
+])
+def test_redact_output_hides_url_credentials_in_env_args(locale, line, expect):
+    out = _redact_output((line + "\n").encode(), locale).decode()
+    assert out == expect + "\n", out
+
+
+# 伏せる値（{m} が目印）・書き方・キーの組み合わせ。期待値の表は、v1.83.0（a18ee35）の ncm_redact_output に同じ行を通して求めた固定の値
+REDACT_VALUES = {
+    "plain": "{m}", "url": "https://u:{m}@h/x", "slash": "https://u:p/{m}@h", "at": "https://u:p@{m}@h",
+    "quote": "https://u:'{m}@h", "query": "https://u:p@h?{m}@h", "space": "a b {m}", "bad": "p\udcff{m}",
+    "badurl": "https://u:p\udcff{m}@h", "wide": "https://u:{m}\u3000x@h",
+}
+REDACT_FORMS = {
+    "-e": "-e {k}={v}", "--env": "--env {k}={v}", "--env=": "--env={k}={v}", "list": "['-e', '{k}={v}']",
+    "wide-e": "-e\u3000{k}={v}", "none": "proxy {v}",
+}
+_URLS = "url at quote badurl wide"          # URL の規則だけで伏せるもの
+V183_MASKED = {                             # (書き方, キー): v1.83.0 で伏せていた値の種類
+    ("-e", "SECRET_KEY"): "plain url slash at quote query space bad badurl wide",
+    ("--env", "SECRET_KEY"): "plain url slash at quote query space bad badurl wide",
+    ("--env=", "SECRET_KEY"): "plain url slash at quote query bad badurl wide",
+    ("list", "SECRET_KEY"): "plain url slash at query space bad badurl wide",
+    ("wide-e", "SECRET_KEY"): _URLS,        # C.UTF-8 では下の表に置き換える
+    ("none", "SECRET_KEY"): _URLS,
+    **{(form, "GIT_EXPORT_URL"): _URLS for form in REDACT_FORMS},
+}
+V183_MASKED_UTF8 = {("wide-e", "SECRET_KEY"): "plain url slash at quote query space wide"}   # 全角の空白は UTF-8 でだけ区切り
+V184_MASKED = {(form, "GIT_EXPORT_URL"): "slash query" for form in ("-e", "--env", "--env=", "list")}   # v1.84.0 で足した分
+
+
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+def test_redact_output_keeps_everything_v183_masked(locale):
+    """v1.83.0 の ncm_redact_output で伏せていた目印（上の固定の表）は、必ず伏せる。v1.84.0 で足した分も伏せる"""
+    v183 = {**V183_MASKED, **(V183_MASKED_UTF8 if locale == "C.UTF-8" else {})}
+    cases = [(form, key, kind) for t in (v183, V184_MASKED) for (form, key), kinds in t.items() for kind in kinds.split()]
+    lines = ["podman run " + REDACT_FORMS[form].format(k=key, v=REDACT_VALUES[kind].format(m=f"ZQ{i}X")) + " img"
+             for i, (form, key, kind) in enumerate(cases)]
+    data = ("\n".join(lines) + "\n").encode("utf-8", "surrogateescape")
+    left = [cases[int(i)] for i in re.findall(rb"ZQ(\d+)X", _redact_output(data, locale))]
+    assert left == []
+
+
+def test_redact_output_split_join_same_as_collect_logs():
+    """行を分ける・つなぐ sed は collect_logs.sh の redact() と同じもの（片方だけ直さない）"""
+    def arrays(path):
+        src = path.read_text(encoding="utf-8")
+        return [src[src.index(f"  local {n}=("):src.index("\n  )\n", src.index(f"  local {n}=("))] for n in ("split", "join")]
+    assert arrays(PROXY_LIB) == arrays(SCRIPTS / "collect_logs.sh")
+
+
+@pytest.mark.parametrize("unit", ["あ" + "a://b:c@ " * 40, "あ" + "-e K=a://b:c@ " * 20, "a://b:c@"])
+def test_redact_output_time_with_many_invalid_bytes(unit):
+    """正しい全角文字と正しくないバイトを両方含む長い 1 行（1 MB）。以前の版は 1 つ目の形で 50 秒ほどかかった"""
+    import resource
+    piece = unit.encode() + b"\xff"
+    data = piece * ((1024 * 1024) // len(piece)) + b"\n"
+    t0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    out = _redact_output(data)
+    t1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    assert (t1.ru_utime + t1.ru_stime) - (t0.ru_utime + t0.ru_stime) < 10
+    assert out.count(b"://***@") == data.count(b"://")
+
+
+def test_redact_output_streams_each_line_with_invalid_bytes():
+    """1 行ずつすぐに出す（ビルドの進み具合が見える）。正しくないバイトを含む行（分けてつなぐ行）でも、次の行を待たない"""
+    import select
+    p = subprocess.Popen(["bash", "-c", f'. "{PROXY_LIB}"; ncm_redact_output'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         env={**os.environ, "LC_ALL": "C.UTF-8"})
+    try:
+        for line in (b"STEP 1/9: RUN x\n", "警告 http://u:p\udcff@h/x あ\n".encode("utf-8", "surrogateescape"), b"\xff\xfe\n"):
+            p.stdin.write(line)
+            p.stdin.flush()
+            ready, _, _ = select.select([p.stdout], [], [], 10)
+            assert ready, line
+            got = p.stdout.readline()
+            assert got.endswith(b"\n") and b"u:p" not in got, got
+    finally:
+        p.stdin.close()
+        p.wait(timeout=30)
+
+
 @pytest.mark.skipif(shutil.which("podman-compose") is None or shutil.which("podman") is None, reason="podman-compose が必要")
 def test_redact_output_with_real_podman_compose_dry_run(tmp_path):
     """本物の podman-compose（--dry-run。コンテナは作らない）の出力に、目印の値が残らない"""

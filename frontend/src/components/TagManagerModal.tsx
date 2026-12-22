@@ -88,7 +88,7 @@ export default function TagManagerModal({ onClose, onChanged }: { onClose: () =>
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal grp-modal" role="dialog" aria-label="タグの管理" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">タグの管理</p>
         <p className="topo-muted topo-small" style={{ marginBottom: 8 }}>
@@ -131,7 +131,7 @@ export default function TagManagerModal({ onClose, onChanged }: { onClose: () =>
           ))}
         </ul>
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>閉じる</button>
+          <button className="btn" onClick={onClose} disabled={busy}>閉じる</button>
         </div>
       </div>
     </div>

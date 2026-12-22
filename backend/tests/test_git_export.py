@@ -149,6 +149,17 @@ def test_helpers(tmp_path):
     assert git_export.mask_url("https://user:secret@gitlab.local/a.git") == "https://***@gitlab.local/a.git"
     assert git_export.mask_url("https://user:p@ss@gitlab.local/a.git") == "https://***@gitlab.local/a.git"  # 生の @ を含むパスワード
     assert git_export.mask_url("HTTPS://U:PW@HOST.example.test/x") == "HTTPS://***@HOST.example.test/x"  # 大文字のスキーム
+    # パスワードに生の / を含む（エンコードし忘れ）。git はこの URL をそのままエラーに出す
+    assert git_export.mask_url("https://user:Se/cret@git.example.test/a.git") == "https://***@git.example.test/a.git"
+    err = "fatal: unable to access 'https://user:Se/cr#et@git.example.test/a.git/': URL rejected"
+    assert "cr" not in git_export.mask_error(err).split("***@")[0] and "Se/" not in git_export.mask_error(err)
+    # ポート番号のあとのパスの @・パスの中の : は伏せない（ホストを消さない）
+    assert git_export.mask_url("https://git.example.test:8443/a@b") == "https://git.example.test:8443/a@b"
+    assert git_export.mask_url("https://git.example.test/a:b@c") == "https://git.example.test/a:b@c"
+    # IPv6 のホスト（[ ] の中の :）をユーザー名と読まない
+    assert git_export.mask_url("https://[::1]:443/x@y") == "https://[::1]:443/x@y"
+    # / と @ の両方を含むパスワード（/ が先）も後ろを残さない
+    assert git_export.mask_url("https://u:p/w@ss@git.example.test/r") == "https://***@git.example.test/r"
     from test_collect_logs_script import MASTER_MASKED
     for line, secret in MASTER_MASKED:
         if line.lower().startswith("http"):
@@ -200,6 +211,31 @@ def test_helpers(tmp_path):
     # ホストに sh の特別な文字があっても、文字どおりに比べる（パターンとして解釈しない）
     assert ask("Password for 'https://oauth2@a.example.test': ", NCM_GIT_HOST="*") == (1, "")
     assert json.loads(json.dumps({"ok": True}))["ok"]
+
+
+@pytest.mark.parametrize("url, shown", [
+    ("https://u:p@ss/w@git.example.test/r.git", "https://***@git.example.test/r.git"),  # @ が先・/ を含むパスワード
+    ("https://u:pa/ss@git.example.test/r.git", "https://***@git.example.test/r.git"),
+    ("https://u:token1234@git.example.test/r.git", "https://***@git.example.test/r.git"),
+    ("https://git.example.test/a@b.git", "https://git.example.test/a@b.git"),  # 認証情報なし: パスの @ でホストを消さない
+    ("https://[::1]:443/x@y", "https://[::1]:443/x@y"),
+    ("git@git.example.test:team/r.git", "git@git.example.test:team/r.git"),
+])
+def test_mask_setting_url(url, shown):
+    """設定の URL の表示（画面・システム状態）は、認証情報があれば最後の @ で分けて組み立て直す"""
+    assert git_export.mask_setting_url(url) == shown
+
+
+def test_mask_error_hides_setting_secrets(monkeypatch):
+    """エラー文では、設定から読んだパスワード（URL に埋め込んだもの。エンコード前後）・トークンを文字列のまま伏せる"""
+    monkeypatch.setattr(settings, "GIT_EXPORT_URL", "https://u:p%40ss%2Fw@git.example.test/r.git")
+    monkeypatch.setattr(settings, "GIT_EXPORT_TOKEN", "tok-EXAMPLE-123")
+    out = git_export.mask_error("fatal: 'https://u:p@ss/w@git.example.test/r.git' p%40ss%2Fw tok-EXAMPLE-123")
+    assert "p@ss" not in out and "ss/w" not in out and "%40ss" not in out and "EXAMPLE" not in out, out
+    # 短すぎる値（4 文字未満）は置き換えない（文のほかの箇所を消さない）
+    monkeypatch.setattr(settings, "GIT_EXPORT_URL", "https://u:abc@git.example.test/r.git")
+    monkeypatch.setattr(settings, "GIT_EXPORT_TOKEN", "xy")
+    assert git_export.mask_error("abc xy done") == "abc xy done"
 
 
 def test_url_credentials_are_not_stored(tmp_path, monkeypatch):

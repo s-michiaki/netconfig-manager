@@ -430,7 +430,7 @@ function FwTab() {
             日時は機器の時刻です。「未使用」は一度もヒットしていない、または最終ヒットが30日以上前のルールです（ヒット数をリセットした場合はその後の値）。
           </p>
           {raw != null && (
-            <div className="modal-overlay" onClick={() => setRaw(null)}>
+            <div className="modal-overlay">
               <ModalDialog onClose={() => setRaw(null)} className="modal mon-raw">
                 <p className="modal-title">取得した出力（{dev.name}）</p>
                 <p className="topo-muted topo-small">ヒット数を正しく読めないときの確認用です。表示が合わない場合はこの内容を開発者に伝えてください。</p>
@@ -489,7 +489,7 @@ function SnmpModal({ d, onClose, onSaved }: { d: SnmpDevice; onClose: () => void
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">SNMP 設定: {d.name}（{d.hostname}）</p>
         {d.via_jump && <p className="form-error">この機器は踏み台経由です。SNMP はサーバーから機器へ UDP で直接届く必要があります。</p>}
@@ -548,7 +548,7 @@ function SnmpModal({ d, onClose, onSaved }: { d: SnmpDevice; onClose: () => void
         {error && <p className="form-error">{error}</p>}
         {test && <p className="ntf-ok">{test}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>閉じる</button>
+          <button className="btn" onClick={onClose} disabled={busy}>閉じる</button>
           <button className="btn" onClick={() => save(true)} disabled={busy}>保存して接続確認</button>
           <button className="btn btn-primary" onClick={() => save(false)} disabled={busy}>保存</button>
         </div>

@@ -1032,8 +1032,9 @@ async def trigger_collect(device_id: str, db: AsyncSession = Depends(get_db), au
     if not device.is_active:
         raise HTTPException(status_code=409,
                             detail="無効な機器は収集できません（機器の設定で「有効」にしてから収集してください）")
-    await run_in_threadpool(mark_collect_queued, device_id, "manual")
-    task = collect_device_config.delay(device_id, "manual", audit.user.username)
+    owner = await run_in_threadpool(mark_collect_queued, device_id, "manual")
+    # owner: スキップされたときに、この依頼が付けた「待ち」だけを消すための印
+    task = collect_device_config.delay(device_id, "manual", audit.user.username, queued_token=owner)
     audit("collect.run", target_type="device", target_id=device.id, target_name=device.name,
           detail={"task_id": task.id})
     await db.commit()

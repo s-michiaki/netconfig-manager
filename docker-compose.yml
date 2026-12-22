@@ -121,6 +121,8 @@ x-backend-env: &backend-env
   HTTPS_PROXY: ""
   ALL_PROXY: ""
   ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+  # 日時の基準（スケジュール・定期レポート・メンテナンスの時間帯・CSV の日時など）。本番の compose と同じ既定
+  TIMEZONE: ${TIMEZONE:-Asia/Tokyo}
 
 x-backend-depends: &backend-depends
   db:

@@ -32,7 +32,7 @@ export default function StartupDiffModal({ deviceId, deviceName, onClose }: { de
       .then((r) => setData(r.data)).catch((e) => setError(errorMessage(e)));
   }, [deviceId]);
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" style={{ width: "min(760px, 96vw)" }} role="dialog" aria-label="保存されていない変更" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">保存されていない変更: {deviceName}</p>
         {error && <p className="form-error">{error}</p>}

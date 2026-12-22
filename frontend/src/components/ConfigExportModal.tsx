@@ -46,7 +46,7 @@ export default function ConfigExportModal({ devices, onClose }: { devices: Devic
   };
 
   return (
-    <div className="modal-overlay" onClick={busy ? undefined : onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal cmp-modal" role="dialog" aria-label="コンフィグをまとめて保存" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">コンフィグをまとめて保存（ZIP）</p>
         <p className="hist-note">

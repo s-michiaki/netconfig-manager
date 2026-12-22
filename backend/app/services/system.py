@@ -462,7 +462,7 @@ async def check_git_export(redis_ok: bool = True) -> Component:
     key, label = "git_export", "外部 Git への push"
     if not git_export.enabled():
         return Component(key, label, "unknown", "設定していません（GIT_EXPORT_URL）")
-    detail = {"url": git_export.mask_url(settings.GIT_EXPORT_URL.strip()), "branch": settings.GIT_EXPORT_BRANCH}
+    detail = {"url": git_export.mask_setting_url(settings.GIT_EXPORT_URL), "branch": settings.GIT_EXPORT_BRANCH}
     if not redis_ok:
         return Component(key, label, "unknown", "Redis に接続できないため確認できません", detail)
     try:

@@ -44,7 +44,7 @@ export default function ReviewModal({ targets, current, defaultStatus, onClose, 
     ? { message: bulkMessage(await bulkReview(targets, status, note), status) }
     : { review: await setReview(targets[0], status, note) }));
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">変更の確認</p>
         <p className="hist-note">
@@ -60,7 +60,7 @@ export default function ReviewModal({ targets, current, defaultStatus, onClose, 
         </div>
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={busy}>キャンセル</button>
           {!bulk && current && (
             <button className="btn" disabled={busy} onClick={() => run(async () => { await clearReview(targets[0]); return { review: null }; })}>未確認に戻す</button>
           )}

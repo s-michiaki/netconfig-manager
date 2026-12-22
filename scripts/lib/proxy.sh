@@ -695,6 +695,13 @@ ncm_proxy_stage_build_ca() {
 #   (1) 最初の @ まで（引用符・<> を含むパスワードも伏せる） (2) 最後の @ まで（パスワードに生の @ があっても後ろを残さない。
 #   引用符・<>・?・# の手前で止まる）。
 #   規則は今のロケールと LC_ALL=C の 2 回通す（UTF-8 として正しくないバイトを含む行も伏せる。2 回目は 1 回目の結果をさらに伏せるだけ）
+#   さらに伏せるだけの規則（v1.84.0。more）: 上の規則を 2 回とも通した「あと」に、別の sed で（今のロケール → LC_ALL=C）通す
+#   （上の規則の結果を伏せ字に置き換えるだけなので、上の規則で伏せていたものが伏せられなくなることはない）。
+#   -e キー=値（--env キー=値・--env=キー=値・リストの形も）の値が URL のときは、キーの名前を問わず、URL の認証情報を
+#   その引数の中の最後の @ まで伏せる（エンコードしていない / ? # 引用符を含むパスワードも。podman-compose は値を 1 つの引数として
+#   出すので、引数の中の @ は認証情報の区切り。ホスト名・パスは残る）。対象を -e の引数に絞る（ビルドのログなど、ほかの行の URL は今までどおり）
+#   今のロケールで通す段の前後で、UTF-8 として正しくないバイトの所で行を一時的に分けてつなぎ直す（collect_logs.sh の redact() と同じ split・join。
+#   正しくないバイトを多く含む長い行で、時間が行の長さの 2 乗にならないように。結果は 1 行のまま通したときと同じ。1 行ずつすぐに出すのも同じ）
 ncm_redact_output() {
   local keys='[A-Za-z0-9_]*(PASSWORD|PASSWD|SECRET|KEY|TOKEN|WEBHOOK|DATABASE_URL|REDIS_URL|BROKER|COMMAND|PROXY)[A-Za-z0-9_]*'
   local rules=(
@@ -705,5 +712,31 @@ ncm_redact_output() {
     -e "s#([A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]]*@#\\1***@#g"
     -e "s#([A-Za-z][A-Za-z0-9+.-]*://)[^/[:space:]'\"<>?\\#]*@#\\1***@#g"
   )
-  sed -u -E "${rules[@]}" | LC_ALL=C sed -u -E "${rules[@]}"
+  local url='[A-Za-z_][A-Za-z0-9_]*=[A-Za-z][A-Za-z0-9+.-]*://'
+  local more=(
+    -e "s#((^|[[:space:]])(-e|--env)[[:space:]]+${url})[^[:space:]]*@#\\1***@#g"
+    -e "s#((^|[[:space:]])--env=${url})[^[:space:]]*@#\\1***@#g"
+    -e "s#(['\"](-e|--env)['\"],[[:space:]]*['\"]${url})[^'\"]*@#\\1***@#g"
+  )
+  # 行を分ける・つなぐ（collect_logs.sh の redact() の split・join と同じ。説明はそちら）
+  local split=(
+    -e ':ncm_split'
+    -e '/[\x80-\xff]/{'
+    -e 's/$/\xff/'
+    -e 's/(([^\x80-\xff]|[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf7][\x80-\xbf]{3}|[\xf8-\xfb][\x80-\xbf]{4}|[\xfc\xfd][\x80-\xbf]{5})*)([\x80-\xff])/\1\3\xff\n\xfe/g'
+    -e 's/\xff\xff\n\xfe$//'
+    -e '}'
+  )
+  local join=(
+    -e ':ncm_join'
+    -e '/\xff$/{' -e 'H' -e 'd' -e '}'
+    -e 'x' -e '/^$/{' -e 'x' -e 'b' -e '}'
+    -e 'x' -e 'H' -e 's/.*//' -e 'x' -e 's/^\n//' -e 's/\xff\n\xfe//g'
+  )
+  if [ -z "$(printf '\xf0\x9f\x98\x80\xe3\x81\x82\xc3\xa9\n' | sed -nE '/^...$/p')" ]; then
+    split=(-e ':ncm_split')
+    join=(-e ':ncm_join')
+  fi
+  LC_ALL=C sed -u -E "${split[@]}" | sed -u -E "${rules[@]}" | LC_ALL=C sed -u "${join[@]}" | LC_ALL=C sed -u -E "${rules[@]}" \
+    | sed -u -E "${more[@]}" | LC_ALL=C sed -u -E "${more[@]}"
 }

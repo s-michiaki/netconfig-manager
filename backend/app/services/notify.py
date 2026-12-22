@@ -424,13 +424,26 @@ def _open_no_redirect(req: urllib.request.Request, timeout: float):
     return outbound.urlopen(req, timeout=timeout, redirect=False)
 
 
+# Slack・Discord の Webhook の URL（パスがトークン）。どの経路の文でもパスを伏せる
+_WEBHOOK_URL = re.compile(r"(?i)(https://(?:[a-z0-9-]+\.)?(?:discord(?:app)?\.com/api/webhooks|hooks\.slack\.com/"
+                          r"(?:services|workflows|triggers))/)[^\s\"'<>]+")
+
+
 def _scrub(kind: str, url: str, text: str) -> str:
     """エラーの文言から Webhook の URL・ワークフローの ID・sig・ホストを取り除く（Teams）。
 
     相手の応答や接続エラーの文言に URL が含まれても、last_error・ログ・アクティビティに秘密を残さない
     """
     if kind != "teams":
-        return text
+        # Slack・Discord: URL のパス（トークン）が文に入っても残さない。URL そのもの・パスの長い部分を伏せ、
+        # 途中で切れたものも含めて Webhook の URL の形は全部伏せる
+        sp = urllib.parse.urlsplit(url or "")
+        plain = {"webhooks", "services", "workflows", "triggers"}  # パスの決まった語（秘密ではない。文のほかの箇所を消さない）
+        secrets = {url or ""} | {seg for seg in sp.path.split("/") if len(seg) >= 6 and seg.lower() not in plain}
+        for sec in sorted(secrets, key=len, reverse=True):
+            if sec:
+                text = text.replace(sec, "***")
+        return _WEBHOOK_URL.sub(r"\1***", text)
     sp = urllib.parse.urlsplit(url)
     secrets = {url, sp.hostname or "", sp.path, sp.query}
     secrets |= {seg for seg in sp.path.split("/") if len(seg) >= 6}  # ワークフローの ID など
@@ -473,7 +486,8 @@ def send_webhook(kind: str, url: str, payload: dict) -> str | None:
                 return f"Webhook が無効です（HTTP {e.code}。削除・再発行されていないか確認してください）"
             if kind == "teams":
                 return f"HTTP {e.code}（Teams・Power Automate 側のエラーです。ワークフローの実行の履歴を確認してください）"
-            return f"HTTP {e.code} {detail}".strip()
+            # 相手の応答の本文は、URL・トークン・プロキシの秘密を伏せてから載せる
+            return _scrub(kind, url, outbound.scrub(f"HTTP {e.code} {detail}".strip()))
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             # プロキシ・証明書・時間切れは分かる文に。そのほかは例外の文を、プロキシの認証情報と（Teams は）URL を伏せて
             return _scrub(kind, url, outbound.scrub(f"送信できません（{outbound.describe(e)}）"))

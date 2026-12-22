@@ -4,6 +4,7 @@
 直接の接続（127.0.0.1 以外へ）は block_direct が止めて記録する（宛先の名前解決もしない）
 """
 import base64
+import io
 import json
 import logging
 import socket
@@ -573,3 +574,51 @@ def test_scrub_url_userinfo_is_linear_and_same_as_regex(monkeypatch):
     for text in samples:
         assert outbound._mask_url_userinfo(text, outbound._URL_USERINFO_FIRST_AT) == first.sub(r"\1***@", text), text
         assert outbound._mask_url_userinfo(text, outbound._URL_USERINFO_LAST_AT) == last.sub(r"\1***@", text), text
+
+
+def test_scrub_hides_bearer_and_secret_params(monkeypatch):
+    """JWT でない Bearer の値（~ や記号を含む）・token=／key=／sig= などのクエリの値も伏せる（v1.83.0 の調査用ログと同じ形）"""
+    monkeypatch.setattr(settings, "OUTBOUND_PROXY", "")
+    out = outbound.scrub("Authorization: Bearer abc~def!ghi$jkl, next")
+    assert "abc" not in out and "jkl" not in out and out.endswith(", next"), out
+    assert outbound.scrub("Authorization: Bearer ghp_example1234567890") == "Authorization: Bearer ***"
+    out = outbound.scrub("GET https://api.example.test/x?token=TOK-1&key=KEY-2&sig=SIG-3&api_key=K4&lang=ja failed")
+    for s in ("TOK-1", "KEY-2", "SIG-3", "K4"):
+        assert s not in out, out
+    assert "lang=ja" in out and "api.example.test/x?" in out  # 秘密でない引数・ホストは残す
+    out = outbound.scrub("error access_token=AT1 client_secret=CS2 password=PW3 monkey=ok")
+    assert "AT1" not in out and "CS2" not in out and "PW3" not in out and "monkey=ok" in out, out
+    out = outbound.scrub("x-api-key=XK1 api-key=XK2 X-Api-Key=XK3")
+    assert out == "x-api-key=*** api-key=*** X-Api-Key=***", out
+    assert outbound.scrub("Bearer dGVzdA==") == "Bearer ***"  # base64 の末尾の = は値の一部
+
+
+@pytest.mark.parametrize("text", [
+    "key=ssh-rsa AAAAB3Nza", "foreign key=device_id", "sort key=name", "sig=ok in text",
+    "WWW-Authenticate: Bearer error=invalid_token",
+    'WWW-Authenticate: Bearer realm="example", error="invalid_token", error_description="expired"',
+    'WWW-Authenticate: Basic realm="example"',
+])
+def test_scrub_keeps_non_secret_key_and_auth_params(monkeypatch, text):
+    """意味の広い key・sig はクエリの外では伏せない。WWW-Authenticate の認証の引数（エラーの理由）も残す"""
+    monkeypatch.setattr(settings, "OUTBOUND_PROXY", "")
+    assert outbound.scrub(text) == text
+
+
+def test_webhook_errors_hide_slack_and_discord_tokens(monkeypatch):
+    """Slack・Discord の送信の失敗の文（例外の文・相手の応答の本文）に Webhook の URL が入っても、トークンを残さない"""
+    monkeypatch.setattr(settings, "OUTBOUND_PROXY", "")
+    cases = {"slack": "https://hooks.slack.com/services/T0EXAMPLE/B0EXAMPLE/SlackSecretXyz123",
+             "discord": "https://discord.com/api/webhooks/123456789012/DiscordSecretXyz123"}
+    for kind, url in cases.items():
+        # 途中で切れた URL（トークンの前半だけ）は、URL そのもの・パスの部分では見つからず、Webhook の URL の形で伏せる
+        cut = url[:-6]  # …/SlackSecret・…/DiscordSecret
+        for text in (f"送信できません（{url} に接続できません）", f"送信できません（{cut}", "x " + url.split("/")[-1]):
+            out = notify._scrub(kind, url, text)
+            assert "Secret" not in out and "***" in out, (kind, text, out)
+
+        def http_error(req, timeout, url=url):
+            raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(f"invalid: {url}".encode()))
+        monkeypatch.setattr(notify, "_open_no_redirect", http_error)
+        out = notify.send_webhook(kind, url, {"text": "x"})
+        assert out.startswith("HTTP 400") and "SecretXyz" not in out, out

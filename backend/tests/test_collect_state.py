@@ -119,3 +119,144 @@ def test_retry_shows_waiting_state(shared_redis):
             assert a["state"] == "retry"
         finally:
             c.delete(f"/api/devices/{did}", headers=admin)
+
+
+# ---------------------------------------------------------------- スキップのあとに「待ち」を残さない
+
+
+def _new_device(c, admin, prefix):
+    d = c.post("/api/devices/", json=dict(name=f"{prefix}-{uuid.uuid4().hex[:6]}", hostname="127.0.0.1", port=1,
+                                          platform="cisco_ios", username="admin", password="pw"), headers=admin).json()
+    return d["id"]
+
+
+def _request_collect(c, admin, did):
+    """収集を依頼する（worker へは投げない）。タスクに渡る queued_token を返す"""
+    with mock.patch.object(worker.collect_device_config, "delay") as delay:
+        delay.return_value.id = "t-req"
+        assert c.post(f"/api/devices/{did}/collect", headers=admin).status_code == 200
+    assert delay.call_args.args == (did, "manual", "admin")  # 位置引数は従来のまま
+    return delay.call_args.kwargs["queued_token"]
+
+
+def _active(c, admin):
+    return c.get("/api/devices/collect-status", headers=admin).json()["active"]
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+def test_skip_during_gc_clears_own_queued_mark(shared_redis, stuck):
+    """コンフィグ履歴の整理中（または整理が終わっていない）でスキップしたら、自分の「待ち」を消し、理由に合った文を返す"""
+    from app.services import config_history, device_lock
+    with TestClient(app) as c:
+        admin = login(c)
+        did = _new_device(c, admin, "cst-gc")
+        held = device_lock.make_lock(shared_redis, f"netconfig:collect:{did}")
+        try:
+            tok = _request_collect(c, admin, did)
+            assert _active(c, admin)[did]["state"] == "queued"
+            if stuck:
+                shared_redis.set(config_history.stuck_key(did), "1", ex=60)
+            else:
+                assert held.acquire(blocking=False)  # 整理（git gc）は収集と同じロックを持つ
+                shared_redis.set(config_history.running_key(did), "1", ex=60)
+            res = worker.collect_device_config.apply(args=(did, "manual", "admin"), kwargs={"queued_token": tok}).get()
+            assert res["skipped"] is True and res["success"] is False
+            assert "コンフィグ履歴の整理" in res["error"] and "実行中です" not in res["error"]
+            assert did not in _active(c, admin)
+        finally:
+            shared_redis.delete(config_history.stuck_key(did), config_history.running_key(did))
+            if not stuck:
+                held.release()
+            c.delete(f"/api/devices/{did}", headers=admin)
+
+
+def test_skip_while_another_collect_runs_keeps_its_mark(shared_redis):
+    """同じ機器の収集が実行中・SSH 待ちでスキップしたときは、その収集の印（収集中・待ち）を消さない"""
+    from app.services import device_lock
+    with TestClient(app) as c:
+        admin = login(c)
+        did = _new_device(c, admin, "cst-run")
+        held = device_lock.make_lock(shared_redis, f"netconfig:collect:{did}")
+        try:
+            # 実行中（スケジュールの収集が印とロックを持っている）
+            collect_state.mark(shared_redis, did, "running", "schedule", owner="other-task")
+            assert held.acquire(blocking=False)
+            tok = _request_collect(c, admin, did)
+            a = _active(c, admin)[did]
+            assert a["state"] == "running" and a["triggered_by"] == "schedule"  # 依頼しても「待ち」に戻さない
+            res = worker.collect_device_config.apply(args=(did, "manual", "admin"), kwargs={"queued_token": tok}).get()
+            assert res["skipped"] is True and res["error"] == "同じデバイスの収集が実行中です"
+            a = _active(c, admin)[did]
+            assert a["state"] == "running" and a["triggered_by"] == "schedule"
+            held.release()
+            # ほかの SSH 処理を待っている収集（ロックは放して「待ち」の印を持つ）がある間の依頼も同じ
+            collect_state.mark(shared_redis, did, "queued", "schedule", owner="waiting-task")
+            shared_redis.set(worker._collect_wait_key(did), "waiting-task", ex=60)
+            tok = _request_collect(c, admin, did)
+            res = worker.collect_device_config.apply(args=(did, "manual", "admin"), kwargs={"queued_token": tok}).get()
+            assert res["skipped"] is True
+            v = collect_state.parse(shared_redis.get(collect_state.key(did)))
+            assert v["state"] == "queued" and v["owner"] == "waiting-task"
+        finally:
+            shared_redis.delete(worker._collect_wait_key(did), collect_state.key(did))
+            if held.owned():
+                held.release()
+            c.delete(f"/api/devices/{did}", headers=admin)
+
+
+def test_deleted_device_does_not_leave_queued_mark(shared_redis):
+    """依頼のあとで機器が削除されたら、収集はせず、「待ち」も残さない"""
+    with TestClient(app) as c:
+        admin = login(c)
+        did = _new_device(c, admin, "cst-del")
+        tok = _request_collect(c, admin, did)
+        assert shared_redis.exists(collect_state.key(did))
+        assert c.delete(f"/api/devices/{did}", headers=admin).status_code in (200, 204)
+        res = worker.collect_device_config.apply(args=(did, "manual", "admin"), kwargs={"queued_token": tok}).get()
+        assert res["success"] is False and "not found" in res["error"]
+        assert not shared_redis.exists(collect_state.key(did))
+
+
+def test_clear_if_owner_and_old_values():
+    r = fakeredis.FakeRedis()
+    k = collect_state.key("d1")
+    # 更新前の形（owner なし）の値も読めて、owner では消さない（期限で消える）
+    r.set(k, '{"state": "queued", "since": 1, "triggered_by": "manual"}', ex=60)
+    assert collect_state.parse(r.get(k))["state"] == "queued"
+    assert collect_state.clear_if_owner(r, "d1", "tok") is False and r.exists(k)
+    assert collect_state.clear_if_owner(r, "d1", None) is False and r.exists(k)
+    # 自分の印だけ消す
+    assert collect_state.mark(r, "d2", "queued", "manual", only_if_idle=True, owner="a") is True
+    assert collect_state.mark(r, "d2", "queued", "manual", only_if_idle=True, owner="b") is False  # 上書きしない
+    assert collect_state.clear_if_owner(r, "d2", "b") is False and r.exists(collect_state.key("d2"))
+    assert collect_state.clear_if_owner(r, "d2", "a") is True and not r.exists(collect_state.key("d2"))
+    assert collect_state.clear_if_owner(r, "none", "a") is False
+    broken = mock.Mock()
+    broken.pipeline.side_effect = redis.ConnectionError()
+    assert collect_state.clear_if_owner(broken, "d1", "a") is False
+
+
+def test_retried_task_skip_clears_its_own_retry_mark(shared_redis):
+    """再試行の回がスキップされたら、自分の「再試行待ち」も消す（queued_token を引き継ぐ）"""
+    from app.services import config_history
+    did = "cst-retry-" + uuid.uuid4().hex[:6]
+    collect_state.mark(shared_redis, did, "retry", "manual", owner="tok-1")
+    shared_redis.set(config_history.stuck_key(did), "1", ex=60)
+    try:
+        res = worker.collect_device_config.apply(args=(did, "manual", "admin"), kwargs={"queued_token": "tok-1"}).get()
+        assert res["skipped"] is True and not shared_redis.exists(collect_state.key(did))
+    finally:
+        shared_redis.delete(config_history.stuck_key(did))
+
+
+def test_collect_task_ignores_unknown_kwargs(shared_redis):
+    """後の版で足した引数つきのタスクを受けても TypeError にしない（知らない引数は読み捨てる）"""
+    from app.services import config_history
+    did = "cst-kw-" + uuid.uuid4().hex[:6]
+    shared_redis.set(config_history.stuck_key(did), "1", ex=60)
+    try:
+        res = worker.collect_device_config.apply(args=(did, "manual", "admin"),
+                                                 kwargs={"queued_token": "t", "future_option": 1}).get()
+        assert res["skipped"] is True
+    finally:
+        shared_redis.delete(config_history.stuck_key(did))

@@ -35,6 +35,7 @@ export default function SchedulePage() {
   const [form, setForm] = useState(EMPTY_FORM);
   const [error, setError] = useState("");
   const [formError, setFormError] = useState("");
+  const [creating, setCreating] = useState(false);
 
   const load = () =>
     api.get<Schedule[]>("/schedules/").then((r) => setSchedules(r.data)).catch((e) => setError(errorMessage(e)));
@@ -58,6 +59,7 @@ export default function SchedulePage() {
   const create = async () => {
     setFormError("");
     if (form.target === "tags" && !pickedTags.length) { setFormError("対象のタグを選んでください"); return; }
+    setCreating(true);
     try {
       await api.post("/schedules/", { ...form, tag_ids: form.target === "tags" ? pickedTags.map((t) => t.id) : [] });
       setShowAdd(false);
@@ -66,6 +68,8 @@ export default function SchedulePage() {
       load();
     } catch (e) {
       setFormError(errorMessage(e));
+    } finally {
+      setCreating(false);
     }
   };
 
@@ -96,8 +100,8 @@ export default function SchedulePage() {
       </div>
 
       {showAdd && (
-        <div className="modal-overlay" onClick={() => setShowAdd(false)}>
-          <ModalDialog onClose={() => setShowAdd(false)}>
+        <div className="modal-overlay">
+          <ModalDialog onClose={() => setShowAdd(false)} busy={creating}>
             <p className="modal-title">スケジュール追加</p>
             <div className="form-group">
               <label className="form-label">名前</label>
@@ -144,8 +148,8 @@ export default function SchedulePage() {
             </div>
             {formError && <p className="form-error">{formError}</p>}
             <div className="btn-row">
-              <button className="btn" onClick={() => setShowAdd(false)}>キャンセル</button>
-              <button className="btn btn-primary" onClick={create} disabled={!form.name || !form.cron_expression}>
+              <button className="btn" onClick={() => setShowAdd(false)} disabled={creating}>キャンセル</button>
+              <button className="btn btn-primary" onClick={create} disabled={creating || !form.name || !form.cron_expression}>
                 追加
               </button>
             </div>

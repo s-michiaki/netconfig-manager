@@ -458,7 +458,9 @@ def test_worker_retryable_failures(client, env, redis_):
     with mock.patch.object(worker, "_get_ignore_patterns", side_effect=RuntimeError("db down")), \
             mock.patch.object(worker.collect_device_config, "retry", side_effect=Retry("retry")) as retry:
         assert worker.collect_device_config.apply(args=(d["id"],)).state == "RETRY"
-    assert retry.called and retry.call_args.kwargs["kwargs"] == {"lock_waits": 0, "failures": 1}
+    kw = retry.call_args.kwargs["kwargs"]
+    assert retry.called and {k: kw[k] for k in ("lock_waits", "failures")} == {"lock_waits": 0, "failures": 1}
+    assert kw["queued_token"]  # 再試行でも、自分の状態の印を引き継ぐ
     assert _activity("collect.failed", d["id"])[0][0] == "warning"  # 再試行する失敗は警告
     client.delete(f"/api/devices/{d['id']}", headers=env["admin"])
 

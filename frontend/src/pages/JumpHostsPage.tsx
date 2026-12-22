@@ -79,7 +79,7 @@ function JumpHostModal({ jump, onClose, onSaved }: { jump: JumpHost | null; onCl
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" style={{ width: 520 }} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{isEdit ? `踏み台サーバ編集: ${jump.name}` : "踏み台サーバ追加"}</p>
         <div className="form-group">
@@ -159,7 +159,7 @@ function JumpHostModal({ jump, onClose, onSaved }: { jump: JumpHost | null; onCl
         )}
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={saving}>キャンセル</button>
           <button className="btn btn-primary" onClick={save} disabled={saving || !canSave}>
             {isEdit ? "保存" : "追加"}
           </button>

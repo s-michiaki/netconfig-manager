@@ -43,7 +43,7 @@ export default function BaselineModal({ deviceId, deviceName, commitHash, hash, 
     }
   };
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{clearing ? "基準の解除" : "基準にする"}</p>
         {clearing ? (
@@ -66,7 +66,7 @@ export default function BaselineModal({ deviceId, deviceName, commitHash, hash, 
         )}
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={busy}>キャンセル</button>
           <button className={`btn ${clearing ? "btn-danger" : "btn-primary"}`} disabled={busy} onClick={run}>
             {clearing ? "基準を解除する" : "基準にする"}
           </button>

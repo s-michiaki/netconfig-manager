@@ -122,7 +122,7 @@ function ProfileModal({ profile, options, onClose, onSaved }: {
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" style={{ width: 520 }} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{isEdit ? `認証情報プロファイル編集: ${profile.name}` : "認証情報プロファイル追加"}</p>
         {isEdit && profile.device_count > 0 && (
@@ -241,7 +241,7 @@ function ProfileModal({ profile, options, onClose, onSaved }: {
         )}
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={saving}>キャンセル</button>
           <button className="btn btn-primary" onClick={save} disabled={saving || !canSave}>
             {isEdit ? "保存" : "追加"}
           </button>

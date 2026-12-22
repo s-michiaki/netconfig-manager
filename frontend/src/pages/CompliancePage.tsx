@@ -224,7 +224,7 @@ function ExceptionModal({
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal cmp-modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">例外の登録</p>
         <p className="topo-muted topo-small" style={{ marginBottom: 10 }}>
@@ -283,7 +283,7 @@ function ExceptionModal({
         </div>
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={saving}>キャンセル</button>
           <button className="btn btn-primary" onClick={save} disabled={saving || !canSave}>{saving ? "登録・検査中..." : "登録して再検査"}</button>
         </div>
       </div>
@@ -355,7 +355,7 @@ function RuleModal({
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal cmp-modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{isEdit ? "ルールの編集" : "ルールの追加"}</p>
         <div className="form-group">
@@ -485,7 +485,7 @@ function RuleModal({
         </div>
         {error && <p className="form-error" style={{ marginTop: 10 }}>{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={saving}>キャンセル</button>
           <button className="btn btn-primary" onClick={save} disabled={saving || !canSave}>{saving ? "保存・検査中..." : "保存して検査"}</button>
         </div>
       </div>
@@ -558,7 +558,7 @@ function TemplateModal({
     }
   };
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal cmp-modal cmp-modal-wide" role="dialog" aria-label="テンプレートから追加" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">テンプレートから追加</p>
         <p className="topo-muted topo-small" style={{ marginBottom: 10 }}>
@@ -630,7 +630,7 @@ function TemplateModal({
         </ul>
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={busy}>キャンセル</button>
           <button className="btn btn-primary" onClick={add} disabled={busy || !picked.size}>{busy ? "追加・検査中..." : `${picked.size}件を追加`}</button>
         </div>
       </div>

@@ -83,7 +83,7 @@ function RuleModal({ rule, devices, onClose, onSaved }: {
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal cmp-modal" role="dialog" aria-label={rule ? "ルールの編集" : "ルールの追加"} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{rule ? "無視する行の編集" : "無視する行の追加"}</p>
         <div className="cmp-row3" style={{ gridTemplateColumns: "0.7fr 1.3fr" }}>
@@ -159,7 +159,7 @@ function RuleModal({ rule, devices, onClose, onSaved }: {
         <p className="topo-muted topo-small" style={{ marginTop: 10 }}>{NOTICE}。{HIDDEN_NOTICE}。</p>
         {error && <p className="form-error" style={{ marginTop: 10 }}>{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={busy}>キャンセル</button>
           <button className="btn btn-primary" onClick={save} disabled={busy || !form.pattern || !targetOk}>保存</button>
         </div>
       </div>

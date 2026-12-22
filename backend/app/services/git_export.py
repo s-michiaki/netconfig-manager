@@ -79,6 +79,10 @@ def safe_name(name: str) -> str:
 _URL_USERINFO_FIRST_AT = re.compile(r"(https?://)[^/@\s]+@")  # 以前からの規則（最初の @ まで）
 # 最後の @ まで。@ が 2 つ以上ある（@ を含むパスワード）ときは引用符・<>・?・# でも止めない
 _URL_USERINFO_LAST_AT = re.compile(r"(?i)(https?://)(?:[^/\s@]*+@[^/\s]*|[^/\s\"'<>?#]+)@")
+# パスワードに生の「/」を含む URL（mask_url の (3)）。「host:8443/path@x」のようなポート番号のあとの @ は対象にしない
+#   長さに上限を付ける（長いエラー文でも、URL の始まりごとに末尾まで読み直さない）
+#   ユーザーの部分に [ ] を含めない（IPv6 のホスト https://[::1]:443/x@y をユーザー名と読まない）
+_URL_USERINFO_SLASH = re.compile(r"(?i)(https?://)[^/@\s:\"'<>\[\]]{1,256}:(?!\d*(?:[/\s\"'<>]|$))[^@\s\"'<>]{0,512}@")
 
 
 def mask_url(url: str) -> str:
@@ -89,13 +93,49 @@ def mask_url(url: str) -> str:
     #     「/」・空白の手前で止まるので、エラー文の中の次の URL・文まではのみ込まない。
     #     @ が 1 つだけのときは引用符・<>・?・# の手前でも止まる（パスの無い URL のクエリの @（HTTP://host?q=a@b）で
     #     ホスト名を消さない）。@ が 2 つ以上あるときは止めない（@ と一緒に ? # " などを含むパスワードの後ろを残さない）
-    return _URL_USERINFO_LAST_AT.sub(r"\1***@", _URL_USERINFO_FIRST_AT.sub(r"\1***@", url))
+    # (3) パスワードに生の「/」を含む（https://user:pa/ss@host。エンコードし忘れ）。user: のあとに、ポート番号（数字と /）
+    #     でないものが続き、空白・引用符までに @ があれば、その @ までを伏せる（git はこの URL をそのままエラーに出す）
+    url = _URL_USERINFO_LAST_AT.sub(r"\1***@", _URL_USERINFO_FIRST_AT.sub(r"\1***@", url))
+    # (3) は最初の @ まで。(2) をもう一度通して、伏せた部分に続く @ を含む残り（https://***@ss@host）も伏せる
+    return _URL_USERINFO_LAST_AT.sub(r"\1***@", _URL_USERINFO_SLASH.sub(r"\1***@", url))
+
+
+def mask_setting_url(url: str) -> str:
+    """設定の GIT_EXPORT_URL の表示用（画面・システム状態）。1 つの URL なので、認証情報があれば最後の @ で分ける
+
+    パスワードに @ と / の両方を含む（https://u:p@ss/w@host/r）と、エラー文用の mask_url では後ろが残るため。
+    認証情報があるか（最初の / より前に @ がある、または mask_url が伏せる形）を見てから分けるので、
+    認証情報の無い URL のパスの @（https://host/a@b）ではホスト名を消さない
+    """
+    url = (url or "").strip()
+    scheme, sep, rest = url.partition("://")
+    if not sep or scheme.lower() not in ("http", "https") or "@" not in rest or any(c.isspace() for c in rest):
+        return mask_url(url)
+    if "@" in rest.split("/", 1)[0] or mask_url(url) != url:
+        return f"{scheme}://***@{rest.rsplit('@', 1)[1]}"
+    return url
+
+
+def _setting_secrets() -> list[str]:
+    """設定から読んだ秘密（GIT_EXPORT_URL に埋め込んだパスワード・GIT_EXPORT_TOKEN）。4 文字未満は置き換えない"""
+    vals = [settings.GIT_EXPORT_TOKEN or ""]
+    url = (settings.GIT_EXPORT_URL or "").strip()
+    rest = url.partition("://")[2]
+    if "@" in rest:
+        userinfo = rest.rsplit("@", 1)[0]
+        if ":" in userinfo:
+            pw = userinfo.split(":", 1)[1]
+            vals += [pw, urllib.parse.unquote(pw)]
+    return sorted({v for v in vals if len(v) >= 4}, key=len, reverse=True)
 
 
 def mask_error(text: str) -> str:
     """git のエラー出力・例外の文から、URL の認証情報とプロキシの秘密を伏せる（画面・ログ・通知用）"""
     # 以前の伏せ方（mask_url の (1) → outbound.scrub の以前からの規則）をすべて通してから、(2) でさらに伏せる。
     # (2) を先にすると、Proxy-Authorization: などの目印まで消して、scrub がその後ろを伏せられなくなることがある
+    # 先に、設定から読んだパスワード・トークンを文字列のまま伏せる（どの形の URL・文に入っていても残さない）
+    for sec in _setting_secrets():
+        text = text.replace(sec, "***")
     return mask_url(outbound.scrub(_URL_USERINFO_FIRST_AT.sub(r"\1***@", text)))
 
 
@@ -418,7 +458,7 @@ def sync(r, devices: list[DeviceFile], now: datetime | None = None) -> dict:
     """書き出し用のリポジトリを更新して push する。結果を Redis に残して返す"""
     now = now or utcnow()
     state = load_state(r)
-    result: dict = {"at": now.isoformat(), "url": mask_url(settings.GIT_EXPORT_URL.strip()),
+    result: dict = {"at": now.isoformat(), "url": mask_setting_url(settings.GIT_EXPORT_URL),
                     "branch": settings.GIT_EXPORT_BRANCH}
     try:
         repo = _open_export_repo()

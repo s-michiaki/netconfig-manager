@@ -202,7 +202,7 @@ function MapFormModal({
     }
   };
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{title}</p>
         <div className="form-group">
@@ -215,7 +215,7 @@ function MapFormModal({
         </div>
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={busy}>キャンセル</button>
           <button className="btn btn-primary" onClick={submit} disabled={busy || !name.trim()}>保存</button>
         </div>
       </div>

@@ -330,8 +330,10 @@ def test_update_and_delete_race_does_not_500(ctx, px):
     """同じ機器の更新（タグつき）と削除が同時に来ても 500 にならない（消えていれば 404）"""
     c, admin = ctx["c"], ctx["admin"]
     seen = set()
+    ids: list[str] = []
     for i in range(8):
         d = make(ctx, f"{px}-race{i}", tags=[f"{px}-r"])
+        ids.append(d["id"])
         url, body = f"/api/devices/{d['id']}", {"tags": [f"{px}-r{i}", f"{px}-s"]}
         with ThreadPoolExecutor(2) as ex:
             f_put = ex.submit(lambda u=url, b=body: c.put(u, json=b, headers=admin).status_code)
@@ -342,6 +344,24 @@ def test_update_and_delete_race_does_not_500(ctx, px):
     # （SQLite は外部キーも advisory lock も無いので、行き違いでタグの行が残ることがある。PostgreSQL では残らない）
     # 消えたあとの更新は 404
     assert c.put(url, json={"tags": ["z"]}, headers=admin).status_code == 404
+    # 後片付け: テスト用の SQLite は外部キーを有効にしていない（起動時のマイグレーションの batch_alter_table が
+    # テーブルを作り直すため）ので、行き違いで残った「消えた機器」とタグの結び付きを自分で消す。
+    # 残すと、あとで動くテスト（タグの機器の数を数えるもの）が順番に左右される
+    import asyncio
+
+    from sqlalchemy import delete
+
+    from app.models.device import Device
+
+    async def cleanup():
+        async with AsyncSessionLocal() as db:
+            assert not (await db.execute(select(Device.id).where(Device.id.in_(ids)))).first()  # 機器はすべて消えている
+            await device_tags.lock_tag_writes(db)
+            await db.execute(delete(DeviceTag).where(DeviceTag.device_id.in_(ids)))
+            await device_tags.prune_unused(db)
+            await db.commit()
+            return (await db.execute(select(DeviceTag).where(DeviceTag.device_id.in_(ids)))).first()
+    assert asyncio.run(cleanup()) is None
 
 
 def test_key_length_message_differs_from_forbidden_chars():

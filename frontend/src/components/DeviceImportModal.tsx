@@ -64,7 +64,7 @@ export default function DeviceImportModal({ onClose, onDone }: { onClose: () => 
   const [result, setResult] = useState<ImportResult | null>(null);
   const [done, setDone] = useState<ImportResult | null>(null);
   const [busy, setBusy] = useState(false);
-  const dlg = useModalA11y(onClose, busy || (result != null && done == null));
+  const dlg = useModalA11y(onClose, busy || (result != null && done == null), { backdrop: false }); // 背景のクリックでは閉じない（確認結果が消えるため）
   const [error, setError] = useState("");
   const { platforms } = usePlatforms();
 

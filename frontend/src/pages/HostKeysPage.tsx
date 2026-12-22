@@ -45,7 +45,7 @@ function DeleteDialog({ entry, items, policy, onClose, onDone }: {
     } catch (e) { setError(errorMessage(e)); setBusy(false); }
   };
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" role="dialog" aria-label="SSH ホスト鍵の削除" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">SSH ホスト鍵の削除</p>
         <p className="hist-note">
@@ -92,7 +92,7 @@ function DeleteDialog({ entry, items, policy, onClose, onDone }: {
         )}
         {error && <p className="form-error" role="alert">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={busy}>キャンセル</button>
           <button className="btn btn-danger" onClick={run} disabled={busy}>削除する</button>
         </div>
       </div>

@@ -156,7 +156,7 @@ export default function ApiTokenModal({ onClose }: { onClose: () => void }) {
   const activeCount = items.filter((t) => t.status === "active").length;
 
   return (
-    <div className="modal-overlay" onClick={created ? undefined : onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal apitok-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="API トークン">
         <p className="modal-title">API トークン</p>
         {created ? (
@@ -198,7 +198,7 @@ export default function ApiTokenModal({ onClose }: { onClose: () => void }) {
             </div>
             {error && <p className="form-error">{error}</p>}
             <div className="btn-row">
-              <button className="btn" onClick={onClose}>閉じる</button>
+              <button className="btn" onClick={onClose} disabled={busy}>閉じる</button>
               <button className="btn btn-primary" onClick={create}
                       disabled={busy || !name.trim() || !password || !(Number.isInteger(days) && days >= 1 && days <= limits.maxDays)}>
                 発行

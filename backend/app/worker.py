@@ -370,15 +370,21 @@ def _run_async(coro):
     return asyncio.run(coro)
 
 
-def mark_collect_queued(device_id: str, triggered_by: str = "manual") -> None:
-    """画面に「収集待ち」と出せるよう、収集を依頼した時点で状態を記録する（すでに動いている機器は上書きしない）"""
-    collect_state.mark(_redis(), device_id, "queued", triggered_by, only_if_idle=True)
+def mark_collect_queued(device_id: str, triggered_by: str = "manual") -> str:
+    """画面に「収集待ち」と出せるよう、収集を依頼した時点で状態を記録する（すでに動いている機器は上書きしない）
+
+    返す値（この依頼の印）は、収集のタスクに queued_token として渡す。タスクがスキップしたときに、
+    この依頼が書いた「待ち」だけを消すのに使う（上書きしなかったときは、どの印とも合わないので何も消さない）
+    """
+    owner = collect_state.new_owner()
+    collect_state.mark(_redis(), device_id, "queued", triggered_by, only_if_idle=True, owner=owner)
+    return owner
 
 
 def enqueue_collect(device_id: str, triggered_by: str = "manual", actor: str | None = None, ref: str | None = None):
     """1 台の収集を依頼する"""
-    mark_collect_queued(device_id, triggered_by)
-    return collect_device_config.delay(device_id, triggered_by, actor, ref)
+    owner = mark_collect_queued(device_id, triggered_by)
+    return collect_device_config.delay(device_id, triggered_by, actor, ref, queued_token=owner)
 
 
 async def _get_device(device_id: str) -> DeviceConnectionInfo | None:
@@ -604,7 +610,7 @@ async def _record(event: str, message: str, **kw) -> None:
                  soft_time_limit=COLLECT_TIME_LIMITS[0], time_limit=COLLECT_TIME_LIMITS[1])
 def collect_device_config(
     self, device_id: str, triggered_by: str = "manual", actor: str | None = None, ref: str | None = None,
-    lock_waits: int = 0, failures: int = 0,
+    lock_waits: int = 0, failures: int = 0, queued_token: str | None = None, **_ignored,
 ):
     """単一デバイスのコンフィグを収集する
 
@@ -613,6 +619,10 @@ def collect_device_config(
     lock_waits: 今回の試行で、同じ機器への別の SSH 処理が終わるのを待って再試行した回数（毎回の試行で最大 SSH_LOCK_WAIT 秒。
       失敗の再試行のときは 0 に戻す）
     failures: 失敗による再試行の回数（max_retries と比べる。Celery の request.retries は待った回数も数えるので使わない）
+    queued_token: 依頼したときに「待ち」の印に入れた値（mark_collect_queued の戻り値）。スキップしたときに、
+      自分の印だけを消すのに使う。無いとき（更新前に投入されたタスク）はタスクの ID を使う（依頼の「待ち」は期限で消える）
+    _ignored: 知らない引数は読み捨てる（後の版で引数が増えたとき、更新の途中の古い worker が新しいタスクを受けても
+      TypeError で落とさないため。今回の queued_token には効かない）
     """
     started_at = utcnow()
     actor = _actor(triggered_by, actor)
@@ -620,6 +630,7 @@ def collect_device_config(
     failure_retries = failures
     r = _redis()
     task_id = self.request.id or ""
+    owner = queued_token or task_id  # このタスク（と再試行）が書く状態の印
 
     # 同じ機器の収集が重なると git の index.lock が競合するため、機器単位でロックする。
     # ほかの SSH 処理を待っている収集がある間（収集のロックは放している）も、後から来た依頼はスキップする（以前と同じ動き）
@@ -629,22 +640,33 @@ def collect_device_config(
     # 止められなかった git gc が残っているかもしれない機器は、収集もしない（生きている gc のロックを壊さない）
     gc_stuck = bool(r.exists(config_history.stuck_key(device_id)))
     if gc_stuck or (waiting_by and waiting_by != task_id) or not lock.acquire(blocking=False):
+        # この依頼が付けた「待ち」（再試行の回なら自分の「再試行待ち」・「収集待ち」）だけを消す。
+        # 同じ機器の収集が実行中・待機中なら、印はその収集のもの（owner が違う）なので残る
+        collect_state.clear_if_owner(r, device_id, owner)
         try:
             gc_busy = bool(r.exists(config_history.running_key(device_id)))  # コンフィグ履歴の整理（git gc）中
-            _run_async(_record("collect.skipped", "コンフィグ履歴の整理が終わっていないため、スキップしました" if gc_stuck
-                               else "コンフィグ履歴の整理中のため、スキップしました" if gc_busy
-                               else "同じ機器の収集が実行中のため、スキップしました",
-                               device_id=device_id, device_name=_run_async(_device_name(device_id)),
-                               actor=actor, ref=ref))
+        except redis.exceptions.RedisError:
+            gc_busy = False
+        if gc_stuck:
+            reason, error = ("コンフィグ履歴の整理が終わっていないため、スキップしました",
+                             "コンフィグ履歴の整理が終わっていないため、収集をスキップしました")
+        elif gc_busy:
+            reason, error = ("コンフィグ履歴の整理中のため、スキップしました",
+                             "コンフィグ履歴の整理中のため、収集をスキップしました（整理が終わってから収集してください）")
+        else:
+            reason, error = "同じ機器の収集が実行中のため、スキップしました", "同じデバイスの収集が実行中です"
+        try:
+            _run_async(_record("collect.skipped", reason, device_id=device_id,
+                               device_name=_run_async(_device_name(device_id)), actor=actor, ref=ref))
         except Exception:  # noqa: BLE001 - 記録の失敗で処理を止めない
             logger.exception("アクティビティログの記録に失敗しました")
-        return {"success": False, "skipped": True, "error": "同じデバイスの収集が実行中です"}
+        return {"success": False, "skipped": True, "error": error}
 
     keeper = device_lock.LockKeeper()
     keeper.hold("collect", lock)
     will_retry = wait_for_ssh = False
     device = None
-    collect_state.mark(_redis(), device_id, "running", triggered_by)
+    collect_state.mark(_redis(), device_id, "running", triggered_by, owner=owner)
     try:
         device = _run_async(_get_device(device_id))
         if not device:
@@ -729,9 +751,9 @@ def collect_device_config(
     finally:
         # やり直す場合は「再試行待ち」、SSH ロックを待つ場合は「収集待ち」、それ以外（成功・失敗・例外）は状態を消す
         if will_retry:
-            collect_state.mark(_redis(), device_id, "retry", triggered_by)
+            collect_state.mark(_redis(), device_id, "retry", triggered_by, owner=owner)
         elif wait_for_ssh:
-            collect_state.mark(_redis(), device_id, "queued", triggered_by)
+            collect_state.mark(_redis(), device_id, "queued", triggered_by, owner=owner)
         else:
             collect_state.clear(_redis(), device_id)
         if not wait_for_ssh:
@@ -747,7 +769,7 @@ def collect_device_config(
         r.set(_collect_wait_key(device_id), task_id, ex=COLLECT_WAIT_MARK_TTL)  # 待っている印（後から来た依頼をスキップ）
         try:
             raise self.retry(args=(device_id, triggered_by, actor, ref),
-                             kwargs={"lock_waits": lock_waits + 1, "failures": failures},
+                             kwargs={"lock_waits": lock_waits + 1, "failures": failures, "queued_token": owner},
                              countdown=SSH_LOCK_RETRY_SEC, max_retries=allow)
         except Retry:
             raise
@@ -759,7 +781,8 @@ def collect_device_config(
         try:
             # 失敗の再試行では、待ちの回数を 0 に戻す（次の試行でも、ほかの SSH 処理を最大 SSH_LOCK_WAIT 秒待てる）
             raise self.retry(exc=RuntimeError(result.error), args=(device_id, triggered_by, actor, ref),
-                             kwargs={"lock_waits": 0, "failures": failures + 1}, max_retries=allow)
+                             kwargs={"lock_waits": 0, "failures": failures + 1, "queued_token": owner},
+                             max_retries=allow)
         except Retry:
             raise
         except Exception:  # noqa: BLE001 - 再試行を予約できない。最終の失敗として残す

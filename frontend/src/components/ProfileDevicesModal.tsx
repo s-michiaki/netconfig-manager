@@ -124,7 +124,7 @@ export default function ProfileDevicesModal({ profile, profiles, canWrite, onClo
   };
 
   return (
-    <div className="modal-overlay" onClick={() => { if (!busy) onClose(); }}>
+    <div className="modal-overlay">
       {/* 応答待ちの間は閉じない（付け替えの実行中に閉じると、成功の応答が捨てられて一覧が古いまま残るため） */}
       <div ref={dlg} className="modal" style={{ width: 720 }} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">使っている機器: {profile.name}</p>
@@ -259,7 +259,7 @@ export default function ProfileDevicesModal({ profile, profiles, canWrite, onClo
                 別のプロファイルへ付け替える
               </button>
             )}
-            <button className="btn" onClick={onClose}>閉じる</button>
+            <button className="btn" onClick={onClose} disabled={busy}>閉じる</button>
           </div>
         )}
       </div>

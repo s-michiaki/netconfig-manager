@@ -99,7 +99,7 @@ export default function MfaModal({ enabled, onClose, onChanged }: { enabled: boo
         </div>
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={busy}>キャンセル</button>
           <button className="btn btn-primary" onClick={enable} disabled={busy || code.trim().length < 6}>確認して有効にする</button>
         </div>
       </>
@@ -119,7 +119,7 @@ export default function MfaModal({ enabled, onClose, onChanged }: { enabled: boo
         </div>
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>閉じる</button>
+          <button className="btn" onClick={onClose} disabled={busy}>閉じる</button>
           <button className="btn btn-primary" onClick={start} disabled={busy || !password}>設定を始める</button>
         </div>
       </>
@@ -130,7 +130,7 @@ export default function MfaModal({ enabled, onClose, onChanged }: { enabled: boo
         <p style={{ marginTop: 0 }}><span className="badge badge-success">設定済み</span>　ログインのときに認証アプリのコードを求めます。</p>
         {notice && notice !== "2 段階認証を設定しています" && <p className="topo-small">{notice}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>閉じる</button>
+          <button className="btn" onClick={onClose} disabled={busy}>閉じる</button>
           <button className="btn" onClick={() => { setMode("regen"); setError(""); }}>予備コードを作り直す</button>
           <button className="btn btn-danger" onClick={() => { setMode("disable"); setError(""); }}>解除する</button>
         </div>
@@ -167,7 +167,7 @@ export default function MfaModal({ enabled, onClose, onChanged }: { enabled: boo
   }
 
   return (
-    <div className="modal-overlay" onClick={recovery ? undefined : onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 480 }}>
         <p className="modal-title">2 段階認証</p>
         {body}

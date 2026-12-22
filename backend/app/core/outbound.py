@@ -423,7 +423,13 @@ def scrub(text: str) -> str:
     for u in sorted(set(p.user_forms() if p else []), key=len, reverse=True):
         text = re.sub(r"(?<![A-Za-z0-9._%-])" + re.escape(u) + r"(?=[:@])", "***", text)
     text = re.sub(r"(?i)(proxy-authorization\s*[:=]\s*)[^\r\n,;)]*", r"\1***", text)
-    text = re.sub(r"(?i)\b(basic|bearer)\s+[A-Za-z0-9+/=._-]{6,}", r"\1 ***", text)
+    text = re.sub(r"(?i)\b(basic|bearer)\s+" + _NOT_AUTH_PARAM + r"[A-Za-z0-9+/=._-]{6,}", r"\1 ***", text)
+    # JWT でない Bearer の値（RFC 6750 の ~ や、記号を含むもの）も、空白・引用符・区切りの手前まで伏せる（上の規則の後ろに置き、
+    # 上で伏せた「***」はそのまま）
+    text = _BEARER_ANY.sub(r"\1***", text)
+    # クエリ・引数の token=値・key=値・sig=値 など（Webhook・API の URL が例外の文に入ったとき）
+    text = _SECRET_PARAM.sub(lambda m: f"{m.group(1) or ''}{m.group(2)}=***" if m.group(2)
+                             else f"{m.group(3)}{m.group(4)}=***", text)
     # scheme://user:pass@ の形。2 段にする: (1) 最初の @ まで（以前からの規則。引用符・<>・?・# を含むパスワードも伏せる）
     # (2) 最後の @ まで（@ を含むパスワードも後ろを残さない。(1) の結果をさらに伏せるだけ。「/」・空白の手前で止まる。
     #     @ が 1 つだけのときは引用符・<>・?・# の手前でも止まり、2 つ以上あるときは止めない（@ と一緒に ? # " などを
@@ -437,6 +443,17 @@ def scrub(text: str) -> str:
 #   入力の長さの 2 乗の時間がかかる（ログ・エラー文は外から来るので、遅くできないようにする）。
 #   「://」と後ろ（tail）だけを正規表現で探し、スキームは「://」の手前から後ろ向きに確かめる。後ろに「/」を含まないので、
 #   「://」どうしの範囲は重ならず、元の正規表現と一致する箇所・置き換え方は同じになる
+# Basic・Bearer のあとが「名前=値」（WWW-Authenticate の error=・realm=・error_description= などの認証の引数）なら伏せない
+#   （エラーの理由を残す）。base64 の末尾の「=」「==」（値が続かない）は値の一部として伏せる
+_NOT_AUTH_PARAM = r"(?![A-Za-z_][A-Za-z0-9_-]*=(?![=\s,;']|$))"
+_BEARER_ANY = re.compile(r"(?i)\b(bearer\s+)(?!\*\*\*)" + _NOT_AUTH_PARAM + r"[^\s\"',;)<>]+")
+# 秘密の値を持つクエリ・引数（値は & ・空白・引用符・<>・# の手前まで）。2 つに分ける:
+#   名前だけで秘密と分かるもの（語の頭から。x-api-key・api-key のハイフンも）は、どこにあっても伏せる
+#   意味の広い key・sig は、クエリの中（直前が ? & ;）のときだけ（key=ssh-rsa・foreign key=… などの文を伏せない）
+_SECRET_PARAM = re.compile(
+    r"(?i)(^|[^A-Za-z0-9_-]|(?:^|(?<=[^A-Za-z0-9_]))x-)((?:access_|refresh_|id_)?token|api[_-]?key|signature|secret|"
+    r"client_secret|password|passwd)=(?!\*\*\*)[^&\s\"'<>#]+"
+    r"|([?&;])(key|sig)=(?!\*\*\*)[^&\s\"'<>#]+")
 _URL_USERINFO_FIRST_AT = re.compile(r"://[^/@\s]*@")
 _URL_USERINFO_LAST_AT = re.compile(r"://(?:[^/\s@]*+@[^/\s]*|[^/\s\"'<>?#]*)@")
 _SCHEME_CHAR = re.compile(r"(?i)[a-z0-9+.-]")

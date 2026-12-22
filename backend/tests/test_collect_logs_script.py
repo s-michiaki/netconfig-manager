@@ -239,14 +239,18 @@ def test_redis_password_is_passed_inside_container_and_redacted(env):
 
 
 FAKE_SED = """#!/bin/bash
-# 偽の sed: redact() の 4 つの段を見分け、環境変数 FAKE_SED_FAIL（1〜4）の段だけを失敗させる。
-#   1 = 今までの規則（rules）・今のロケール、2 = rules・LC_ALL=C、3 = 足した規則（more）・今のロケール、4 = more・LC_ALL=C。
-#   rules の段は規則に「PRIVATE KEY」を、more の段は「ncm_url_end」を含む（もう一方には無い）。
+# 偽の sed: redact() の 6 つの段を見分け、環境変数 FAKE_SED_FAIL（1〜6）の段だけを失敗させる。
+#   1 = 行を分ける（split・LC_ALL=C）、2 = 今までの規則（rules）・今のロケール、3 = 行をつなぐ（join・LC_ALL=C）、
+#   4 = rules・LC_ALL=C、5 = 足した規則（more）・今のロケール、6 = more・LC_ALL=C。
+#   split・join の段はラベル ncm_split・ncm_join を、rules の段は規則に「PRIVATE KEY」を、more の段は「ncm_url_end」を含む（ほかの段には無い）。
 #   FAKE_SED_MODE=partial は、伏せ字をしたあとに失敗する（途中で切れる想定）。FAKE_SED_SEEN に通った段を書く
 stage=""
-if [[ "$*" == *"PRIVATE KEY"* ]]; then stage=1; elif [[ "$*" == *ncm_url_end* ]]; then stage=3; fi
+if [[ "$*" == *ncm_split* ]]; then stage=1
+elif [[ "$*" == *ncm_join* ]]; then stage=3
+elif [[ "$*" == *"PRIVATE KEY"* ]]; then stage=2; [ "${LC_ALL:-}" = "C" ] && stage=4
+elif [[ "$*" == *ncm_url_end* ]]; then stage=5; [ "${LC_ALL:-}" = "C" ] && stage=6
+fi
 if [ -n "$stage" ]; then
-  [ "${LC_ALL:-}" = "C" ] && stage=$((stage + 1))
   [ -z "${FAKE_SED_SEEN:-}" ] || echo "$stage" >> "$FAKE_SED_SEEN"
   if [ "$stage" = "${FAKE_SED_FAIL:-}" ]; then
     [ "${FAKE_SED_MODE:-}" = "partial" ] && "$FAKE_REAL_SED" "$@" | head -n 2
@@ -268,7 +272,7 @@ def _fake_sed(tmp_path):
 
 
 def test_fake_sed_tells_the_four_stages_apart(env):
-    """偽の sed が 4 つの段を見分けられること（どの段も、ほかの段と一緒に失敗させていない）"""
+    """偽の sed が 6 つの段を見分けられること（どの段も、ほかの段と一緒に失敗させていない）"""
     tmp_path, e = env
     stubs = _fake_sed(tmp_path)
     seen = tmp_path / "seen.txt"
@@ -276,11 +280,11 @@ def test_fake_sed_tells_the_four_stages_apart(env):
             FAKE_SED_SEEN=str(seen), LC_ALL="en_US.UTF-8")
     assert r.returncode == 0, r.stdout + r.stderr
     stages = seen.read_text().split()
-    # redact の呼び出しごとに 1〜4 が 1 回ずつ
-    assert set(stages) == {"1", "2", "3", "4"} and all(stages.count(x) == stages.count("1") for x in "234"), stages
+    # redact の呼び出しごとに 1〜6 が 1 回ずつ
+    assert set(stages) == set("123456") and all(stages.count(x) == stages.count("1") for x in "23456"), stages
 
 
-@pytest.mark.parametrize("stage", ["1", "2", "3", "4"])
+@pytest.mark.parametrize("stage", ["1", "2", "3", "4", "5", "6"])
 @pytest.mark.parametrize("mode", ["empty", "partial"])
 def test_redact_failure_is_recorded_and_never_leaks_plaintext(env, stage, mode):
     """どの段の sed（1 段だけ）が失敗しても、collect-errors.txt と要約に記録し、平文は出さない。ほかのログは集め続け、終了コードは 0"""
@@ -756,7 +760,7 @@ def _more_slices():
     src = SCRIPT.read_text(encoding="utf-8")
     start = src.index("redact() {")
     func = src[start:src.index("\n}\n", start) + 3]
-    body = func[:func.index('  sed -E "${rules[@]}" | LC_ALL=C sed -E "${rules[@]}"')]
+    body = func[:func.index('  LC_ALL=C sed -E "${split[@]}" | sed -E "${rules[@]}"')]
     script = body + ('  printf "%s\\n" "${more[@]: -1}"; printf "@@\\n"; printf "%s\\n" "${more[@]:2:${#more[@]}-4}"\n}\nredact\n')
     r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
@@ -807,6 +811,118 @@ def test_key_arg_rule_does_not_swallow_following_keys(locale, line):
 def test_redact_a3_review_examples(locale, line, expect):
     out = _redact_bytes((line + "\n").encode(), locale).decode()
     assert out == expect + "\n", out
+
+
+# ---- v1.84.0: 今までの規則（rules）を今のロケールで通す段の前後で、正しくないバイトの所で行を分けてつなぎ直す
+
+def _rules_stage_scripts():
+    """redact() の rules までの定義を取り出し、(1 行のまま rules を通す, 分けて通してつなぐ) の 2 つの bash を返す"""
+    src = SCRIPT.read_text(encoding="utf-8")
+    start = src.index("redact() {")
+    func = src[start:src.index("\n}\n", start) + 3]
+    body = func[:func.index('  LC_ALL=C sed -E "${split[@]}" | sed -E "${rules[@]}"')]
+    whole = body + '  sed -E "${rules[@]}"\n}\nredact "$@"\n'
+    pieces = body + '  LC_ALL=C sed -E "${split[@]}" | sed -E "${rules[@]}" | LC_ALL=C sed "${join[@]}"\n}\nredact "$@"\n'
+    split_join = body + '  LC_ALL=C sed -E "${split[@]}" | LC_ALL=C sed "${join[@]}"\n}\nredact "$@"\n'
+    return whole, pieces, split_join
+
+
+def _random_lines(seed: int, n: int) -> bytes:
+    import random
+    rnd = random.Random(seed)
+    toks = [b"https://", b"http://", b"://", b"u", b"p", b":", b"@", b"/", b" ", b"\t", b'"', b"'", b"?", b"#", b"<",
+            "あ".encode(), "\u3000".encode(), "é".encode(), "ſ".encode(), "日本語".encode(), "\u00a0".encode(),
+            b"\xff", b"\xfe", b"\x80", b"\xbf", b"\xe3\x81", b"\xe3", b"\xc0\x80", b"\xc1", b"\xed\xa0\x80", b"\xe0\x80\x80",
+            b"\xf4\x90\x80\x80", b"\xf8\x88\x80\x80\x80", b"\xfc\x84\x80\x80\x80\x80", b"\xf0\x9f\x98",
+            b"password=", b"token: ", b"secret", b"api_key=", b"HTTPS_PROXY=", b"all_proxy=", b"eyJabcdefghijk.",
+            b"lmnopqrstuvw.", b"gAAAA" + b"x" * 40, b"-----BEGIN RSA PRIVATE KEY-----", b"discord.com/api/webhooks/",
+            b"hooks.slack.com/services/", b"x.environment.api.powerplatform.com", b":443", b"ab", b"Z9", b"-", b".",
+            b",", b";", b"&", b"\x1f", b"\r"]
+    return b"".join(b"".join(rnd.choice(toks) for _ in range(rnd.randint(0, 30))) + b"\n" for _ in range(n))
+
+
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+def test_rules_stage_with_split_lines_is_byte_identical(locale):
+    """行を分けて rules を通してつなぎ直した結果が、1 行のまま通した結果（v1.83.0 まで）とバイト単位で同じ。
+    正しくないバイト（0xff・0xfe・続きのバイトだけ・途中で切れた文字・冗長な形・サロゲート・5・6 バイトの形）を混ぜた行で確かめる"""
+    whole, pieces, _ = _rules_stage_scripts()
+    data = _random_lines(1, 3000) + "末尾に改行の無い行 password=x\udcff".encode("utf-8", "surrogateescape")
+    env = {**os.environ, "LC_ALL": locale}
+    a = subprocess.run(["bash", "-c", whole, "x"], input=data, capture_output=True, timeout=60, env=env)
+    b = subprocess.run(["bash", "-c", pieces, "x"], input=data, capture_output=True, timeout=60, env=env)
+    assert a.returncode == 0 and b.returncode == 0, (a.stderr, b.stderr)
+    assert a.stdout != data          # 規則がちゃんと働く入力であること
+    assert a.stdout == b.stdout
+    # .env の一覧用の規則を足しても同じ
+    extra = "s#(https?://)[^/@[:space:]]+@#\\1***@#g"
+    a = subprocess.run(["bash", "-c", whole, "x", extra], input=data, capture_output=True, timeout=60, env=env)
+    b = subprocess.run(["bash", "-c", pieces, "x", extra], input=data, capture_output=True, timeout=60, env=env)
+    assert a.stdout == b.stdout
+
+
+@pytest.mark.parametrize("data", [
+    b"", b"\n", b"\n\n", b"abc", b"\xff", b"\xff\n", b"\xff\xff\xfe\n\xfe\n", "あ\n".encode(), b"\xe3\x81\n\xe3\x81\x82\xff",
+    b"a\x00b\xff\x00c\n", b"\x80" * 1000 + b"\n", b"x\n\xffy\n\xff\n",
+])
+def test_split_and_join_restore_the_bytes(data):
+    """分けてつなぐだけなら、元のバイト列に戻る（空の行・末尾に改行が無い・行の頭の 0xff・NUL も）"""
+    _, _, split_join = _rules_stage_scripts()
+    r = subprocess.run(["bash", "-c", split_join, "x"], input=data, capture_output=True, timeout=30,
+                       env={**os.environ, "LC_ALL": "C.UTF-8"})
+    assert r.returncode == 0 and r.stdout == data, r.stdout
+
+
+def test_split_and_join_restore_random_bytes():
+    import random
+    rnd = random.Random(7)
+    data = bytes(rnd.choice(b"ab \n\x80\xbf\xc2\xe3\xf0\xf8\xfc\xfe\xff\x81\x82") for _ in range(200_000))
+    _, _, split_join = _rules_stage_scripts()
+    r = subprocess.run(["bash", "-c", split_join, "x"], input=data, capture_output=True, timeout=60,
+                       env={**os.environ, "LC_ALL": "C.UTF-8"})
+    assert r.returncode == 0 and r.stdout == data
+
+
+def test_split_is_off_outside_utf8_locales():
+    """UTF-8 でないロケール（C）では分けない（どのバイトにも規則が一致するので、分けると結果が変わる）"""
+    src = SCRIPT.read_text(encoding="utf-8")
+    start = src.index("redact() {")
+    func = src[start:src.index("\n}\n", start) + 3]
+    body = func[:func.index('  LC_ALL=C sed -E "${split[@]}" | sed -E "${rules[@]}"')]
+    script = body + '  printf "%s\\n" "${split[@]}"\n}\nredact\n'
+    for locale, off in (("C", True), ("C.UTF-8", False)):
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30, env={**os.environ, "LC_ALL": locale})
+        assert (r.stdout.splitlines() == ["-e", ":ncm_split"]) == off, (locale, r.stdout)
+
+
+@pytest.mark.parametrize("stage", ["1", "3"])
+@pytest.mark.parametrize("mode", ["empty", "partial"])
+def test_split_join_failure_never_leaks_plaintext_in_utf8(env, stage, mode):
+    """UTF-8 のロケール（分ける・つなぐ段が働く）で、分ける段・つなぐ段が失敗しても平文を出さない"""
+    tmp_path, e = env
+    stubs = _fake_sed(tmp_path)
+    r = run(e, PATH=f"{stubs}:{os.environ['PATH']}", FAKE_REAL_SED=shutil.which("sed"), FAKE_SED_FAIL=stage,
+            FAKE_SED_MODE=mode, LC_ALL="C.UTF-8")
+    assert r.returncode == 0, r.stdout + r.stderr
+    f = bundle(tmp_path)
+    assert "containers/ncm_backend_1.log: 伏せ字の処理に失敗（中身が欠けている可能性）" in f["collect-errors.txt"]
+    whole = "\n".join(f.values()) + r.stdout
+    for secret in ("abcdefSECRETxyz", "Pg-Secret-99", "Hunter2-plain", "abcDEF123", "SIGEXAMPLE1", "WFIDEXAMPLE1",
+                   "enc-key-value", "jwt-secret-value", "c2lnbmF0dXJlLXZhbHVl", "metrics-token-value", "Dpw", "Epw", "Fpw"):
+        assert secret not in whole, secret
+
+
+@pytest.mark.parametrize("unit, mb", [
+    ("あ" + "a://b:c@ " * 40, 1), ("あ" + "a://b:c@ " * 40, 4),   # 以前の版は 1 MB で 20 秒ほど（rules の最後の URL の規則）
+    ("a://b:c@", 1), ("", 1),                                      # 正しくないバイトが 9 バイトごと・全部が正しくないバイト
+])
+def test_rules_stage_time_with_many_invalid_bytes(unit, mb):
+    """正しい全角文字と正しくないバイトを両方含む長い 1 行で、rules を今のロケールで通す段が行の長さの 2 乗の時間にならない"""
+    piece = unit.encode() + b"\xff"
+    data = piece * ((mb * 1024 * 1024) // len(piece)) + b"\n"
+    out = _redact_bytes(piece * 3 + b"\n", "C.UTF-8")
+    if unit:
+        assert out.count(b"://***@") == 3 * unit.count("://")
+    assert _took(data, reps=1) < 10
 
 
 # ---- 本番の確認で見つかった「正常なのに集められなかったものに出る」3 件

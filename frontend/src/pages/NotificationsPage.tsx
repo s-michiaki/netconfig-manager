@@ -560,7 +560,7 @@ function GroupModal({
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" style={{ width: 620, maxWidth: "95vw" }} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{group ? "ユーザーグループの編集" : "ユーザーグループの作成"}</p>
         <div className="form-group">
@@ -592,7 +592,7 @@ function GroupModal({
         </div>
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={busy}>キャンセル</button>
           <button className="btn btn-primary" onClick={save} disabled={busy || !name.trim()}>保存</button>
         </div>
       </div>

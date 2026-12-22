@@ -135,7 +135,7 @@ function AckModal({ match, onClose, onDone }: { match: Match; onClose: () => voi
     }
   };
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" role="dialog" aria-label="確認済みにする" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">確認済みにする</p>
         <p className="hist-note">
@@ -150,7 +150,7 @@ function AckModal({ match, onClose, onDone }: { match: Match; onClose: () => voi
         </div>
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={busy}>キャンセル</button>
           <button className="btn btn-primary" disabled={busy || !note.trim()} onClick={submit}>確認済みにする</button>
         </div>
       </div>
@@ -417,7 +417,7 @@ function EolModal({ edit, onClose, onDone }: { edit: EolEdit; onClose: () => voi
     }
   };
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" role="dialog" aria-label="サポート終了日の手入力" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">サポート終了日を手入力する（{edit.kind === "os" ? "OS" : "ハードウェア"}）</p>
         <p className="hist-note">
@@ -449,7 +449,7 @@ function EolModal({ edit, onClose, onDone }: { edit: EolEdit; onClose: () => voi
         </div>
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={busy}>キャンセル</button>
           <button className="btn btn-primary" disabled={busy || !eol || (edit.kind === "os" ? !branch.trim() : !model.trim())} onClick={submit}>保存</button>
         </div>
       </div>

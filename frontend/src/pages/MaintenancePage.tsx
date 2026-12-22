@@ -109,7 +109,7 @@ function WindowModal({ win, groups, devices, tags, timezone, onClose, onSaved }:
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal cmp-modal" role="dialog" aria-label={win ? "メンテナンス時間帯の編集" : "メンテナンス時間帯の追加"} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{win ? "メンテナンス時間帯の編集" : "メンテナンス時間帯の追加"}</p>
         {emptied && <p className="form-error" role="alert">対象が削除されています。選び直してください</p>}
@@ -259,7 +259,7 @@ function WindowModal({ win, groups, devices, tags, timezone, onClose, onSaved }:
         </p>
         {error && <p className="form-error" role="alert" style={{ marginTop: 10 }}>{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={busy}>キャンセル</button>
           <button className="btn btn-primary" onClick={save} disabled={busy}>保存</button>
         </div>
       </div>

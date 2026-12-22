@@ -44,7 +44,7 @@ export default function UserMailVerifyModal({ userId, username, onClose }: { use
 
   const items = data?.email_verify ?? [];
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" role="dialog" aria-label={`通知の宛先: ${username}`} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">通知のメールの宛先: {username}</p>
         <p style={{ marginTop: 0, fontSize: 13 }}>
@@ -82,7 +82,7 @@ export default function UserMailVerifyModal({ userId, username, onClose }: { use
         {error && <p className="form-error" role="alert">{error}</p>}
         {msg && <p className="ntf-ok" role="status">{msg}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>閉じる</button>
+          <button className="btn" onClick={onClose} disabled={busy !== ""}>閉じる</button>
         </div>
       </div>
     </div>

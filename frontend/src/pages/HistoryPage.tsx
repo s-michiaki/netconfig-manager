@@ -198,7 +198,7 @@ function CommentModal({ deviceId, commit, editable, onClose, onSaved }: {
     });
   };
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">変更へのコメント</p>
         <p className="hist-note">
@@ -216,7 +216,7 @@ function CommentModal({ deviceId, commit, editable, onClose, onSaved }: {
         {!editable && <p className="hist-note">他の人が書いたコメントは、書いた本人か管理者だけが変更できます。</p>}
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={busy}>キャンセル</button>
           {editable && commit.comment && <button className="btn btn-danger" disabled={busy} onClick={remove}>削除</button>}
           {editable && <button className="btn btn-primary" disabled={busy || !body.trim()} onClick={save}>保存</button>}
         </div>

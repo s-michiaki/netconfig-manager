@@ -95,7 +95,7 @@ function UserModal({
   const canSave = (isEdit ? !password || password.length >= 10 : username && password.length >= 10) && (!needConfirm || !!confirmPw);
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{isEdit ? `ユーザー編集: ${user.username}` : "ユーザー追加"}</p>
         {!isEdit && (
@@ -148,7 +148,7 @@ function UserModal({
         )}
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={saving}>キャンセル</button>
           <button className="btn btn-primary" onClick={save} disabled={saving || !canSave}>
             {isEdit ? "保存" : "追加"}
           </button>
@@ -178,7 +178,7 @@ function MfaResetModal({ user, onClose, onDone }: { user: User; onClose: () => v
     }
   };
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">2 段階認証の解除: {user.username}</p>
         <p style={{ marginTop: 0, fontSize: 13 }}>
@@ -191,7 +191,7 @@ function MfaResetModal({ user, onClose, onDone }: { user: User; onClose: () => v
         </div>
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={busy}>キャンセル</button>
           <button className="btn btn-danger" onClick={submit} disabled={busy || !pw}>解除する</button>
         </div>
       </div>

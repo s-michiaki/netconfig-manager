@@ -129,7 +129,7 @@ function TargetModal({
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{target ? "監視対象の編集" : "監視対象の追加"}</p>
         <div className="form-group">
@@ -153,7 +153,7 @@ function TargetModal({
         </div>
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={busy}>キャンセル</button>
           <button className="btn btn-primary" onClick={save} disabled={busy || !name.trim() || !address.trim()}>保存</button>
         </div>
       </div>
@@ -165,23 +165,28 @@ function TargetModal({
 function CustomManager({
   groups, targets, onClose, onChanged,
 }: { groups: Group[]; targets: Target[]; onClose: () => void; onChanged: () => void }) {
-  const dlg = useModalA11y(onClose);
+  const [busy, setBusy] = useState(false);
+  const dlg = useModalA11y(onClose, busy);
   const [editing, setEditing] = useState<Target | null | "new">(null);
   const [error, setError] = useState("");
   const groupName = (id: string | null) => groups.find((g) => g.id === id)?.name ?? "その他";
 
   const remove = async (t: Target) => {
     if (!confirm(`「${t.name}」(${t.address}) を削除しますか？`)) return;
+    setBusy(true);
+    setError("");
     try {
       await api.delete(`/ping/targets/${t.id}`);
       onChanged();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setBusy(false);
     }
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" style={{ width: 720, maxWidth: "95vw" }} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">追加した監視対象（登録機器以外の IP）</p>
         {editing && (
@@ -206,8 +211,8 @@ function CustomManager({
                   <td>{groupName(t.group_id)}</td>
                   <td style={{ color: "var(--color-muted)" }}>{t.description}</td>
                   <td style={{ whiteSpace: "nowrap", textAlign: "right" }}>
-                    <button className="btn btn-sm" onClick={() => setEditing(t)}>編集</button>{" "}
-                    <button className="btn btn-sm btn-danger" onClick={() => remove(t)}>削除</button>
+                    <button className="btn btn-sm" disabled={busy} onClick={() => setEditing(t)}>編集</button>{" "}
+                    <button className="btn btn-sm btn-danger" disabled={busy} onClick={() => remove(t)}>削除</button>
                   </td>
                 </tr>
               ))}
@@ -216,8 +221,8 @@ function CustomManager({
         </div>
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>閉じる</button>
-          <button className="btn btn-primary" onClick={() => setEditing("new")}>＋ 追加</button>
+          <button className="btn" onClick={onClose} disabled={busy}>閉じる</button>
+          <button className="btn btn-primary" disabled={busy} onClick={() => setEditing("new")}>＋ 追加</button>
         </div>
       </div>
     </div>
@@ -245,7 +250,7 @@ function SelectModal({
   const over = sel.size > data.max_targets;
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" style={{ width: 640, maxWidth: "95vw" }} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">監視する対象を選ぶ</p>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>

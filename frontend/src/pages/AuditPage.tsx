@@ -397,7 +397,7 @@ function Player({ session, onClose }: { session: TerminalSessionItem; onClose: (
   }, [session.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal audit-player" onClick={(e) => e.stopPropagation()}>
         <div className="audit-player-head">
           <div>
@@ -477,7 +477,7 @@ function TextViewer({ session, line, onClose }: { session: TerminalSessionItem; 
   const save = () => downloadFile(`/audit/terminal-sessions/${session.id}/text`, { download: true },
     `terminal_${session.device_name ?? "device"}.txt`).catch((e) => setError(errorMessage(e)));
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal audit-player" onClick={(e) => e.stopPropagation()}>
         <div className="audit-player-head">
           <div>

@@ -7,7 +7,9 @@ import type { RefObject } from "react";
  *  - 開いたとき、中の最初の操作できる要素（無ければダイアログ自体）へフォーカス。閉じたら開く前の要素へ戻す
  *  - Tab / Shift+Tab はダイアログの中で回る
  *  - role="dialog"・aria-modal="true"・aria-labelledby（`.modal-title` の id。aria-label が既にあれば付けない）を補う
- * 背景のクリックで閉じるかどうかは、これまでどおり各モーダルの overlay の onClick が決める
+ *  - 背景（`.modal-overlay`）のクリックで閉じる。「背景の上で押して、背景の上で離したとき」だけ（中で文字を選んでいて、背景の上でマウスを離したときは閉じない）
+ * 通信中（`busy`）は、Esc・背景のクリックのどちらでも閉じない。「キャンセル」「閉じる」ボタンは、各モーダルが `disabled={busy}` にする
+ * 背景のクリックで閉じない画面（CSV 一括登録）は `backdrop: false` を渡す。各モーダルの overlay に onClick は書かない
  */
 
 const FOCUSABLE = [
@@ -68,6 +70,7 @@ export function focusablesIn(root: HTMLElement): HTMLElement[] {
 export function useModalA11y<T extends HTMLElement = HTMLDivElement>(
   onClose: () => void,
   busy = false,
+  opts: { backdrop?: boolean } = {},
 ): RefObject<T> {
   const ref = useRef<T>(null);
   // 最新の値を、listener の付け直しなしで読む
@@ -76,6 +79,7 @@ export function useModalA11y<T extends HTMLElement = HTMLDivElement>(
   if (opener.current === undefined) opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const latest = useRef({ onClose, busy });
   latest.current = { onClose, busy };
+  const backdropRef = useRef(opts.backdrop !== false); // 開いた時点の値（途中で変えない）
 
   useEffect(() => {
     const el = ref.current;
@@ -130,13 +134,41 @@ export function useModalA11y<T extends HTMLElement = HTMLDivElement>(
       }
     };
     document.addEventListener("keydown", onKey);
+
+    // 背景のクリック: 押した場所も離した場所も背景のときだけ閉じる（click の target は、押した場所と離した場所の共通の親になるため、
+    // 中から背景へドラッグして離したときも背景になってしまう。mousedown の場所を別に見る）
+    const overlay = backdropRef.current ? el.closest<HTMLElement>(".modal-overlay") : null;
+    let downOnOverlay: boolean | null = null; // null: mousedown が無い（キーボードやスクリプトからのクリック）
+    let upOnOverlay: boolean | null = null;
+    const onDown = (e: MouseEvent) => { downOnOverlay = e.target === overlay; upOnOverlay = null; };
+    const onUp = (e: MouseEvent) => { upOnOverlay = e.target === overlay; };
+    const onClick = (e: MouseEvent) => {
+      const ok = downOnOverlay !== false && upOnOverlay !== false;
+      downOnOverlay = null; upOnOverlay = null;
+      if (e.target !== overlay || !ok || !top()) return;
+      if (!latest.current.busy) latest.current.onClose();
+    };
+    // キャプチャで付ける（中の部品＝xterm などが mousedown・mouseup を stopPropagation しても、押した場所・離した場所を見失わない）
+    overlay?.addEventListener("mousedown", onDown, true);
+    overlay?.addEventListener("mouseup", onUp, true);
+    overlay?.addEventListener("click", onClick);
     return () => {
+      overlay?.removeEventListener("mousedown", onDown, true);
+      overlay?.removeEventListener("mouseup", onUp, true);
+      overlay?.removeEventListener("click", onClick);
       document.removeEventListener("keydown", onKey);
       const i = stack.findIndex((m) => m.id === id);
       if (i >= 0) stack.splice(i, 1);
       if (back && back.isConnected) back.focus();
     };
   }, []);
+
+  // 通信中を読み上げにも伝える
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (busy) el.setAttribute("aria-busy", "true"); else el.removeAttribute("aria-busy");
+  }, [busy]);
 
   return ref;
 }

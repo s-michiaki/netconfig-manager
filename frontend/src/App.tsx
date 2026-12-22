@@ -1,14 +1,14 @@
 import { ComponentType, lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Link, Navigate, Route, Routes, useLocation } from "react-router-dom";
-import { api, clearToken, errorMessage, getToken, setToken } from "./api/client";
+import { api, clearToken, getToken } from "./api/client";
 import { AuthProvider, PERM, Perm, RequirePerm, useAuth } from "./auth";
 import ApiTokenModal from "./components/ApiTokenModal";
 import FirstPasswordChange from "./components/FirstPasswordChange";
 import MfaModal from "./components/MfaModal";
+import PasswordModal from "./components/PasswordModal";
 import { IdleGuard } from "./idle";
 import DevicesPage from "./pages/DevicesPage";
 import LoginPage from "./pages/LoginPage";
-import { useModalA11y } from "./useModal";
 
 /**
  * 画面ごとに分割して必要なときだけ読み込む（初回表示を軽くする。構成図の React Flow・ターミナルの xterm.js など）
@@ -145,90 +145,6 @@ function writeNavOpen(username: string | undefined, ids: string[]) {
   } catch {
     /* 保存できなくても、この画面を開いている間は効く */
   }
-}
-
-function PasswordModal({ onClose }: { onClose: () => void }) {
-  const dlg = useModalA11y(onClose);
-  const [current, setCurrent] = useState("");
-  const [next, setNext] = useState("");
-  const [revokeTokens, setRevokeTokens] = useState(false);
-  const [error, setError] = useState("");
-  const [done, setDone] = useState(false);
-  const [allRevokeTokens, setAllRevokeTokens] = useState(false);
-
-  const submit = async () => {
-    setError("");
-    try {
-      const r = await api.post("/auth/change-password", {
-        current_password: current, new_password: next, revoke_api_tokens: revokeTokens,
-      });
-      // 変更前のトークンは無効になるので、返ってきた新しいトークンに差し替える
-      setToken(r.data.access_token);
-      setDone(true);
-    } catch (err) {
-      setError(errorMessage(err));
-    }
-  };
-  // すべての端末（この画面も）からログアウトする。開いているターミナル・Ping 監視も切れる
-  const logoutAll = async () => {
-    if (!confirm("すべての端末からログアウトしますか？\nこの画面を含め、ログイン中の画面・開いているターミナルがすべて切れます。"
-      + (allRevokeTokens ? "API トークンもすべて失効します。" : ""))) return;
-    setError("");
-    try {
-      await api.post("/auth/logout-all", { revoke_api_tokens: allRevokeTokens });
-      clearToken();
-      window.location.href = "/login";
-    } catch (err) {
-      setError(errorMessage(err));
-    }
-  };
-
-  return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
-        <p className="modal-title">パスワード変更</p>
-        {done ? (
-          <p style={{ marginBottom: 16 }}>パスワードを変更しました。</p>
-        ) : (
-          <>
-            <p className="topo-muted topo-small" style={{ marginTop: 0 }}>変更すると、ほかの端末のログインは切れます（この画面はそのまま使えます）。</p>
-            <div className="form-group">
-              <label className="form-label">現在のパスワード</label>
-              <input type="password" value={current} onChange={(e) => setCurrent(e.target.value)} />
-            </div>
-            <div className="form-group">
-              <label className="form-label">新しいパスワード（10文字以上）</label>
-              <input type="password" value={next} onChange={(e) => setNext(e.target.value)} />
-            </div>
-            <label className="form-check" style={{ marginBottom: 12 }}>
-              <input type="checkbox" checked={revokeTokens} onChange={(e) => setRevokeTokens(e.target.checked)} />
-              API トークンもすべて失効させる（漏れた疑いがあるとき。使っているスクリプトは止まります）
-            </label>
-            {error && <p className="form-error">{error}</p>}
-          </>
-        )}
-        <div className="account-sessions">
-          <p className="form-label" style={{ marginBottom: 4 }}>ほかの端末のログイン</p>
-          <p className="topo-muted topo-small" style={{ marginTop: 0 }}>
-            ほかの PC などでログインしたままのときや、トークンが漏れた疑いがあるときに使います（パスワードは変わりません）。
-          </p>
-          <label className="form-check" style={{ marginBottom: 8 }}>
-            <input type="checkbox" checked={allRevokeTokens} onChange={(e) => setAllRevokeTokens(e.target.checked)} />
-            API トークンも失効させる
-          </label>
-          <button className="btn btn-danger btn-sm" onClick={logoutAll}>すべての端末からログアウト</button>
-        </div>
-        <div className="btn-row">
-          <button className="btn" onClick={onClose}>閉じる</button>
-          {!done && (
-            <button className="btn btn-primary" onClick={submit} disabled={!current || next.length < 10}>
-              変更
-            </button>
-          )}
-        </div>
-      </div>
-    </div>
-  );
 }
 
 function Layout() {

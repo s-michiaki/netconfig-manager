@@ -189,7 +189,7 @@ function DeviceModal({
   const canSave = form.name && form.hostname && authValid && timeoutValid;
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{isEdit ? "デバイス編集" : "デバイス追加"}</p>
         {lockTarget && (
@@ -408,7 +408,7 @@ function DeviceModal({
         </label>
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>キャンセル</button>
+          <button className="btn" onClick={onClose} disabled={saving}>キャンセル</button>
           <button className="btn btn-primary" onClick={handleSubmit} disabled={saving || !canSave}>
             {isEdit ? "保存" : "追加"}
           </button>
@@ -479,7 +479,7 @@ function GroupManagerModal({
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div ref={dlg} className="modal grp-modal" onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">グループの管理</p>
         {groups.length === 0 && !editing && (
@@ -542,7 +542,7 @@ function GroupManagerModal({
         )}
         {error && <p className="form-error" style={{ marginTop: 10 }}>{error}</p>}
         <div className="btn-row">
-          <button className="btn" onClick={onClose}>閉じる</button>
+          <button className="btn" onClick={onClose} disabled={busy}>閉じる</button>
         </div>
       </div>
     </div>
