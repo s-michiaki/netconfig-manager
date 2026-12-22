@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.credential_profiles import fits_encrypted
 from app.api.deps import require
 from app.core.database import get_db
 from app.core.permissions import Perm
@@ -28,7 +29,9 @@ router = APIRouter()
 TEST_INTERVAL_SEC = 60  # テストメールの最短の間隔（管理者ごと）
 
 Str = Annotated[str, StringConstraints(strip_whitespace=True, max_length=255)]
-Secret = Annotated[str, StringConstraints(max_length=1000)]
+# 暗号化後に列へ収まる長さ
+Secret = Annotated[str, fits_encrypted(*(MailServer.__table__.c[f] for f in (
+    "password", "ms_client_secret", "google_client_secret")))]
 
 
 class MailServerIn(BaseModel):

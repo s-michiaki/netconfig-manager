@@ -1,4 +1,5 @@
 """構成図（トポロジー）API のテスト"""
+import json
 import sqlite3
 import uuid
 
@@ -288,3 +289,59 @@ def test_claim_version_on_postgresql():
     finally:
         stop()
     assert sorted(results) == [False, True] and version == 2
+
+
+@pytest.mark.parametrize("column", ["data", "logical_data"])
+def test_unreadable_data_is_not_overwritten(ctx, column, caplog):
+    """保存データを読めない構成図は、空の図を返さずエラーにして、上書き・複製もしない"""
+    c, op, devs = ctx["c"], ctx["op"], ctx["devs"]
+    name = f"b-{uuid.uuid4().hex[:6]}"
+    m = c.post("/api/topology/maps", json={"name": name}, headers=op).json()
+    url = f"/api/topology/maps/{m['id']}"
+    broken = '{"nodes": [{"id": "n1", "type": "unknown", "x": 0, "y": 0}], "edges": []}'
+    db = sqlite3.connect(f"{TMP}/t.db")
+    db.execute(f"update topology_maps set {column} = ? where id = ?", (broken, m["id"]))
+    db.commit()
+
+    r = c.get(url, headers=op)
+    assert r.status_code == 500 and "保存データを読めません" in r.json()["detail"]
+    assert m["id"] in caplog.text
+    assert c.get(f"{url}/status", headers=op).status_code == 500
+    for body in ({"data": sample(devs)}, {"logical": sample(devs)}, {"name": name + "-x"}):
+        assert c.put(url, json={"version": 1, **body}, headers=op).status_code == 500
+    assert c.post("/api/topology/maps", json={"name": name + "-c", "copy_from": m["id"]}, headers=op).status_code == 500
+    row = db.execute(f"select name, version, {column} from topology_maps where id = ?", (m["id"],)).fetchone()
+    assert row == (name, 1, broken)
+    lst = c.get("/api/topology/maps", headers=op)
+    assert lst.status_code == 200 and name + "-c" not in [x["name"] for x in lst.json()]
+    assert c.delete(url, headers=op).status_code == 204  # 削除はできる
+    db.close()
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "1e999"])
+@pytest.mark.parametrize("node", ['{"id": "n1", "type": "cloud", "x": %s, "y": 0}', '{"id": "n1", "x": %s, "y": 0}'])
+def test_non_finite_coordinates_are_rejected(ctx, value, node):
+    c, op = ctx["c"], ctx["op"]
+    m = c.post("/api/topology/maps", json={"name": f"n-{uuid.uuid4().hex[:6]}"}, headers=op).json()
+    body = '{"version": 1, "data": {"nodes": [%s], "edges": []}}' % (node % value)
+    r = c.put(f"/api/topology/maps/{m['id']}", content=body,
+              headers={**op, "Content-Type": "application/json"})
+    assert r.status_code == 422, r.text
+
+
+def test_unreadable_data_log_is_short(ctx, caplog):
+    """壊れたノードが多くても、ログは件数と先頭の場所・理由だけ（入力の値は出さない）"""
+    c, op = ctx["c"], ctx["op"]
+    m = c.post("/api/topology/maps", json={"name": f"big-{uuid.uuid4().hex[:6]}"}, headers=op).json()
+    node = '{"id": "n%d", "type": "unknown-marker", "x": 0, "y": 0, "label": "label-marker"}'
+    broken = json.dumps({"nodes": [json.loads(node % i) for i in range(500)], "edges": []})
+    db = sqlite3.connect(f"{TMP}/t.db")
+    db.execute("update topology_maps set data = ? where id = ?", (broken, m["id"]))
+    db.commit()
+    caplog.clear()
+    assert c.get(f"/api/topology/maps/{m['id']}", headers=op).status_code == 500
+    log = next(r.getMessage() for r in caplog.records if m["id"] in r.getMessage())
+    assert "500 件" in log and "nodes.4.type" in log and "nodes.5." not in log
+    assert "marker" not in log and len(log) < 2000
+    assert c.delete(f"/api/topology/maps/{m['id']}", headers=op).status_code == 204
+    db.close()

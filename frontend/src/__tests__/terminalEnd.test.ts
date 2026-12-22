@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { fmtDetailValue } from "../auditFormat";
-import { closeMessage, endKindLabel, isConnectFailure, TERMINAL_END_LABELS } from "../terminalEnd";
+import { closeMessage, endKindLabel, isConnectFailure, recordingStoppedShort, recordingStoppedText, TERMINAL_END_LABELS } from "../terminalEnd";
 
 describe("endKindLabel: ターミナルの記録の終了の理由", () => {
   it("種類のコードを名前にする", () => {
@@ -67,5 +67,14 @@ describe("fmtDetailValue: 監査ログの詳細の reason", () => {
 
   it("種類の一覧は backend と同じ 16 種類", () => {
     expect(Object.keys(TERMINAL_END_LABELS)).toHaveLength(16);
+  });
+});
+
+describe("途中までの記録の、止まった理由", () => {
+  it("理由に合わせた文にし、分からないときは理由を書かない", () => {
+    expect(recordingStoppedText("limit")).toContain("上限に達した");
+    expect(recordingStoppedText("write_failed")).toContain("書き込めなかった");
+    for (const v of [null, undefined, "other"]) expect(recordingStoppedText(v)).toBe("途中までの記録です");
+    expect(["limit", "write_failed", null].map(recordingStoppedShort)).toEqual(["上限", "書き込み失敗", "途中まで"]);
   });
 });

@@ -24,7 +24,7 @@ from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
-from app.api.credential_profiles import key_info
+from app.api.credential_profiles import fits_encrypted, key_info
 from app.api.deps import can_read_secrets, effective_permissions, get_current_user, redact_or_fail, require
 from app.api.monitoring import delete_device_monitoring
 from app.core.config import settings
@@ -90,8 +90,9 @@ Host = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256, pattern=r"^[A-Za-z0-9.:_\-\[\]%]+$")
 ]
 Username = Annotated[str, StringConstraints(min_length=1, max_length=128)]
-# 暗号化後に VARCHAR(256) に収まる長さに制限
-Secret = Annotated[str, StringConstraints(max_length=100)]
+# 暗号化後に列へ収まる長さに制限
+Secret = Annotated[str, StringConstraints(max_length=100),
+                   fits_encrypted(*(Device.__table__.c[f] for f in ("password", "key_passphrase", "enable_secret")))]
 Port = Annotated[int, Field(ge=1, le=65535)]
 PrivateKey = Annotated[str, StringConstraints(max_length=MAX_PRIVATE_KEY_LENGTH)]
 # 応答待ち時間（秒）。worker のタスクの時間の上限（worker.py の MAX_READ_TIMEOUT）はこの上限で計算している

@@ -55,7 +55,7 @@ describe("デバイス管理: 段階表示（1000 台）", () => {
     expect(cards()).toHaveLength(1000);
     expect(screen.queryByRole("button", { name: /さらに表示/ })).toBeNull();
     expect(screen.queryByTestId("staged-note")).toBeNull(); // 全部描いたら案内は消える
-  });
+  }, 20_000); // 1000 台を描くので、負荷の高い環境では既定の 5 秒を超える
 
   it("IntersectionObserver が使えるときは、番兵が見えたら続きを足す（ボタンは出さない）", async () => {
     let fire: () => void = () => undefined;

@@ -441,6 +441,12 @@ function MyTab({ deviceGroups }: { deviceGroups: DeviceGroup[] }) {
     return () => { alive = false; };
   }, [load]);
 
+  // 宛先の確認の操作のあとは状態の表示だけを更新する（入力中の値は変えない）
+  // 失敗は呼び出し元（確認のパネル）が表示する
+  const refreshStatus = async () => {
+    setData((await api.get<MyNotification>("/notifications/me")).data);
+  };
+
   const save = async () => {
     setBusy(true); setError(""); setMsg("");
     try {
@@ -510,7 +516,7 @@ function MyTab({ deviceGroups }: { deviceGroups: DeviceGroup[] }) {
       {mode === "custom" && (
         <div className="ntf-section">
           <TargetForm current={data} form={form} setForm={setForm} deviceGroups={deviceGroups} idPrefix="me" />
-          <EmailVerifyPanel items={data.email_verify ?? []} sending={verifySent} onChanged={() => { setVerifySent(null); return load(); }} />
+          <EmailVerifyPanel items={data.email_verify ?? []} sending={verifySent} onChanged={() => { setVerifySent(null); return refreshStatus(); }} />
           <LastResult n={data} />
         </div>
       )}

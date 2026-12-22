@@ -5,6 +5,7 @@ import { CsvButton } from "../components/CsvButton";
 import { downloadCsv } from "../fileDownload";
 import HelpLink from "../components/HelpLink";
 import RedactedNote from "../components/RedactedNote";
+import { useLatest } from "../useLatest";
 
 /**
  * アクティビティログ: システムで起きたこと（収集の結果・スケジュールの実行・違反の発生・通知の送信など）
@@ -113,16 +114,19 @@ export default function ActivityPage() {
       setError(errorMessage(e));
     }
   };
+  const latest = useLatest();
   const load = useCallback(async (o: number) => {
+    const current = latest();
     setError("");
     try {
       const r = await api.get<Page>("/activity/logs", { params: { ...filters(), limit: PAGE_SIZE, offset: o } });
+      if (!current()) return; // 条件を変える前の応答
       setPage(r.data);
       setOffset(o);
     } catch (e) {
-      setError(errorMessage(e));
+      if (current()) setError(errorMessage(e));
     }
-  }, [filters]);
+  }, [filters, latest]);
 
   useEffect(() => {
     load(0);

@@ -33,7 +33,17 @@ case "$1" in
     shift 2
     case "$1" in
       pg_dump) [ -n "$FAKE_PGFAIL" ] && exit 1; echo "PGDMP fake dump" ;;
-      tar) tar -C "$FAKE_EMPTY" -cf - . ;;
+      tar)
+        # FAKE_TAR_SHORT: 出力が途中で切れる（書いた大きさは全体のまま）。FAKE_TAR_REMOVED: 読む前に消えたファイルの知らせ
+        if [ -n "${FAKE_TAR_SHORT:-}" ]; then tar -C "$FAKE_EMPTY" --totals -cf - . | head -c "$FAKE_TAR_SHORT"
+        else tar -C "$FAKE_EMPTY" --totals -cf - .; fi
+        [[ "$*" == *"/app/configs "* ]] && [ -n "${FAKE_TAR_REMOVED:-}" ] && echo "tar: ./dev1/x: File removed before we read it" >&2
+        # FAKE_TAR_RC: コンフィグ履歴（/app/configs）の取り出しの終了コード。FAKE_TAR_TIMES 回目まで返し、そのあとは成功
+        # FAKE_TAR_CUT: 書庫のあとに壊れた中身を出す（最後まで読めない書庫）
+        if [[ "$*" == *"/app/configs "* ]] && [ -n "${FAKE_TAR_RC:-}" ]; then
+          printf 'x\n' >> "$FAKE_LOG.tar"
+          if [ "$(wc -l < "$FAKE_LOG.tar")" -le "${FAKE_TAR_TIMES:-99}" ]; then exit "$FAKE_TAR_RC"; fi
+        fi ;;
       python) shift 3
         # FAKE_HANG: 応答しない backend（秒数だけ待つ）。FAKE_EXEC_RC: exec 自体の失敗（コンテナが止まっているときの 125 など）
         [ -n "${FAKE_HANG:-}" ] && sleep "$FAKE_HANG"
@@ -620,3 +630,124 @@ def test_outbound_ca_after_pkcs12_is_not_dropped(env):
     with tarfile.open(fileobj=io.BytesIO(inner)) as t:
         assert t.getnames() == ["certs-outbound/single.pem", "certs-outbound/zz-last.pem"]
     assert "p12.crt は証明書として読めない" in r.stdout
+
+
+def _fake_sleep(tmp_path, e) -> dict:
+    """取り直しの前の待ちを待たない"""
+    d = tmp_path / "sleepbin"
+    d.mkdir(exist_ok=True)
+    (d / "sleep").write_text("#!/bin/bash\nexit 0\n")
+    (d / "sleep").chmod(0o755)
+    return {**e, "PATH": f"{d}:{e['PATH']}"}
+
+
+def _tar_calls(tmp_path) -> int:
+    return len((tmp_path / "report.log.tar").read_text().splitlines())
+
+
+def test_changed_file_while_reading_is_retried(env):
+    """コンテナ内の tar が 1（読んでいる間にファイルが変わった）なら取り直す"""
+    tmp, e = env
+    r = run(_fake_sleep(tmp, e), FAKE_TAR_RC="1", FAKE_TAR_TIMES="2")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _tar_calls(tmp) == 3 and r.stdout.count("秒おいて取り直します") == 2
+    assert "このまま続けます" not in r.stdout
+    assert len(list((tmp / "backups").glob("*.tar.gz"))) == 1
+
+
+def test_file_changing_every_time_continues_with_warning_when_readable(env):
+    tmp, e = env
+    r = run(_fake_sleep(tmp, e), FAKE_TAR_RC="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _tar_calls(tmp) == 3 and "書庫は最後まで読めるため、このまま続けます" in r.stdout
+    assert arg(reports(tmp)[-1], "--status") == "ok" and len(list((tmp / "backups").glob("*.tar.gz"))) == 1
+
+
+def test_unreadable_archive_after_retries_fails(env):
+    """3 回とも 1 で、書庫を最後まで読めないときは失敗（1 を無視するだけにしない）"""
+    tmp, e = env
+    e = _fake_sleep(tmp, e)
+    fake = Path(e["CONTAINER_CMD"])
+    fake.write_text(fake.read_text().replace('else tar -C "$FAKE_EMPTY" --totals -cf - .; fi\n',
+                                         'else echo broken-archive; echo "Total bytes written: 15" >&2; fi\n'))
+    r = run(e, FAKE_TAR_RC="1")
+    assert r.returncode != 0 and "書庫を最後まで読めません" in r.stderr
+    assert not list((tmp / "backups").glob("*.tar.gz"))
+    assert arg(reports(tmp)[-1], "--status") == "failed"
+
+
+def test_tar_error_is_not_retried(env):
+    tmp, e = env
+    r = run(_fake_sleep(tmp, e), FAKE_TAR_RC="2")
+    assert r.returncode == 2 and _tar_calls(tmp) == 1
+    assert not list((tmp / "backups").glob("*.tar.gz"))
+    assert "終了コード 2" in reports(tmp)[-1]
+
+
+def test_missing_env_file_is_warned_and_reported(env):
+    """.env が無くても作る（終了コードは 0）が、暗号鍵が入らないことを知らせる"""
+    tmp, e = env
+    r = run(e)
+    assert "--env-missing" not in reports(tmp)[-1] and ".env がありません" not in r.stdout
+    assert json.loads((tmp / "backups" / "last-result.json").read_text())["env_missing"] is False
+    (tmp / "install" / ".env").unlink()
+    r = run(e)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert ".env がありません" in r.stdout and ".env が入っていないバックアップです" in r.stdout
+    assert "--env-missing" in reports(tmp)[-1]
+    assert json.loads((tmp / "backups" / "last-result.json").read_text())["env_missing"] is True
+    # 古い backend（引数を知らない）には、引数なしで送り直す
+    n = len(reports(tmp))
+    r = run(e, FAKE_REJECT_ARG="--env-missing")
+    assert r.returncode == 0 and len(reports(tmp)) == n + 1 and "--env-missing" not in reports(tmp)[-1]
+    assert ".env が無いという注意は伝えられませんでした" in r.stdout
+
+
+def test_removed_files_are_retried_more_and_reported(env):
+    """消えたファイルは書庫から欠ける（tar -tf は通る）。5 回まで取り直し、最後まで 1 なら欠けた可能性を結果に載せる"""
+    tmp, e = env
+    r = run(_fake_sleep(tmp, e), FAKE_TAR_RC="1", FAKE_TAR_REMOVED="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _tar_calls(tmp) == 5 and "欠けたファイルがある可能性" in r.stdout
+    assert "File removed before we read it" in r.stderr
+    assert "--files-changed" in reports(tmp)[-1]
+    assert json.loads((tmp / "backups" / "last-result.json").read_text())["files_changed"] is True
+    [archive] = (tmp / "backups").glob("*.tar.gz")
+    with tarfile.open(archive) as t:
+        assert not [n for n in t.getnames() if n.endswith(".err")]
+
+
+def test_removed_once_then_ok_is_not_flagged(env):
+    tmp, e = env
+    r = run(_fake_sleep(tmp, e), FAKE_TAR_RC="1", FAKE_TAR_TIMES="3", FAKE_TAR_REMOVED="1")
+    assert r.returncode == 0 and _tar_calls(tmp) == 4
+    assert "--files-changed" not in reports(tmp)[-1]
+    assert json.loads((tmp / "backups" / "last-result.json").read_text())["files_changed"] is False
+
+
+@pytest.mark.parametrize("rc", [None, "1"])
+def test_truncated_output_fails(env, rc):
+    """コンテナの中で書いた大きさより短い書庫は、項目の境目で切れて tar -tf が通っても失敗にする"""
+    tmp, e = env
+    (tmp / "empty" / "a.txt").write_text("a")
+    extra = {"FAKE_TAR_RC": rc} if rc else {}
+    r = run(_fake_sleep(tmp, e), FAKE_TAR_SHORT="1536", **extra)
+    assert r.returncode != 0 and "途中で切れています" in r.stderr
+    assert not list((tmp / "backups").glob("*.tar.gz"))
+    assert arg(reports(tmp)[-1], "--status") == "failed"
+
+
+def test_missing_env_file_keeps_old_backups(env):
+    """.env が無いと保存日数などが既定に戻るので、古いバックアップ（コピー先も）を消さない"""
+    tmp, e = env
+    dest = tmp / "nas"
+    dest.mkdir()
+    (tmp / "backups").mkdir()
+    olds = [d / "netconfig-backup-20200101-000000.tar.gz" for d in (tmp / "backups", dest)]
+    for old in olds:
+        old.write_text("old")
+        os.utime(old, (1_600_000_000, 1_600_000_000))
+    (tmp / "install" / ".env").unlink()
+    r = run(e, BACKUP_COPY_DIR=str(dest), BACKUP_COPY_REQUIRE_MOUNT="false")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert all(old.exists() for old in olds) and "保存日数の設定も読めていない" in r.stdout

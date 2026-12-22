@@ -29,6 +29,9 @@
 #                                               DB のダンプとコンフィグ履歴が入るだけの空きが要る（/tmp が tmpfs の環境で溢れないよう /var/tmp）
 #
 # 結果は backend コンテナの app.tools.backup_report でアプリに伝える（画面「システム状態」・異常の通知）。
+# 取り出し中にファイルが変わった（コンテナ内の tar の終了コード 1）ときは、数秒おいて計 3 回（ファイルが消えた回があれば 5 回）まで
+# 取り直す。それでも 1 なら、書庫を最後まで読めることを確かめたうえで、欠けた可能性を結果に載せて続ける（2 以上は失敗）。
+# .env が無いときは、警告して作り結果の報告にも載せる。古いバックアップは削除しない（保存日数などの設定を読めていないため）。
 # 終了コード: 0 = 成功、1 = 失敗（バックアップを作れなかった）、2 = サーバー内には作れたが、外部への保管に失敗
 #
 # ※ .env（DEVICE_ENCRYPTION_KEY）と証明書の秘密鍵を含むため、バックアップは root だけが読めるようにしている。
@@ -109,6 +112,8 @@ POST_STATUS="none"
 OFFSITE_MSG=""
 REPORTED=0
 PASS_WEAK=0           # 1 = 暗号化のパスフレーズのファイルが root（実行者）だけが読める形でない（止めずに知らせる）
+ENV_MISSING=0         # 1 = .env が無く、バックアップに暗号鍵が入っていない（止めずに知らせる）
+FILES_CHANGED=0       # 1 = 取り出し中にファイルが変わり続けた（欠けたファイルがある可能性。止めずに知らせる）
 
 json_str() { # JSON の文字列にする（\ と " と改行を逃がす）
   local s="${1//\\/\\\\}"
@@ -128,19 +133,22 @@ report() { # $1 = ok / failed, $2 = 文
     {
       printf '{"at": %s, "status": %s, "file": %s, "size": %s, "seconds": %s, ' \
         "$(json_str "$(date '+%F %T %z')")" "$(json_str "$status")" "$(json_str "$file")" "$size" "$secs"
-      printf '"copy": %s, "copy_dir": %s, "post": %s, "encrypted": %s, "passphrase_weak": %s, "message": %s}\n' \
+      printf '"copy": %s, "copy_dir": %s, "post": %s, "encrypted": %s, "passphrase_weak": %s, "env_missing": %s, "files_changed": %s, "message": %s}\n' \
         "$(json_str "$COPY_STATUS")" "$(json_str "$BACKUP_COPY_DIR")" "$(json_str "$POST_STATUS")" \
         "$([ "$ENCRYPTED" = yes ] && echo true || echo false)" "$([ "$PASS_WEAK" -eq 1 ] && echo true || echo false)" \
-        "$(json_str "$msg")"
+        "$([ "$ENV_MISSING" -eq 1 ] && echo true || echo false)" \
+        "$([ "$FILES_CHANGED" -eq 1 ] && echo true || echo false)" "$(json_str "$msg")"
     } > "$RESULT_FILE" 2>/dev/null || true
   fi
   if [ -z "$BACKEND" ]; then
     log "[WARN] backend のコンテナが無いため、結果を画面に伝えられません（$RESULT_FILE に記録しました）"
     return 0
   fi
-  # パスフレーズのファイルの注意は、弱いときだけ付ける（ふだんの呼び出しの形は変えない）
-  local extra=()
-  [ "$PASS_WEAK" -eq 0 ] || extra=(--passphrase-weak)
+  # パスフレーズのファイル・.env・取り出し中の変化の注意は、当てはまるときだけ付ける（ふだんの呼び出しの形は変えない）
+  local extra=() notes=""
+  if [ "$PASS_WEAK" -eq 1 ]; then extra+=(--passphrase-weak); notes="パスフレーズのファイルの注意"; fi
+  if [ "$ENV_MISSING" -eq 1 ] && [ "$status" = "ok" ]; then extra+=(--env-missing); notes="${notes:+$notes・}.env が無いという注意"; fi
+  if [ "$FILES_CHANGED" -eq 1 ] && [ "$status" = "ok" ]; then extra+=(--files-changed); notes="${notes:+$notes・}取り出し中の変化の注意"; fi
   # 標準入力は渡さない（-i なし）。止まったままにならないよう時間を区切る
   send_report() {
     timeout "$REPORT_TIMEOUT" "$CONTAINER_CMD" exec "$BACKEND" python -m app.tools.backup_report result --status "$status" \
@@ -165,10 +173,10 @@ report() { # $1 = ok / failed, $2 = 文
     log "[WARN] backend のコンテナが動いていないため、結果を画面に伝えられませんでした（$RESULT_FILE に記録しました）"
     return 0
   fi
-  # backend のコンテナが古い版（--passphrase-weak を知らない。backup.sh だけが新しい）と、引数のエラーで失敗する。
+  # backend のコンテナが古い版（--passphrase-weak などの注意の引数を知らない。backup.sh だけが新しい）と、引数のエラーで失敗する。
   # 結果の報告を落とさないよう、その引数なしでもう一度送る（パスフレーズの注意はログと last-result.json には残る）
   if [ ${#extra[@]} -gt 0 ] && send_report; then
-    log "[WARN] 結果を画面に伝えましたが、パスフレーズのファイルの注意は伝えられませんでした（backend が古い版で引数を受け付けない可能性。setup.sh で更新してください）"
+    log "[WARN] 結果を画面に伝えましたが、${notes}は伝えられませんでした（backend が古い版で引数を受け付けない可能性。setup.sh で更新してください）"
     return 0
   fi
   log "[WARN] 結果を画面に伝えられませんでした（backend のコンテナは動いていますが、報告のコマンドが失敗しました。$RESULT_FILE に記録しました）"
@@ -288,15 +296,60 @@ $CONTAINER_CMD exec "$DB" pg_dump -U netconfig -d netconfig -Fc --no-owner > "$W
 
 # コンフィグ履歴（機器ごとの Git リポジトリ）・known_hosts・ターミナルの記録
 STAGE="コンフィグ履歴などの取り出し"
-$CONTAINER_CMD exec "$BACKEND" tar -C /app/configs -cf - . > "$WORK/configs.tar"
-$CONTAINER_CMD exec "$BACKEND" tar -C /data/ssh -cf - . > "$WORK/ssh.tar"
+# コンテナの中のディレクトリを書庫にして取り出す（引数: コンテナ内のディレクトリ 出力先）
+#   tar の終了コード 1 は「読んでいる間にファイルが変わった・消えた」（収集・ターミナルの記録と重なった）。数秒おいて取り直す。
+#   消えたファイル（File removed before we read it）は書庫から欠けるので、そういう回があれば取り直しを増やす。
+#   最後まで 1 なら、書庫を最後まで読めることを確かめたうえで、欠けた可能性を知らせて続ける（DB のダンプごと捨てない）。2 以上は失敗
+#   出力が途中で切れていないことは、コンテナの中の tar が書いた大きさ（--totals）と、受け取ったファイルの大きさを比べて確かめる
+#   （項目の境目で切れた書庫は tar -tf では分からない）
+TAR_TRIES=3
+TAR_TRIES_REMOVED=5  # 消えたファイルがあった回があるとき
+TAR_RETRY_WAIT=5     # 秒
+fetch_tar() {
+  local try rc max="$TAR_TRIES" err="$2.err" written size
+  for ((try = 1; ; try++)); do
+    rc=0
+    $CONTAINER_CMD exec "$BACKEND" tar -C "$1" --totals -cf - . > "$2" 2> "$err" || rc=$?
+    { grep -v '^Total bytes written:' "$err" || true; } | head -20 >&2
+    if [ "$rc" -gt 1 ]; then rm -f "$err"; return "$rc"; fi
+    written=$(sed -n 's/^Total bytes written: \([0-9][0-9]*\).*/\1/p' "$err" | tail -1)
+    size=$(stat -c %s "$2")
+    if [ "$written" != "$size" ]; then
+      log "[ERROR] $1 の書庫が途中で切れています（コンテナの中で書いた大きさ ${written:-不明}、受け取った大きさ $size バイト）" >&2
+      rm -f "$err"
+      return 1
+    fi
+    if [ "$rc" -eq 0 ]; then rm -f "$err"; return 0; fi
+    ! grep -q 'File removed before we read it' "$err" || max="$TAR_TRIES_REMOVED"
+    [ "$try" -lt "$max" ] || break
+    log "[WARN] $1 の取り出し中にファイルが変わりました。$TAR_RETRY_WAIT 秒おいて取り直します（$try/$max 回目）"
+    sleep "$TAR_RETRY_WAIT"
+  done
+  rm -f "$err"
+  if ! tar -tf "$2" >/dev/null; then
+    log "[ERROR] $1 の書庫を最後まで読めません" >&2
+    return 1
+  fi
+  FILES_CHANGED=1
+  log "[WARN] $1 は $try 回とも取り出し中にファイルが変わりました（または消えました）。書庫は最後まで読めるため、このまま続けます"
+  log "       （欠けたファイルがある可能性・途中の内容のファイルがある可能性があります）"
+}
+fetch_tar /app/configs "$WORK/configs.tar"
+fetch_tar /data/ssh "$WORK/ssh.tar"
 if [ "$BACKUP_TERMINAL_LOGS" = "true" ]; then
-  $CONTAINER_CMD exec "$BACKEND" tar -C /data/terminal-logs -cf - . > "$WORK/terminal-logs.tar"
+  fetch_tar /data/terminal-logs "$WORK/terminal-logs.tar"
 fi
 
 # 設定（.env・証明書）
 STAGE=".env・証明書の取り出し"
-[ -f "$INSTALL_DIR/.env" ] && cp -p "$INSTALL_DIR/.env" "$WORK/env"
+if [ -f "$INSTALL_DIR/.env" ]; then
+  cp -p "$INSTALL_DIR/.env" "$WORK/env"
+else
+  ENV_MISSING=1
+  log "[WARN] $INSTALL_DIR/.env がありません。このバックアップには暗号鍵（DEVICE_ENCRYPTION_KEY）が入らず、"
+  log "       これだけでは機器のパスワードを復号できません。.env を戻してから、もう一度実行してください"
+  log "       保存先・暗号化・保存日数の設定も読めていないため（既定値で動いています）、古いバックアップは削除しません"
+fi
 if compgen -G "$INSTALL_DIR/certs/*" >/dev/null; then
   tar -C "$INSTALL_DIR" -cf "$WORK/certs.tar" certs
 fi
@@ -416,7 +469,10 @@ prune() {
   find "$1" -mindepth 1 -maxdepth 1 -type f "${names[@]}" -mtime +"$2" ! -inum "$latest" -print0 -delete \
     | tr '\n\0' '?\n' | sed "s/^/$(date '+%F %T') [INFO] 削除: /"
 }
-prune "$BACKUP_DIR" "$BACKUP_KEEP_DAYS" || log "[WARN] 古いバックアップの削除に失敗しました（$BACKUP_DIR）"
+# .env が無いと保存日数が既定に戻り、残すはずの（鍵の入った）古いバックアップを消しかねないので、削除しない
+if [ "$ENV_MISSING" -eq 0 ]; then
+  prune "$BACKUP_DIR" "$BACKUP_KEEP_DAYS" || log "[WARN] 古いバックアップの削除に失敗しました（$BACKUP_DIR）"
+fi
 
 # ---- サーバー外への保管 1: マウントした場所（NAS など）へのコピー
 # コピー先の失敗は return 1 で返し、理由を OFFSITE_MSG に入れる（set -e では止めない）
@@ -449,7 +505,9 @@ copy_offsite() {
     return 1
   fi
   log "[INFO] コピーしました: $dir/$name"
-  prune "$dir" "$BACKUP_COPY_KEEP_DAYS" || log "[WARN] コピー先の古いバックアップの削除に失敗しました（$dir）"
+  if [ "$ENV_MISSING" -eq 0 ]; then
+    prune "$dir" "$BACKUP_COPY_KEEP_DAYS" || log "[WARN] コピー先の古いバックアップの削除に失敗しました（$dir）"
+  fi
   return 0
 }
 
@@ -484,6 +542,8 @@ if [ -n "$BACKUP_POST_COMMAND" ]; then
 fi
 
 report ok "$OFFSITE_MSG"
+[ "$ENV_MISSING" -eq 0 ] || log "[WARN] .env が入っていないバックアップです（機器のパスワードは復号できません）"
+[ "$FILES_CHANGED" -eq 0 ] || log "[WARN] 取り出し中にファイルが変わったバックアップです（欠けたファイルがある可能性があります）"
 if [ "$COPY_STATUS" = "failed" ] || [ "$POST_STATUS" = "failed" ]; then
   log "[WARN] サーバー内のバックアップは作成しましたが、外部への保管に失敗しました"
   exit 2

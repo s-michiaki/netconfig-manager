@@ -344,13 +344,24 @@ async def check_backup(now: datetime, redis_ok: bool = True) -> Component:
         return Component("backup", label, "warn",
                          f"{int((now - ok_at).total_seconds() // 3600)} 時間バックアップが成功していません"
                          "（タイマーが止まっている可能性があります）", detail, items=["stale"])
+    # 外部への保管の失敗と、中身の欠け（.env・ファイル）は別の問題なので、重なったら全部を出す
+    problems: list[tuple[str, str]] = []  # （文, items のキー）
     failed = [name for key, name in (("copy", "外部へのコピー"), ("post", "後処理のコマンド"))
               if last.get(key) == "failed"]
     if failed:
         msg = last.get("message") or ""
-        return Component("backup", label, "warn",
-                         f"サーバー内には保存しましたが、{'と'.join(failed)}に失敗しました" + (f": {msg}" if msg else ""),
-                         detail, items=[f"offsite:{at}"])
+        problems.append((f"サーバー内には保存しましたが、{'と'.join(failed)}に失敗しました" + (f": {msg}" if msg else ""),
+                         f"offsite:{at}"))
+    if last.get("env_missing"):
+        problems.append(("前回のバックアップには .env が無いため、暗号鍵（DEVICE_ENCRYPTION_KEY）が入っていません。"
+                         "機器のパスワードを復号できないバックアップです（.env を戻してから、もう一度実行してください）",
+                         "env_missing"))
+    if last.get("files_changed"):
+        problems.append(("注意: 前回のバックアップは取り出し中にファイルが変わった／消えたため、欠けている可能性があります"
+                         "（収集やターミナルを使っていないときに、もう一度実行してください）", "files_changed"))
+    if problems:
+        return Component("backup", label, "warn", "。".join(text for text, _ in problems), detail,
+                         items=[item for _, item in problems])
     if last.get("passphrase_weak"):
         # パスフレーズのファイルをほかの人が読める・所有者が違う（backup.sh が確かめて伝える。バックアップは止めない。#39 の 8）
         return Component("backup", label, "warn",

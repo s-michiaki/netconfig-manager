@@ -2,7 +2,8 @@
 
 root /usr/share/nginx/html;
 index index.html;
-client_max_body_size 1m;
+# CSV の一括登録（画面と backend の上限は 1MB）は multipart の付加分だけ大きくなるので、余裕を持たせる
+client_max_body_size 2m;
 server_tokens off;
 
 # セキュリティヘッダー（server に書くと、add_header の無い location すべてに付く。

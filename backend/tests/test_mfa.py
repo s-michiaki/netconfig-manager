@@ -376,3 +376,56 @@ def test_setup_during_enable_does_not_leave_pending(monkeypatch):
                 return u.mfa_enabled, u.mfa_pending
         assert asyncio.run(pending()) == (True, None)
         assert c.delete(f"/api/users/{uid}", headers=admin).status_code == 204
+
+
+def _wide(s: str) -> str:
+    """半角の英数字・記号を全角にする（日本語入力のまま打った形）"""
+    return "".join(chr(ord(ch) + 0xFEE0) for ch in s)
+
+
+def test_verify_accepts_fullwidth_digits_and_never_raises():
+    """全角の数字は半角に直して照合する。ほかの文字の数字は、例外ではなく不一致"""
+    secret = totp.new_secret()
+    code = totp.code_at(secret, 100)
+    now = 100 * totp.PERIOD
+    assert totp.verify(secret, _wide(code), now=now) == 100
+    assert totp.verify(secret, _wide(code[:3]) + "\u3000" + code[3:], now=now) == 100
+    assert totp.verify(secret, _wide(code), last_step=100, now=now) is None  # 全角でも 2 度は使えない
+    arabic = "".join(chr(0x0660 + int(d)) for d in code)
+    for bad in (arabic, "一二三四五六", "\ud800", code + "1", code[:5]):
+        assert totp.verify(secret, bad, now=now) is None, ascii(bad)
+    # 貼り付けに混ざる見えない文字・似たハイフンは無視する（ゼロ幅の空白・右から左の印・BOM・U+2011）
+    assert totp.verify(secret, f"\u200f{code[:3]}\u200b\u2011{code[3:]}\ufeff", now=now) == 100
+    # 予備コードのハッシュは、保存済みのもの（英小文字と数字だけの SHA-256）から変わらない
+    import hashlib
+    for v in ("abcd-2345", "ABCD2345", "ab\u200bcd\u20112345", "\u200eabcd\u20132345", _wide("abcd-2345")):
+        assert totp.looks_like_recovery(v)
+        assert totp.hash_recovery(v) == hashlib.sha256(b"abcd2345").hexdigest()
+    rec = totp.new_recovery_codes()[0]
+    assert totp.looks_like_recovery(_wide(rec)) and totp.hash_recovery(_wide(rec)) == totp.hash_recovery(rec)
+
+
+def test_fullwidth_codes_through_api():
+    with TestClient(app, raise_server_exceptions=False) as c:
+        admin = {"Authorization": "Bearer " + _token(c, "admin", "initial-pass-123").json()["access_token"]}
+        name = f"mfaw-{uuid.uuid4().hex[:6]}"
+        uid = c.post("/api/users/", json={"username": name, "password": "password-1234", "role": "operator"},
+                     headers=admin).json()["id"]
+        h = {"Authorization": "Bearer " + _token(c, name, "password-1234").json()["access_token"]}
+        s = c.post("/api/auth/mfa/setup", json={"password": "password-1234"}, headers=h).json()
+        r = c.post("/api/auth/mfa/enable", json={"code": _wide(_now_code(s["secret"]))}, headers=h)
+        assert r.status_code == 200, r.text
+        rec = r.json()["recovery_codes"][0]
+
+        def verify(code):
+            mfa_token = _token(c, name, "password-1234").json()["mfa_token"]
+            return c.post("/api/auth/mfa/verify", json={"mfa_token": mfa_token, "code": code}).status_code
+        code = _now_code(s["secret"], 1)
+        assert verify("٠" * 6) == 401  # 半角に直らない数字は「コードの誤り」（監査ログにも残る）
+        assert verify(_wide(code)) == 200
+        assert verify(code) == 401  # 全角で使ったコードを、半角でもう一度使うことはできない
+        assert verify(_wide(rec)) == 200
+        assert verify(rec) == verify(_wide(rec)) == 401  # 予備コードも 1 回だけ
+        fails = c.get("/api/audit/logs", params={"action": "auth.login_failed", "username": name}, headers=admin).json()
+        assert fails["total"] == 4
+        c.delete(f"/api/users/{uid}", headers=admin)

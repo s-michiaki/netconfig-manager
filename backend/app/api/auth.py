@@ -123,6 +123,10 @@ async def login(
     request: Request, form_data: OAuth2PasswordRequestForm = Depends(), db: AsyncSession = Depends(get_db)
 ):
     ip = client_ip(request)
+    # NUL は PostgreSQL の文字列に入れられない（検索も監査ログの保存も DB のエラーになる）。そのようなユーザー名は
+    # 存在しないので、検索せずに「存在しないユーザー名」と同じに扱う（試行の数え方・照合の時間・応答も同じ）
+    has_nul = "\x00" in form_data.username
+    log_name = form_data.username.replace("\x00", "\ufffd")[:64]
     # 照合の前に試行を数え、上限を超えたらパスワードを照合せずに止める（存在しないユーザー名でも同じ応答）。
     # 照合の後に数えると、同時に送られた大量のリクエストがすべて照合まで進んでしまう
     wait, newly = await login_limit.begin_attempt(form_data.username, ip)
@@ -130,7 +134,7 @@ async def login(
         await record_now(
             db,
             make_log(
-                "auth.login_locked", username=form_data.username[:64], ip=ip, success=False,
+                "auth.login_locked", username=log_name, ip=ip, success=False,
                 detail={"unit": "接続元" if newly == ["ip"] else "ユーザー名と接続元" if newly == ["user"] else "両方",
                         "minutes": settings.LOGIN_LOCK_MIN},
             ),
@@ -141,8 +145,9 @@ async def login(
             detail=f"ログインの失敗が続いたため、一時的にログインできません。{-(-wait // 60)} 分ほど待ってから再度お試しください",
             headers={"Retry-After": str(wait)},
         )
-    result = await db.execute(select(User).where(User.username == form_data.username))
-    user = result.scalar_one_or_none()
+    user = None
+    if not has_nul:
+        user = (await db.execute(select(User).where(User.username == form_data.username))).scalar_one_or_none()
     hashed = user.hashed_password if user else DUMMY_HASH
     # bcrypt は重い処理なのでイベントループを塞がないようスレッドで実行
     ok = await run_in_threadpool(verify_password, form_data.password, hashed)
@@ -151,7 +156,7 @@ async def login(
         await record_now(
             db,
             make_log(
-                "auth.login_failed", username=form_data.username[:64], ip=ip,
+                "auth.login_failed", username=log_name, ip=ip,
                 detail={"reason": reason}, success=False,
             ),
         )
@@ -505,17 +510,33 @@ async def change_password(
     user: User = Depends(require_session),
     db: AsyncSession = Depends(get_db),
 ):
+    checked_hash, checked_version = user.hashed_password, user.token_version or 0
     # 現在のパスワードの照合は、ログインと同じ回数の制限の中で行う（#28）
     await confirm_password(db, request, user, payload.current_password, action="auth.password_change",
                            what="パスワード変更", status_code=400, target=_self_target(user))
     if user.must_change_password and payload.new_password == payload.current_password:
         # 求められた変更（初期のパスワード・管理者が設定したパスワード）を、同じ値のまま済ませられないように
         raise HTTPException(status_code=400, detail="新しいパスワードは、現在のパスワードと違うものにしてください")
-    user.hashed_password = await run_in_threadpool(hash_password, payload.new_password)
+    new_hash = await run_in_threadpool(hash_password, payload.new_password)
+    # 照合とハッシュの計算の間に、管理者のリセット・強制ログアウトや別の変更が済んでいたら、上書きしない。
+    # 照合したときのハッシュと token_version のままの行だけを書き換える、条件付きの UPDATE で不可分に行う
+    t = User.__table__
+    done = await db.execute(update(t).where(
+        t.c.id == user.id, t.c.hashed_password == checked_hash,
+        func.coalesce(t.c.token_version, 0) == checked_version,
+    ).values(hashed_password=new_hash, must_change_password=False))
+    if done.rowcount != 1:
+        log = make_log("auth.password_change", user=user, ip=client_ip(request), success=False, **_self_target(user),
+                       detail={"reason": "処理中に、パスワードかログインの状態がほかの操作で変わった"})
+        await db.rollback()
+        await record_now(db, log)
+        raise HTTPException(status_code=409, detail="処理中に、パスワードかログインの状態がほかの操作で変わったため、"
+                                                    "変更しませんでした。ログインし直してからやり直してください")
+    set_committed_value(user, "hashed_password", new_hash)
     detail: dict = {}
     if user.must_change_password:
         # 求められていた変更（初期管理者の最初のログイン・管理者のリセットのあと）を済ませた
-        user.must_change_password = False
+        set_committed_value(user, "must_change_password", False)
         detail["required_change"] = True
     if payload.revoke_api_tokens:
         detail["revoked_tokens"] = await api_tokens.revoke_all(db, user.id)

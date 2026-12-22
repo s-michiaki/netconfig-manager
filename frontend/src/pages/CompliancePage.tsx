@@ -195,8 +195,9 @@ function ExceptionModal({
   const suggestions = allowPattern
     ? Array.from(new Set(details.map((d) => patternFromDetail(rule, d)).filter((x): x is string => !!x)))
     : [];
-  const effectiveMode = !deviceId ? "pattern" : mode;
-  const canSave = reason.trim() && (effectiveMode === "device" || pattern.trim());
+  // 該当箇所の指定が使えないルールは、機器を選んで除外する
+  const effectiveMode = !allowPattern ? "device" : !deviceId ? "pattern" : mode;
+  const canSave = reason.trim() && (effectiveMode === "device" ? !!deviceId : !!pattern.trim());
 
   const addSuggestion = (p: string) => {
     const parts = pattern ? pattern.split("|") : [];
@@ -238,7 +239,7 @@ function ExceptionModal({
         <div className="form-group">
           <label className="form-label" htmlFor="x-device">対象の機器</label>
           <select id="x-device" value={deviceId} onChange={(e) => setDeviceId(e.target.value)}>
-            {allowPattern && <option value="">全機器（該当箇所の指定が必要）</option>}
+            <option value="">{allowPattern ? "全機器（該当箇所の指定が必要）" : "機器を選択"}</option>
             {candidates.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
           </select>
         </div>
@@ -836,6 +837,11 @@ export default function CompliancePage() {
       && (!groupFilter || groupOf.get(x.device_id) === groupFilter)),
     [results, deviceFilter, sevFilter, groupFilter, groupOf]
   );
+  // グループを変えたとき、絞り込み中の機器がそのグループに無ければ機器の絞り込みを外す（見えない絞り込みを残さない）
+  const changeGroup = (groupId: string) => {
+    setGroupFilter(groupId);
+    if (groupId && deviceFilter && groupOf.has(deviceFilter) && groupOf.get(deviceFilter) !== groupId) setParams({});
+  };
   const deviceName = summary?.devices.find((d) => d.device_id === deviceFilter)?.name;
   const violatingDevices = summary?.devices.filter((d) => d.fail_count > 0).length ?? 0;
   const unchecked = summary?.devices.filter((d) => !d.checked).length ?? 0;
@@ -905,7 +911,7 @@ export default function CompliancePage() {
             <div className="audit-filters">
               <label className="audit-field">
                 <span className="form-label">グループ</span>
-                <select value={groupFilter} onChange={(e) => setGroupFilter(e.target.value)}>
+                <select value={groupFilter} onChange={(e) => changeGroup(e.target.value)}>
                   <option value="">すべて</option>
                   {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
                   <option value={UNGROUPED}>未分類</option>
@@ -916,7 +922,7 @@ export default function CompliancePage() {
                 <select value={deviceFilter} onChange={(e) => setParams(e.target.value ? { device: e.target.value } : {})}>
                   <option value="">すべて</option>
                   {summary?.devices.filter((d) => d.fail_count && inGroup(d.device_id)).map((d) => <option key={d.device_id} value={d.device_id}>{d.name}</option>)}
-                  {deviceFilter && !summary?.devices.some((d) => d.device_id === deviceFilter && d.fail_count) && (
+                  {deviceFilter && !summary?.devices.some((d) => d.device_id === deviceFilter && d.fail_count && inGroup(d.device_id)) && (
                     <option value={deviceFilter}>{deviceName ?? "（選択中の機器）"}</option>
                   )}
                 </select>
@@ -991,7 +997,7 @@ export default function CompliancePage() {
           <div className="audit-filters">
             <label className="audit-field">
               <span className="form-label">グループ</span>
-              <select value={groupFilter} onChange={(e) => setGroupFilter(e.target.value)}>
+              <select value={groupFilter} onChange={(e) => changeGroup(e.target.value)}>
                 <option value="">すべて</option>
                 {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
                 <option value={UNGROUPED}>未分類</option>

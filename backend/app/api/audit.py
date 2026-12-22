@@ -1,14 +1,16 @@
 """監査ログの閲覧 API（管理者のみ）"""
+import json
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Annotated
 from zoneinfo import ZoneInfo
 
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -76,6 +78,8 @@ class TerminalSessionItem(BaseModel):
     end_kind: str | None = None
     bytes_out: int
     truncated: bool
+    # 途中までの記録（truncated）の、止まった理由（limit / write_failed）。分からないとき（以前の記録など）は None
+    recording_stopped: str | None = None
     has_recording: bool = False
     has_text: bool = False  # 読める形のテキスト（色や制御文字を除いたもの）があるか
 
@@ -94,6 +98,16 @@ def naive_utc(dt: datetime) -> datetime:
 MAX_OFFSET = 100_000  # 一覧の offset の上限（プロファイルの機器一覧などと同じ）
 # 記録の本文・テキスト・CSV の応答をキャッシュさせない（configs.NO_STORE と同じ）
 NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _no_nul(v: str) -> str:
+    if "\x00" in v:
+        raise ValueError("使えない文字（NUL）が含まれています")
+    return v
+
+
+# 検索の文字の入力。NUL は PostgreSQL の文字列に入れられず、DB のエラー（500）になるので入口で断る
+SearchText = Annotated[str, AfterValidator(_no_nul)]
 
 
 def _like(q: str) -> str:
@@ -133,9 +147,9 @@ def _log_conditions(username, action, q, failed_only, since, until) -> list:
 
 @router.get("/logs", response_model=AuditLogPage, dependencies=[Depends(require(Perm.AUDIT_READ))])
 async def list_logs(
-    username: str | None = Query(None, max_length=64),
-    action: str | None = Query(None, max_length=64, description="完全一致、または「device.」のような前方一致"),
-    q: str | None = Query(None, max_length=200, description="対象名・詳細・IP の部分一致"),
+    username: SearchText | None = Query(None, max_length=64),
+    action: SearchText | None = Query(None, max_length=64, description="完全一致、または「device.」のような前方一致"),
+    q: SearchText | None = Query(None, max_length=200, description="対象名・詳細・IP の部分一致"),
     failed_only: bool = False,
     since: datetime | None = None,
     until: datetime | None = None,
@@ -159,9 +173,9 @@ def _cut_cell(text: str | None) -> str | None:
 
 @router.get("/logs/export", dependencies=[Depends(require(Perm.AUDIT_READ))])
 async def export_logs(
-    username: str | None = Query(None, max_length=64),
-    action: str | None = Query(None, max_length=64),
-    q: str | None = Query(None, max_length=200),
+    username: SearchText | None = Query(None, max_length=64),
+    action: SearchText | None = Query(None, max_length=64),
+    q: SearchText | None = Query(None, max_length=200),
     failed_only: bool = False,
     since: datetime | None = None,
     until: datetime | None = None,
@@ -200,6 +214,28 @@ async def get_log(log_id: str, db: AsyncSession = Depends(get_db)):
 END_KIND_DESC = "終了の理由の種類（GET /terminal-end-kinds）。none は種類の記録が無いもの（この版より前の記録など）"
 
 
+async def _stop_reasons(db: AsyncSession, rows: list[TerminalSession]) -> dict[str, str]:
+    """途中までの記録が止まった理由（セッション ID → limit / write_failed）。操作履歴の terminal.close から読む"""
+    cut = {r.id: r for r in rows if r.truncated and r.ended_at}
+    if not cut:
+        return {}
+    ends = [r.ended_at for r in cut.values()]
+    margin = timedelta(minutes=5)  # terminal.close は、終了時刻のすぐあとに記録される
+    details = (await db.execute(select(AuditLog.detail).where(
+        AuditLog.action == "terminal.close", AuditLog.at >= min(ends) - margin, AuditLog.at <= max(ends) + margin,
+        AuditLog.target_id.in_({r.device_id for r in cut.values()}), AuditLog.detail.like('%"recording"%'),
+    ))).scalars().all()
+    out = {}
+    for text in details:
+        try:
+            d = json.loads(text)
+        except ValueError:
+            continue
+        if d.get("session_id") in cut and d.get("recording") in ("limit", "write_failed"):
+            out[d["session_id"]] = d["recording"]
+    return out
+
+
 def _check_end_kind(end_kind: str | None) -> None:
     if end_kind and end_kind != terminal_end.NONE_FILTER and end_kind not in terminal_end.LABELS:
         raise HTTPException(status_code=422, detail="終了の理由の種類が正しくありません")
@@ -228,8 +264,8 @@ def _session_conditions(username, device, since, until, end_kind=None) -> list:
     "/terminal-sessions", response_model=TerminalSessionPage, dependencies=[Depends(require(Perm.AUDIT_READ))]
 )
 async def list_terminal_sessions(
-    username: str | None = Query(None, max_length=64),
-    device: str | None = Query(None, max_length=128, description="機器名・ホストの部分一致"),
+    username: SearchText | None = Query(None, max_length=64),
+    device: SearchText | None = Query(None, max_length=128, description="機器名・ホストの部分一致"),
     end_kind: str | None = Query(None, max_length=32, description=END_KIND_DESC),
     since: datetime | None = None,
     until: datetime | None = None,
@@ -245,9 +281,11 @@ async def list_terminal_sessions(
             select(TerminalSession).where(*cond).order_by(TerminalSession.started_at.desc()).limit(limit).offset(offset)
         )
     ).scalars().all()
+    reasons = await _stop_reasons(db, rows)
     items = []
     for r in rows:
         item = TerminalSessionItem.model_validate(r)
+        item.recording_stopped = reasons.get(r.id)
         p = recording_path(r)
         item.has_recording = bool(p and p.is_file())
         t = text_path(r)
@@ -258,8 +296,8 @@ async def list_terminal_sessions(
 
 @router.get("/terminal-sessions/export", dependencies=[Depends(require(Perm.AUDIT_READ))])
 async def export_terminal_sessions(
-    username: str | None = Query(None, max_length=64),
-    device: str | None = Query(None, max_length=128),
+    username: SearchText | None = Query(None, max_length=64),
+    device: SearchText | None = Query(None, max_length=128),
     end_kind: str | None = Query(None, max_length=32, description=END_KIND_DESC),
     since: datetime | None = None,
     until: datetime | None = None,
@@ -416,10 +454,12 @@ async def search_texts(body: TextSearchRequest, response: Response, db: AsyncSes
     audit("audit.search_recording", detail={"sessions": len(targets), "matched": len(hits),
                                            "username": body.username, "device": body.device})
     await db.commit()
+    reasons = await _stop_reasons(db, [r for r in rows if r.id in hits])
     items = []
     for r in rows:
         if r.id in hits:
             item = TerminalSessionItem.model_validate(r)
+            item.recording_stopped = reasons.get(r.id)
             item.has_recording = bool((p := recording_path(r)) and p.is_file())
             item.has_text = True
             items.append({**item.model_dump(), **hits[r.id]})

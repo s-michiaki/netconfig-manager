@@ -36,6 +36,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     r.add_argument("--message", default="")
     # 暗号化のパスフレーズのファイルが root（実行者）だけが読める形でない（backup.sh が確かめる。弱いときだけ付ける）
     r.add_argument("--passphrase-weak", action="store_true")
+    # .env が無く、暗号鍵が入らないバックアップになった（当てはまるときだけ付ける）
+    r.add_argument("--env-missing", action="store_true")
+    # 取り出し中にファイルが変わり続け、欠けたファイルがある可能性（当てはまるときだけ付ける）
+    r.add_argument("--files-changed", action="store_true")
     s = sub.add_parser("schedule", help="定期バックアップ（systemd タイマー）の登録状況")
     s.add_argument("state", choices=("on", "off"))
     s.add_argument("--calendar", default="")
@@ -52,7 +56,13 @@ def describe(result: dict) -> tuple[str, str]:
     if result.get("copy") == "ok":
         text += f"。外部へコピーしました（{result.get('copy_dir')}）"
     if "failed" in (result.get("copy"), result.get("post")):
-        return "backup.offsite_failed", f"{text}。ただし外部への保管に失敗しました: {result.get('message')}"
+        text += f"。ただし外部への保管に失敗しました: {result.get('message')}"
+    if result.get("env_missing"):
+        text += "。.env が無いため、暗号鍵が入っていません"
+    if result.get("files_changed"):
+        text += "。取り出し中にファイルが変わったため、欠けている可能性があります"
+    if "failed" in (result.get("copy"), result.get("post")):
+        return "backup.offsite_failed", text
     return "backup.completed", text
 
 
@@ -65,6 +75,10 @@ async def report_result(args: argparse.Namespace) -> str:
               "encrypted": {"yes": True, "no": False}.get(args.encrypted)}
     if args.passphrase_weak:
         result["passphrase_weak"] = True
+    if args.env_missing:
+        result["env_missing"] = True
+    if args.files_changed:
+        result["files_changed"] = True
     await system.record_backup_result(result)
     event, text = describe(result)
     async with AsyncSessionLocal() as db:

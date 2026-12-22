@@ -142,7 +142,8 @@ export default function MailServerTab() {
     setTestResult(null); setError("");
     try {
       setTestResult((await api.post("/mail/server/test", { to: testTo })).data);
-      await load();
+      // 直近の結果などの表示だけを更新する（入力中の値は変えない）
+      setData((await api.get<MailServer>("/mail/server")).data);
     } catch (e) {
       setError(errorMessage(e));
     }

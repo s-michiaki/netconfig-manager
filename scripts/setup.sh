@@ -11,7 +11,7 @@
 # 2回目以降に実行すると「更新」として動作する:
 #   - ソースを git pull し、コンテナを再ビルドして再起動
 #   - 既存の .env（暗号化キー等）はそのまま使う（再生成しない）。ポートも .env の値を使う
-#   - git pull でこのスクリプト自身が変わったときは、新しい内容で最初からやり直す
+#   - git pull でこのスクリプト自身か scripts/lib/*.sh が変わったときは、新しい内容で最初からやり直す
 # =============================================================================
 set -euo pipefail
 
@@ -102,6 +102,8 @@ env_get() { # $1 = キー, $2 = .env
   sudo sed -n "s/^$1=//p" "$2" | tail -1 | tr -d '\r' | sed -e "s/^[\"']//" -e "s/[\"']\$//"
 }
 file_hash() { sha256sum "$1" 2>/dev/null | cut -d" " -f1 || true; }
+# scripts/lib/*.sh をまとめたハッシュ（引数: 設置場所）
+libs_hash() { sha256sum "$1"/scripts/lib/*.sh 2>/dev/null | sha256sum | cut -d" " -f1 || true; }
 
 # =========================
 # 外部への通信のプロキシ・追加で信頼する CA（scripts/lib/proxy.sh）
@@ -176,7 +178,7 @@ trap 'cleanup_tmp' EXIT
 setup_proxy "$INSTALL_DIR"
 
 # =========================
-# 更新時: 先にソースを更新し、このスクリプトが変わっていたら新しい内容でやり直す
+# 更新時: 先にソースを更新し、このスクリプト（と lib）が変わっていたら新しい内容でやり直す
 # =========================
 # .env があれば導入済み（更新）。更新では質問をせず、.env の設定をそのまま使う
 ASK=1
@@ -187,6 +189,8 @@ if [ -d "$INSTALL_DIR/.git" ] && [ -f "$INSTALL_DIR/.env" ] && [ "${NETCONFIG_SE
   command -v git >/dev/null || { echo "git が見つかりません"; exit 1; }
   SELF="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
   BEFORE=$(file_hash "$SELF")
+  # lib（proxy.sh は pull の前に読み込み済み）だけが変わる更新もあるので、pull の前後で比べる
+  BEFORE_LIBS=$(libs_hash "$INSTALL_DIR")
   echo "[INFO] Updating source ($INSTALL_DIR)..."
   pull_source "$INSTALL_DIR" || {
     echo ""
@@ -196,8 +200,14 @@ if [ -d "$INSTALL_DIR/.git" ] && [ -f "$INSTALL_DIR/.env" ] && [ "${NETCONFIG_SE
   }
   # 実行中のスクリプトと、更新後のリポジトリのスクリプトが違えば、新しいほうで最初からやり直す
   # （リポジトリの外に置いた setup.sh から実行した場合も、リポジトリのものに切り替わる）
-  if [ -f "$REPO_SCRIPT" ] && [ "$BEFORE" != "$(file_hash "$REPO_SCRIPT")" ]; then
-    echo "[INFO] setup.sh が更新されました。新しい内容でやり直します"
+  CHANGED_SCRIPT=""
+  if [ -f "$REPO_SCRIPT" ]; then
+    if [ "$BEFORE" != "$(file_hash "$REPO_SCRIPT")" ]; then CHANGED_SCRIPT="setup.sh"
+    elif [ "$BEFORE_LIBS" != "$(libs_hash "$INSTALL_DIR")" ]; then CHANGED_SCRIPT="scripts/lib"
+    fi
+  fi
+  if [ -n "$CHANGED_SCRIPT" ]; then
+    echo "[INFO] $CHANGED_SCRIPT が更新されました。新しい内容でやり直します"
     echo ""
     # exec では終了時の処理（trap）が動かないので、一時ファイルを先に消す。プロキシの環境変数はそのまま引き継がれる
     cleanup_tmp
@@ -298,6 +308,7 @@ ENV_BACKUP_DIR="${NCM_ENV_BACKUP_DIR:-/root/netconfig-manager-backup}"
 SYSTEMD_UNIT_DIR="${NCM_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
 LIBEXEC_DIR="${NCM_LIBEXEC_DIR:-/usr/local/libexec/netconfig-manager}"
 TS=$(date +%Y%m%d-%H%M%S)
+FIRST_PENDING="$ENV_BACKUP_DIR/first-install-pending"
 
 # =========================
 # 依存チェック
@@ -612,9 +623,16 @@ outbound_ca_readable() {
            [ -z "$named" ] || printf '%s\0' "$named"; })
   return 0
 }
-if [ "$FIRST_INSTALL" -eq 1 ] && sudo podman volume exists "${PROJECT_NAME}_postgres_data" 2>/dev/null; then
+# ボリュームの名前は podman-compose が正規化した名前になるので、考えられる名前（APP_PROJECTS）の全部で調べる
+OLD_DB_VOLUME=""
+if [ "$FIRST_INSTALL" -eq 1 ]; then
+  for p in "${APP_PROJECTS[@]}"; do
+    if sudo podman volume exists "${p}_postgres_data" 2>/dev/null; then OLD_DB_VOLUME="${p}_postgres_data"; break; fi
+  done
+fi
+if [ -n "$OLD_DB_VOLUME" ]; then
   echo ""
-  echo "⚠ .env がありませんが、既存のデータベース（ボリューム ${PROJECT_NAME}_postgres_data）が残っています。"
+  echo "⚠ .env がありませんが、既存のデータベース（ボリューム ${OLD_DB_VOLUME}）が残っています。"
   echo "  バックアップした .env があれば $INSTALL_DIR/.env に戻してから再実行してください。"
   echo "  （バックアップ: $ENV_BACKUP_DIR/ ）"
   echo "  データを捨てて作り直す場合: sudo podman-compose -f $COMPOSE_FILE down -v を実行してから再実行"
@@ -649,6 +667,11 @@ PUBLIC_URL=
 EOF
   # 環境変数で渡されたプロキシ・追加の CA（空の値は書かない）
   px env_lines >> "$TMP_ENV"
+  # 初回の完了の印: 最後まで進むまで残す（途中で失敗した再実行で、初期管理者のパスワードの確かめ方を案内する）。
+  # .env より先に作る（.env だけができて印が無い、を避ける）。案内のためだけのものなので、失敗しても止めない
+  { sudo mkdir -p "$ENV_BACKUP_DIR" && sudo chmod 700 "$ENV_BACKUP_DIR" \
+      && printf '%s\n' "$INSTALL_DIR" | sudo tee "$FIRST_PENDING" >/dev/null; } \
+    || echo "[WARN] 初回の完了の印（$FIRST_PENDING）を作れませんでした（導入は続けます）"
   sudo install -m 600 -o root -g root "$TMP_ENV" "$INSTALL_DIR/.env"
   rm -f "$TMP_ENV"
   backup_env
@@ -778,12 +801,14 @@ ncm_enable_autostart
 BACKUP_ON_CALENDAR=$(env_get BACKUP_ON_CALENDAR "$INSTALL_DIR/.env" || true)
 BACKUP_ON_CALENDAR="${BACKUP_ON_CALENDAR:-*-*-* 03:15:00}"
 BACKUP_TIMER=""  # on / off（最後にアプリへ伝える。画面「システム状態」で、登録したのに動いていないことに気づけるように）
+BACKUP_KEPT=0    # 1 = 時刻の指定が誤りで、以前に登録した設定をそのまま残した
 if [ "$BACKUP_ON_CALENDAR" = "off" ]; then
   echo "[INFO] 定期バックアップは無効です（BACKUP_ON_CALENDAR=off）"
   sudo systemctl disable --now netconfig-backup.timer 2>/dev/null || true
   BACKUP_TIMER="off"
 elif ! systemd-analyze calendar "$BACKUP_ON_CALENDAR" >/dev/null 2>&1; then
   echo "[WARN] BACKUP_ON_CALENDAR の形式が正しくありません（$BACKUP_ON_CALENDAR）。定期バックアップの設定をスキップします"
+  if sudo test -f "$SYSTEMD_UNIT_DIR/netconfig-backup.timer"; then BACKUP_KEPT=1; fi
 else
   BACKUP_TIMER="on"
   echo "[INFO] Enabling scheduled backup ($BACKUP_ON_CALENDAR)..."
@@ -812,7 +837,9 @@ else
   sudo install -d -m 755 -o root -g root "$LIBEXEC_DIR" "$LIBEXEC_DIR/lib"
   sudo install -m 755 -o root -g root "$INSTALL_DIR/scripts/backup.sh" "$LIBEXEC_DIR/backup.sh"
   sudo install -m 644 -o root -g root "$INSTALL_DIR/scripts/lib/os.sh" "$LIBEXEC_DIR/lib/os.sh"
-  # 写しは自分の場所から設置場所を決められないので、INSTALL_DIR を渡す（.env・compose のプロジェクト名をそこから読む）
+  # 写しは自分の場所から設置場所を決められないので、INSTALL_DIR を渡す（.env をそこから読む）。コンテナを探すプロジェクト名は、
+  # 設置場所の名前と違うことがある（大文字・記号・リンク）ので、実際の名前を PROJECT_NAME で渡す
+  UNIT_PROJECT=$(app_project_name)
   sudo tee "$SYSTEMD_UNIT_DIR/netconfig-backup.service" >/dev/null <<UNIT
 [Unit]
 Description=NetConfig Manager backup (DB / config history / .env)
@@ -821,6 +848,7 @@ After=podman-restart.service
 [Service]
 Type=oneshot
 Environment="INSTALL_DIR=$INSTALL_DIR"
+Environment="PROJECT_NAME=$UNIT_PROJECT"
 ExecStart=/bin/bash $LIBEXEC_DIR/backup.sh
 UNIT
   sudo tee "$SYSTEMD_UNIT_DIR/netconfig-backup.timer" >/dev/null <<UNIT
@@ -1039,6 +1067,15 @@ if [ "$FIRST_INSTALL" -eq 1 ]; then
 else
   echo "■ 更新しました（ログイン情報は変更していません）"
   echo ""
+  if [ "$(sudo cat "$FIRST_PENDING" 2>/dev/null || true)" = "$INSTALL_DIR" ]; then
+    echo "■ 初期管理者（前回の初回の導入が途中で止まったため、パスワードはまだ表示していません）"
+    echo "確かめ方: sudo grep -E '^ADMIN_(USERNAME|PASSWORD)=' $INSTALL_DIR/.env"
+    echo "（最初のログインでパスワードの変更を求めます）"
+    echo ""
+  fi
+fi
+if [ "$(sudo cat "$FIRST_PENDING" 2>/dev/null || true)" = "$INSTALL_DIR" ]; then
+  sudo rm -f "$FIRST_PENDING" || echo "[WARN] 初回の完了の印（$FIRST_PENDING）を消せませんでした（次の更新でも同じ案内が出ます）"
 fi
 echo "■ 設定ファイル（暗号化キーを含むため、サーバー外にも必ずバックアップ）"
 echo "$INSTALL_DIR/.env"
@@ -1049,7 +1086,9 @@ case "$BACKUP_TIMER" in
   on)
     if [ "$BACKUP_ON_CALENDAR" = "*-*-* 03:15:00" ]; then BK_WHEN="毎日 3:15 に自動"; else BK_WHEN="自動（BACKUP_ON_CALENDAR=$BACKUP_ON_CALENDAR）"; fi ;;
   off) BK_WHEN="定期バックアップは無効（.env の BACKUP_ON_CALENDAR=off）。手で実行してください" ;;
-  *) BK_WHEN="⚠ 定期バックアップは登録していません（.env の BACKUP_ON_CALENDAR の形式が正しくありません）" ;;
+  *)
+    if [ "$BACKUP_KEPT" -eq 1 ]; then BK_WHEN="⚠ 定期バックアップは以前の設定のまま（.env の BACKUP_ON_CALENDAR の形式が正しくないため、変えていません）"
+    else BK_WHEN="⚠ 定期バックアップは登録していません（.env の BACKUP_ON_CALENDAR の形式が正しくありません）"; fi ;;
 esac
 echo "■ バックアップ（${BK_WHEN}。保存先は .env の BACKUP_DIR、既定 /var/backups/netconfig-manager）"
 echo "今すぐ実行: sudo bash $INSTALL_DIR/scripts/backup.sh  / 一覧: sudo bash $INSTALL_DIR/scripts/backup.sh --list"

@@ -21,7 +21,9 @@
 #
 # 処理の流れ（途中で失敗したら、どこまで進んだか・いまの状態・戻し方を表示する）:
 #   1. バックアップを確かめる（ここまでは何も変えない）: 復号と暗号化の確認、中身の一覧の検査（想定の名前・普通のファイルだけ。
-#      絶対パス・..・デバイスなどを含むものは止める）、.env の違いの表示と確認、DB のダンプを pg_restore -l で読めるか
+#      絶対パス・..・デバイスなどを含むものは止める）、.env の違いの表示と確認、DB のダンプを pg_restore -l で読めるか、
+#      ダンプの版（alembic）がこのコードの backend/migrations/versions と、動いている backend のコンテナの中にもあるか
+#      （どちらかに無ければ、先に setup.sh で更新。コンテナを見られないときはコードだけ）
 #   2. 今の .env と証明書の控えを /root/netconfig-manager-backup/ に取る（取れなければここで止める）
 #   3. アプリのコンテナ（backend / worker / beat / frontend）を止める（db と redis は動かしたまま）
 #   4. DB を作り直してダンプを流し込む（Redis の rotate_key の最後の結果も消す。戻したデータには当てはまらないため）
@@ -37,7 +39,8 @@
 #        keys: 今の .env のまま、DEVICE_ENCRYPTION_KEY・DEVICE_ENCRYPTION_KEY_OLD・SECRET_KEY だけをバックアップの値にする
 #              （バックアップに DEVICE_ENCRYPTION_KEY_OLD が無ければ、今の .env の値のまま）
 #      DB ユーザーのパスワードを（戻した）.env に合わせる
-#   8. コンテナを起動する（.env を変えたときは作り直す。起動時にマイグレーションが適用される）
+#   8. コンテナを起動する（.env を変えたときは作り直す。起動時にマイグレーションが適用される）。
+#      /api/health の応答を最長 5 分待ち、応答が無ければログの見方を出して終了コード 1
 #
 # ※ 現在のデータはすべてバックアップの時点に置き換わります。
 # ※ 新しいバージョンで作ったバックアップを古いバージョンに戻すことはできません（先に git pull と setup.sh を）。
@@ -166,7 +169,11 @@ on_exit() {
   echo ""
   echo "❌ 復元は「$STAGE」で失敗しました（終了コード $rc）。上に出たエラーを確かめてください"
   echo "■ いまの状態"
-  if [ "$APP_STOPPED" -eq 1 ]; then echo "  - アプリ（backend・worker・beat・frontend）: 止まっています"; else echo "  - アプリ: 止めていません"; fi
+  case "$APP_STOPPED" in
+    1) echo "  - アプリ（backend・worker・beat・frontend）: 止まっています" ;;
+    2) echo "  - アプリ: コンテナは作り直しましたが、応答がありません" ;;
+    *) echo "  - アプリ: 止めていません" ;;
+  esac
   echo "  - DB: $DB_STATE"
   echo "  - コンフィグ履歴・known_hosts・ターミナルの記録: $VOL_STATE"
   echo "  - 証明書（certs/）: $CERT_STATE"
@@ -571,6 +578,31 @@ STAGE="DB のダンプの確認"
 $CONTAINER_CMD exec -i "$DB" pg_restore -l < "$X/db.dump" >/dev/null \
   || die "DB のダンプを読めません（壊れているか、PostgreSQL の版が合いません）。復元を中止します（データは変えていません）"
 
+# 新しい版で取ったダンプを古いコードへ戻すと、DB を入れ替えたあとに backend がマイグレーションで起動できない。消す前に確かめる
+STAGE="DB のダンプの版の確認"
+revisions_of() { sed -nE "s/^revision[[:space:]]*(:[^=]*)?=[[:space:]]*[\"']([A-Za-z0-9_]+)[\"'].*/\2/p"; }
+KNOWN_REVS=$( (cat "$INSTALL_DIR"/backend/migrations/versions/*.py 2>/dev/null || true) | revisions_of)
+# 起動はビルドし直さないので、コードが新しくてもイメージが古いことがある。動いている backend の中の版も見る（見られなければ飛ばす）
+IMAGE_REVS=""
+BACKEND_CT=$(container_of backend || true)
+if [ -n "$BACKEND_CT" ]; then
+  IMAGE_REVS=$($CONTAINER_CMD exec "$BACKEND_CT" sh -c 'cat /app/migrations/versions/*.py' 2>/dev/null | revisions_of) || IMAGE_REVS=""
+fi
+DUMP_REVS=$($CONTAINER_CMD exec -i "$DB" pg_restore --data-only -t alembic_version -f - < "$X/db.dump" 2>/dev/null \
+  | tr -d '\r' | awk '/^COPY [^ ]*alembic_version[ (]/ { f = 1; next } /^\\\.$/ { f = 0 } f') || DUMP_REVS=""
+if [ -z "$DUMP_REVS" ] || [ -z "$KNOWN_REVS$IMAGE_REVS" ]; then
+  echo "[WARN] DB のダンプの版（alembic）を、このコードと比べられませんでした（古い形式など）。このまま続けます"
+else
+  while IFS= read -r rev; do
+    missing=""
+    if [ -n "$KNOWN_REVS" ] && ! grep -qxF -- "$rev" <<<"$KNOWN_REVS"; then missing="今のコード（$INSTALL_DIR）"
+    elif [ -n "$IMAGE_REVS" ] && ! grep -qxF -- "$rev" <<<"$IMAGE_REVS"; then missing="動いている backend のコンテナ（イメージが古い）"
+    fi
+    [ -z "$missing" ] \
+      || die "このバックアップの DB の版（$(printf '%q' "$rev")）は、${missing}にありません。新しい版で取ったバックアップです。先に bash $SCRIPT_DIR/setup.sh で更新してから、もう一度復元してください（データは変えていません）"
+  done <<<"$DUMP_REVS"
+fi
+
 # ボリュームの場所（5. で中身を消して入れ替え、chown -R する）の形を、何かを変える前に確かめる（scripts/lib/compose.sh の
 # ncm_volume_dir_ok。…/volumes/<ボリューム名>/_data の形の実在するディレクトリだけ）。無いボリュームは 5. で飛ばす
 STAGE="ボリュームの場所の確認"
@@ -791,6 +823,39 @@ elif [ "$(basename "$CONTAINER_CMD")" = "podman" ]; then
 else
   (cd "$INSTALL_DIR" && env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u no_proxy -u NO_PROXY \
      docker compose -f "$COMPOSE_FILE" up -d --force-recreate 2>&1) | { if declare -F ncm_redact_output >/dev/null; then ncm_redact_output; else cat; fi; }
+fi
+APP_STOPPED=2
+# 起動の確認（setup.sh と同じ）。マイグレーションに失敗すると、コンテナは作れても画面は応答しない
+STAGE="起動の確認"
+# .env の値は引用符（" と '）を外して使う。数字でなければ URL を作れないので確かめない
+HEALTH_PORT=$(cur_env_value HTTP_PORT | tr -d "\"' \t")
+HEALTH_PORT="${HEALTH_PORT:-80}"
+# RESTORE_HEALTH_TIMEOUT は試験用（待つ秒数）
+HEALTH_TIMEOUT="${RESTORE_HEALTH_TIMEOUT:-300}"
+[[ "$HEALTH_TIMEOUT" =~ ^[0-9]+$ ]] || HEALTH_TIMEOUT=300
+if ! command -v curl >/dev/null 2>&1; then
+  echo "[WARN] curl が無いため、アプリが起動したかを確かめていません。画面が開くことを確かめてください"
+elif ! [[ "$HEALTH_PORT" =~ ^[0-9]+$ ]]; then
+  echo "[WARN] .env の HTTP_PORT が数字ではないため、アプリが起動したかを確かめていません。画面が開くことを確かめてください"
+else
+  HEALTH_URL="http://localhost:${HEALTH_PORT}/api/health"
+  log "[INFO] アプリの応答を待っています（$HEALTH_URL。最長 5 分）..."
+  READY=0
+  DEADLINE=$((SECONDS + HEALTH_TIMEOUT))  # 回数ではなく経過の時間で打ち切る（応答の速さで待ち時間が変わらないように）
+  while :; do
+    # HTTPS のときは転送されるので -L で追う（自分自身への確認なので証明書の検証は省く）
+    if curl --noproxy '*' -fsSkL -m 3 "$HEALTH_URL" 2>/dev/null | grep -q '"ok"'; then READY=1; break; fi
+    [ "$SECONDS" -lt "$DEADLINE" ] || break
+    sleep 3
+  done
+  if [ "$READY" -ne 1 ]; then
+    echo ""
+    echo "❌ データは戻しましたが、アプリの起動を確認できませんでした"
+    echo "   マイグレーション中の可能性があります。ログを見てから判断してください"
+    echo "   ログの見方: cd $INSTALL_DIR && sudo podman-compose -f $COMPOSE_FILE logs --tail 50 backend   （frontend・db も同じ）"
+    echo "   コンテナの状態: sudo podman ps -a"
+    exit 1
+  fi
 fi
 APP_STOPPED=0
 CHANGED=0

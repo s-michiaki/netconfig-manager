@@ -24,6 +24,7 @@
   束ねたファイルは push の一時ディレクトリに作り、終わったら消す
 - git の失敗の文（stderr）は、プロキシの URL・認証情報を outbound.scrub で伏せてから記録する
 """
+import hashlib
 import json
 import logging
 import os
@@ -42,7 +43,7 @@ import git
 from app.core import outbound
 from app.core.config import settings
 from app.core.timeutil import utcnow
-from app.services.config_service import CONFIG_FILENAME, repo_path
+from app.services.config_service import CONFIG_FILENAME, blob_sha, clean_locks, repo_path
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,16 @@ def safe_name(name: str) -> str:
     return s[:120]
 
 
+MAX_NAME_BYTES = 255  # ファイル名・ディレクトリ名 1 つの長さの上限（Linux のファイルシステム。UTF-8 のバイト数）
+
+
+def _fit(name: str, suffix: str = "") -> str:
+    """名前＋suffix が MAX_NAME_BYTES に収まるよう、名前の後ろを切る（文字の途中では切らない）。収まるならそのまま"""
+    room = MAX_NAME_BYTES - len(suffix.encode("utf-8"))
+    raw = name.encode("utf-8")
+    return (name if len(raw) <= room else raw[:room].decode("utf-8", errors="ignore")) + suffix
+
+
 _URL_USERINFO_FIRST_AT = re.compile(r"(https?://)[^/@\s]+@")  # 以前からの規則（最初の @ まで）
 # 最後の @ まで。@ が 2 つ以上ある（@ を含むパスワード）ときは引用符・<>・?・# でも止めない
 _URL_USERINFO_LAST_AT = re.compile(r"(?i)(https?://)(?:[^/\s@]*+@[^/\s]*|[^/\s\"'<>?#]+)@")
@@ -100,20 +111,32 @@ def mask_url(url: str) -> str:
     return _URL_USERINFO_LAST_AT.sub(r"\1***@", _URL_USERINFO_SLASH.sub(r"\1***@", url))
 
 
+# user:pass@（:// のあと）。「host:22/path@x」のポート番号・IPv6 のホスト [::1] のあとの @ は対象にしない
+_SSH_PASSWORD = re.compile(r"(?!\[)[^/@:]*:(?!\d*/)[^@]*@")
+
+
 def mask_setting_url(url: str) -> str:
     """設定の GIT_EXPORT_URL の表示用（画面・システム状態）。1 つの URL なので、認証情報があれば最後の @ で分ける
 
     パスワードに @ と / の両方を含む（https://u:p@ss/w@host/r）と、エラー文用の mask_url では後ろが残るため。
     認証情報があるか（最初の / より前に @ がある、または mask_url が伏せる形）を見てから分けるので、
-    認証情報の無い URL のパスの @（https://host/a@b）ではホスト名を消さない
+    認証情報の無い URL のパスの @（https://host/a@b）ではホスト名を消さない。
+    SSH の URL はパスワードがあるとき（ssh://user:pass@host）だけ伏せる（ssh://git@host の「git@」は認証情報ではない）
     """
     url = (url or "").strip()
     scheme, sep, rest = url.partition("://")
+    if sep and scheme.lower() in ("ssh", "git+ssh", "ssh+git") and _SSH_PASSWORD.match(rest):
+        return f"{scheme}://***@{rest.rsplit('@', 1)[1]}"
     if not sep or scheme.lower() not in ("http", "https") or "@" not in rest or any(c.isspace() for c in rest):
         return mask_url(url)
     if "@" in rest.split("/", 1)[0] or mask_url(url) != url:
         return f"{scheme}://***@{rest.rsplit('@', 1)[1]}"
     return url
+
+
+def _url_id(url: str) -> str:
+    """push 先を比べるための値（認証情報を除いた URL の SHA-256）。Redis に残すので、URL そのものは入れない"""
+    return hashlib.sha256(mask_setting_url(url).replace("://***@", "://", 1).encode("utf-8")).hexdigest()
 
 
 def _setting_secrets() -> list[str]:
@@ -167,10 +190,10 @@ def _layout(devices: list[DeviceFile]) -> dict[str, DeviceFile]:
     """相対パス → 機器。同じグループに同じ名前（安全な名前に直した結果）があれば ID の先頭を付けて分ける"""
     out: dict[str, DeviceFile] = {}
     for d in sorted(devices, key=lambda x: (x.group or "", x.name, x.id)):
-        base = f"{safe_name(d.group or UNGROUPED)}/{safe_name(d.name)}"
-        path = f"{base}.txt"
+        folder, name = _fit(safe_name(d.group or UNGROUPED)), safe_name(d.name)
+        path = f"{folder}/{_fit(name, '.txt')}"
         if path.lower() in {p.lower() for p in out}:
-            path = f"{base}_{d.id[:8]}.txt"
+            path = f"{folder}/{_fit(name, f'_{d.id[:8]}.txt')}"
         out[path] = d
     return out
 
@@ -192,16 +215,40 @@ def _readme(layout: dict[str, DeviceFile], changed_at: dict[str, str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+class UnreadableRepo(Exception):
+    """機器のリポジトリに世代があるはずなのに読めない（at は最後にコミットした日時。それも読めなければ「不明」）"""
+
+    def __init__(self, at: str = "不明"):
+        super().__init__(at)
+        self.at = at
+
+
+def _has_generation(gitdir: Path) -> bool:
+    """1 度でもコミットした跡があるか（中身・コミットが壊れて読めなくても分かるように、ファイルの有無で見る）"""
+    log = gitdir / "logs" / "HEAD"
+    return ((log.is_file() and log.stat().st_size > 0) or (gitdir / "packed-refs").is_file()
+            or any(f.is_file() and f.suffix != ".lock" for f in (gitdir / "refs" / "heads").rglob("*")))
+
+
 def _device_repo_info(device_id: str) -> tuple[str | None, str]:
-    """機器のリポジトリの最新コンフィグと、最後にコミットした日時（TIMEZONE の表記）"""
-    try:
-        repo = git.Repo(repo_path(device_id))
-        commit = repo.head.commit
-        text = (commit.tree / CONFIG_FILENAME).data_stream.read().decode("utf-8", errors="replace")
-    except (ValueError, KeyError, git.InvalidGitRepositoryError, git.NoSuchPathError, git.GitCommandError):
+    """機器のリポジトリの最新コンフィグと、最後にコミットした日時（TIMEZONE の表記）。
+
+    世代が無い（未収集）なら (None, "")。世代があるのに読めなければ UnreadableRepo（未収集とみなすとファイルを消してしまう）
+    """
+    path = repo_path(device_id)
+    if not _has_generation(path / ".git"):
         return None, ""
-    at = datetime.fromtimestamp(commit.committed_date, tz=UTC).astimezone(ZoneInfo(settings.TIMEZONE))
-    return text, at.strftime("%Y/%m/%d %H:%M")
+    at = "不明"
+    try:
+        with git.Repo(path) as repo:
+            commit = repo.head.commit
+            at = datetime.fromtimestamp(commit.committed_date, tz=UTC).astimezone(
+                ZoneInfo(settings.TIMEZONE)).strftime("%Y/%m/%d %H:%M")
+            text = (commit.tree / CONFIG_FILENAME).data_stream.read().decode("utf-8", errors="replace")
+    except Exception as e:  # noqa: BLE001 - 壊れ方によって例外の種類が違う
+        logger.warning("コンフィグ履歴を読めません device=%s: %s", device_id, type(e).__name__)
+        raise UnreadableRepo(at) from e
+    return text, at
 
 
 def _open_export_repo() -> git.Repo:
@@ -223,46 +270,65 @@ def _author() -> tuple[str, str]:
     return (m.group(1) or "NetConfig Manager", m.group(2)) if m else ("NetConfig Manager", "netconfig@system.local")
 
 
-def update_tree(repo: git.Repo, devices: list[DeviceFile]) -> tuple[bool, list[str]]:
-    """書き出し用のリポジトリの中身を最新にしてコミットする。戻り値は (コミットしたか, 変わった機器名)"""
+def update_tree(repo: git.Repo, devices: list[DeviceFile]) -> tuple[bool, list[str], list[str]]:
+    """書き出し用のリポジトリの中身を最新にしてコミットする。戻り値は (コミットしたか, 変わった機器名, 履歴を読めない機器名)
+
+    履歴を読めない機器のファイルは、消さずに前の内容のまま残す
+    """
     root = Path(repo.working_tree_dir)
     layout = _layout(devices)
     changed_at: dict[str, str] = {}
     wanted: dict[str, str] = {}
+    unreadable: dict[str, DeviceFile] = {}
     for path, d in layout.items():
-        text, at = _device_repo_info(d.id)
+        try:
+            text, at = _device_repo_info(d.id)
+        except UnreadableRepo as e:
+            unreadable[path] = d
+            changed_at[d.id] = e.at
+            continue
         if text is None:
             continue  # 未収集の機器は書き出さない
         wanted[path] = text
         changed_at[d.id] = at
-    wanted["README.md"] = _readme({p: d for p, d in layout.items() if p in wanted}, changed_at)
-
+    # 変わったかどうかは HEAD と比べる（前回、ファイルを書いたあとコミットの前に失敗していると、ファイル・index だけが新しい）
+    has_head = repo.head.is_valid()
+    in_head = {b.path: b.hexsha for b in repo.head.commit.tree.traverse() if b.type == "blob"} if has_head else {}
+    wanted["README.md"] = _readme({p: d for p, d in layout.items() if p in wanted or (p in unreadable and p in in_head)},
+                                  changed_at)
+    # 残すファイル。読めない機器が改名されていると、どれがその機器の前のファイルか分からないので、読めるまで何も消さない
+    keep = set(unreadable) if all(p in in_head for p in unreadable) else set(in_head)
     # 要らなくなったファイル（削除・改名・グループの変更）を消す
     existing = [p for p in repo.git.ls_files("-z").split("\0") if p]  # -z: 日本語のパスを引用符で囲ませない
-    removed = [p for p in existing if p not in wanted]
-    if removed:
-        repo.index.remove(removed, working_tree=True)
+    gone = [p for p in existing if p not in wanted and p not in keep]
+    if gone:
+        # 名前の [ ] などをパターンとして読ませない（「SW[1]」を消すときに「SW1」まで消える）
+        with repo.git.custom_environment(GIT_LITERAL_PATHSPECS="1"):
+            repo.index.remove(gone, working_tree=True, f=True)  # f: 途中の失敗で、ファイルと index が食い違っていても消す
+    in_index = {p: e.hexsha for (p, _stage), e in repo.index.entries.items()}  # 消したあとの状態を読む
+    removed = [p for p in in_head if p not in wanted and p not in keep]
     names = []
     for path, text in wanted.items():
         f = root / path
-        old = f.read_text(encoding="utf-8") if f.exists() else None
-        if old == text:
-            continue
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(text, encoding="utf-8")
-        repo.index.add([path])
-        if path != "README.md":
+        data = text.encode("utf-8")
+        sha = blob_sha(data)
+        if not f.exists() or f.read_bytes() != data:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(data)
+        if in_index.get(path) != sha:
+            repo.index.add([path])
+        if path != "README.md" and in_head.get(path) != sha:
             names.append(layout[path].name)
     names += [Path(p).stem for p in removed if p != "README.md" and p.endswith(".txt")]
     # 空になったディレクトリを片付ける
     for d in sorted(root.rglob("*"), reverse=True):
         if d.is_dir() and ".git" not in d.parts and not any(d.iterdir()):
             d.rmdir()
-    has_head = repo.head.is_valid()
+    bad = sorted(d.name for d in unreadable.values())
     if has_head and not repo.index.diff("HEAD"):
-        return False, []
+        return False, [], bad
     if not has_head and not wanted:
-        return False, []
+        return False, [], bad
     shown = "、".join(sorted(set(names))[:20]) + (f" ほか {len(set(names)) - 20} 台" if len(set(names)) > 20 else "")
     msg = f"コンフィグの更新: {shown}" if names else "機器の一覧を更新"
     if removed:
@@ -270,7 +336,7 @@ def update_tree(repo: git.Repo, devices: list[DeviceFile]) -> tuple[bool, list[s
     name, email = _author()
     actor = git.Actor(name, email)
     repo.index.commit(msg, author=actor, committer=actor)
-    return True, sorted(set(names))
+    return True, sorted(set(names)), bad
 
 
 def _askpass_script(tmp: str) -> str:
@@ -449,36 +515,52 @@ def _push_error(e: git.GitCommandError) -> str:
 def load_state(r) -> dict:
     try:
         raw = r.get(STATE_KEY)
-        return json.loads(raw) if raw else {}
+        state = json.loads(raw) if raw else {}
     except (ValueError, TypeError):
         return {}
+    url = state.get("pushed_url")
+    if url and not re.fullmatch(r"[0-9a-f]{64}", url):  # URL のまま残した記録。同期の終わりに、この値で書き直す
+        state["pushed_url"] = _url_id(url)
+    return state
 
 
 def sync(r, devices: list[DeviceFile], now: datetime | None = None) -> dict:
     """書き出し用のリポジトリを更新して push する。結果を Redis に残して返す"""
     now = now or utcnow()
     state = load_state(r)
+    dest = (_url_id(settings.GIT_EXPORT_URL), settings.GIT_EXPORT_BRANCH)
+    # 前回 push できた先。無い（以前の版の記録）ときは同じ先とみなさず、1 回 push して確かめる
+    last_dest = {"pushed_url": state.get("pushed_url"), "pushed_branch": state.get("pushed_branch")}
     result: dict = {"at": now.isoformat(), "url": mask_setting_url(settings.GIT_EXPORT_URL),
                     "branch": settings.GIT_EXPORT_BRANCH}
     try:
+        # LOCK_KEY を持って呼ばれる（worker.git_export_sync）。強制終了で残った古いロックファイルを片付ける（新しいものは残す）
+        cleaned = clean_locks(export_path())
+        if cleaned:
+            logger.warning("外部 Git の書き出し用のリポジトリの古いロックファイルを消しました: %s", cleaned)
         repo = _open_export_repo()
-        committed, names = update_tree(repo, devices)
+        committed, names, unreadable = update_tree(repo, devices)
         result.update(committed=committed, devices=names)
         head = repo.head.commit.hexsha if repo.head.is_valid() else None
         if head is None:
             result.update(ok=True, pushed=None, message="書き出すコンフィグがありません",
                           last_success=state.get("last_success"))
-        elif head == state.get("pushed") and not committed:
-            result.update(ok=True, pushed=head, message="変更はありません", skipped=True,
+        elif head == state.get("pushed") and not committed and dest == tuple(last_dest.values()):
+            result.update(ok=True, pushed=head, **last_dest, message="変更はありません", skipped=True,
                           last_success=state.get("last_success") or now.isoformat())
         else:
             pushed = push(repo)
-            result.update(ok=True, pushed=pushed, last_success=now.isoformat(),
+            result.update(ok=True, pushed=pushed, pushed_url=dest[0], pushed_branch=dest[1], last_success=now.isoformat(),
                           message=f"push しました（{len(names)} 台の変更）" if names else "push しました")
+        if unreadable:  # ほかの機器は送れているが、気づけるように失敗として出す
+            shown = "、".join(unreadable[:10]) + (f" ほか {len(unreadable) - 10} 台" if len(unreadable) > 10 else "")
+            result.update(ok=False, last_success=state.get("last_success"), error=(
+                f"コンフィグの履歴を読めない機器があります（{shown}）。外部 Git のファイルは前の内容のまま残し、"
+                "ほかの機器は書き出しました。その機器を収集し直してください")[:500])
     except Exception as e:  # noqa: BLE001 - 失敗は記録して、システム状態と通知で知らせる
         err = mask_error(str(e))
         logger.warning("外部 Git への push に失敗しました: %s", err)
-        result.update(ok=False, error=err[:500], pushed=state.get("pushed"),
+        result.update(ok=False, error=err[:500], pushed=state.get("pushed"), **last_dest,
                       last_success=state.get("last_success"))
     r.set(STATE_KEY, json.dumps(result, ensure_ascii=False))
     return result

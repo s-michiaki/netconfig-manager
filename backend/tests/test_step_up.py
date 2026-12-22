@@ -526,3 +526,87 @@ def test_api_token_lock_is_audited(client, admin, user):
     assert 429 in codes, codes
     locked = _audits(client, admin, "auth.login_locked", user["name"])
     assert locked and "API トークンの発行" in json.dumps(locked[0]["detail"], ensure_ascii=False)
+
+
+# ---------------------------------------------------------------- 処理中の失効（照合の間に、ほかの操作が済んだとき）
+
+
+def _during(monkeypatch, module, name, action):
+    """module.name（ハッシュの計算・照合。別スレッドで動く）が 1 回だけ、計算の直後に action を済ませてから戻るようにする"""
+    real = getattr(module, name)
+    state = {"done": False}
+
+    def wrapped(*args):
+        out = real(*args)
+        if not state["done"]:
+            state["done"] = True
+            r = action()
+            assert r.status_code in (200, 204), r.text
+        return out
+    monkeypatch.setattr(module, name, wrapped)
+
+
+@pytest.mark.parametrize("how", ["reset", "logout", "deactivate"])
+def test_password_change_does_not_overwrite_admin_action(client, admin, user, monkeypatch, how):
+    """本人（乗っ取った人）の変更の処理中に管理者の対処が済んだら、変更は 409 で、管理者の側が残る"""
+    from app.api import auth
+    h = login(client, user["name"])
+    url = f"/api/users/{user['id']}"
+    action = {
+        "reset": lambda: client.patch(url, json={"password": "admin-set-pass-1", "confirm_password": ADMIN_PW},
+                                      headers=admin),
+        "logout": lambda: client.post(f"{url}/logout", headers=admin),
+        "deactivate": lambda: client.patch(url, json={"is_active": False}, headers=admin),
+    }[how]
+    _during(monkeypatch, auth, "hash_password", action)
+    r = client.post("/api/auth/change-password", json={"current_password": PW, "new_password": "attacker-pass-1"}, headers=h)
+    assert r.status_code == 409, r.text
+    if how == "deactivate":
+        assert client.patch(url, json={"is_active": True}, headers=admin).status_code == 200
+    assert client.post("/api/auth/token", data={"username": user["name"], "password": "attacker-pass-1"}).status_code == 401
+    me = client.get("/api/auth/me", headers=login(client, user["name"], "admin-set-pass-1" if how == "reset" else PW)).json()
+    assert me["must_change_password"] is (how == "reset")
+    logs = _audits(client, admin, "auth.password_change", user["name"])  # 断ったことは、失敗として 1 件残る
+    assert [x["success"] for x in logs] == [False] and "ほかの操作で変わった" in json.loads(logs[0]["detail"])["reason"]
+
+
+@pytest.mark.parametrize(("how", "status"), [("logout", 401), ("reset", 401), ("deactivate", 401), ("role", 409)])
+def test_api_token_is_not_issued_after_revocation(client, admin, user, monkeypatch, how, status):
+    """パスワードの照合の間に、API トークンを失効させる操作が済んだら、発行しない（失効のあとに生き残らせない）"""
+    from app.api import api_tokens
+    h = login(client, user["name"])
+    url = f"/api/users/{user['id']}"
+    action = {
+        "reset": lambda: client.patch(url, json={"password": "admin-set-pass-1", "confirm_password": ADMIN_PW},
+                                      headers=admin),
+        "logout": lambda: client.post(f"{url}/logout", headers=admin),
+        "deactivate": lambda: client.patch(url, json={"is_active": False}, headers=admin),
+        "role": lambda: client.patch(url, json={"role": "viewer"}, headers=admin),
+    }[how]
+    _during(monkeypatch, api_tokens, "verify_password", action)
+    r = client.post("/api/auth/tokens", json={"name": "late", "scope": "full", "password": PW}, headers=h)
+    assert r.status_code == status, r.text
+    assert client.get(f"{url}/tokens", headers=admin).json() == []
+    logs = _audits(client, admin, "api_token.create", user["name"])  # 断ったことは、失敗として 1 件残る
+    assert [x["success"] for x in logs] == [False]
+    detail = json.loads(logs[0]["detail"])
+    assert detail["name"] == "late" and detail["reason"].startswith("処理中に")
+
+
+def test_api_token_limit_still_counts_tokens_issued_meanwhile(client, user, monkeypatch):
+    """今の動きを守る確認: 上限は照合のあとに数えるので、照合の間に上限まで発行されたら 409。
+
+    同時の発行で上限を超えないこと（行ロックの中での数え直し）は、SQLite ではロックが付かないので、ここでは確かめられない
+    """
+    from app.api import api_tokens
+    from app.services import api_tokens as svc
+    monkeypatch.setattr(svc, "MAX_TOKENS_PER_USER", 1)
+    h = login(client, user["name"])
+
+    def issue():
+        r = client.post("/api/auth/tokens", json={"name": "first", "password": PW}, headers=h)
+        assert r.status_code == 201, r.text
+        return client.get("/api/auth/tokens", headers=h)
+    _during(monkeypatch, api_tokens, "verify_password", issue)
+    assert client.post("/api/auth/tokens", json={"name": "second", "password": PW}, headers=h).status_code == 409
+    assert len(client.get("/api/auth/tokens", headers=h).json()["items"]) == 1

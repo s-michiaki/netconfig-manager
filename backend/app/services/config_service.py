@@ -6,17 +6,21 @@ Gitリポジトリは機器ごとに GIT_REPO_PATH/<device_id>/ に作成する�
 （以前は機器名で作っていたが、名前変更で履歴が切れる・パス操作の危険があるため device_id に変更）
 """
 import difflib
+import hashlib
 import logging
 import re
 import socket
 import time
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from io import BytesIO
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
 import git
 from celery.exceptions import SoftTimeLimitExceeded
+from gitdb import IStream
 from netmiko import (
     ConnectHandler,
     NetmikoAuthenticationException,
@@ -471,14 +475,61 @@ def normalize_config(
 def count_changes(old: str, new: str) -> tuple[int, int]:
     """unified diff ベースで追加・削除行数を数える（重複行も正しく数える）"""
     added = removed = 0
-    for line in difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=0):
-        if line.startswith("+++") or line.startswith("---"):
-            continue
+    # 飛ばす見出し（--- / +++）は先頭の 2 行だけ（「--」「++」で始まる行の削除・追加も「---」「+++」で始まるため）
+    for line in islice(difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=0), 2, None):
         if line.startswith("+"):
             added += 1
         elif line.startswith("-"):
             removed += 1
     return added, removed
+
+
+def blob_sha(data: bytes) -> str:
+    """git の blob のハッシュ（中身を読み出さずに HEAD・index と比べる）"""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+
+
+def _ensure_blob(repo: git.Repo, data: bytes) -> None:
+    """data の blob が読めることを確かめ、壊れている・無いときは書き直す。書き直しても読めなければ OSError
+
+    git は、同じハッシュのファイルがあると（壊れていても）書き直さないため、壊れたファイルをどけてから書く
+    """
+    sha = blob_sha(data)
+
+    def readable() -> bool:
+        with git.Repo(repo.working_tree_dir) as fresh:  # 開いたままの git のプロセスが覚えている結果を使わない
+            try:
+                return fresh.odb.stream(bytes.fromhex(sha)).read() == data
+            except Exception:  # noqa: BLE001 - 壊れ方によって例外の種類が違う
+                return False
+
+    if readable():
+        return
+    logger.warning("コンフィグ履歴の壊れたオブジェクトを書き直します: %s %s", repo.working_tree_dir, sha)
+    f = Path(repo.git_dir, "objects", sha[:2], sha[2:])
+    aside = f.with_name(f"tmp_obj_{sha[2:]}")  # 書けなかったら戻す。残っても git が片付ける名前
+    had = f.exists()
+    if had:
+        f.replace(aside)
+    try:
+        repo.odb.store(IStream("blob", len(data), BytesIO(data)))
+        if not readable():
+            raise OSError("コンフィグ履歴の壊れたオブジェクトを書き直せませんでした")
+    except Exception:
+        if had:
+            aside.replace(f)
+        raise
+    aside.unlink(missing_ok=True)
+
+
+def _head_blob(repo: git.Repo) -> git.Blob | None:
+    """最新の世代（HEAD）のコンフィグの blob（中身はまだ読まない）。まだ世代が無ければ None"""
+    if not repo.head.is_valid():
+        return None
+    try:
+        return repo.head.commit.tree[CONFIG_FILENAME]
+    except KeyError:
+        return None
 
 
 def save_config(device_id: str, config_text: str, triggered_by: str) -> CollectResult:
@@ -491,16 +542,34 @@ def save_config(device_id: str, config_text: str, triggered_by: str) -> CollectR
     except Exception:  # noqa: BLE001 - 掃除の失敗で収集を止めない
         logger.warning("コンフィグ履歴のロックファイルを確かめられませんでした device=%s", device_id, exc_info=True)
     repo, config_file = _get_or_init_repo(device_id)
-    current = config_file.read_text(encoding="utf-8") if config_file.exists() else ""
-    if current == config_text:
+    # 比べる相手は作業ファイルではなく HEAD（前回、書いたあとコミットの前に失敗していると、作業ファイルだけが新しい）
+    data = config_text.encode("utf-8")
+    head = _head_blob(repo)
+    if head is not None and head.hexsha == blob_sha(data):
+        _ensure_blob(repo, data)
+        # 検索・コンプライアンスの検査は作業ファイルを読むので、HEAD と違っていれば書き直す
+        if not config_file.exists() or config_file.read_bytes() != data:
+            config_file.write_bytes(data)
         return CollectResult(success=True)
 
+    current = ""
+    if head is not None:
+        try:
+            current = head.data_stream.read().decode("utf-8", errors="replace")
+        except Exception:  # noqa: BLE001 - 壊れたオブジェクトの読み取りは、壊れ方によって例外の種類が違う
+            # 中身だけが読めない（ディスクの障害など）。収集を失敗させ続けず、今の世代の続きに新しい世代を保存する。
+            # 変更行数は、ふだんは HEAD と同じ内容の作業ファイルと比べて数える
+            logger.warning("最新の世代の中身を読めないため、新しい世代を保存します device=%s commit=%s", device_id,
+                           repo.head.commit.hexsha, exc_info=True)
+            if config_file.exists():
+                current = config_file.read_bytes().decode("utf-8", errors="replace")
     added, removed = count_changes(current, config_text)
     config_file.write_text(config_text, encoding="utf-8")
     repo.index.add([CONFIG_FILENAME])
+    _ensure_blob(repo, data)  # 以前の世代と同じ内容に戻ったとき、その世代の壊れたファイルを使い回さない
     ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     commit = repo.index.commit(f"Collect ({triggered_by}) {ts}  +{added} -{removed}")
-    return CollectResult(success=True, commit_hash=commit.hexsha, added=added, removed=removed, first=not current)
+    return CollectResult(success=True, commit_hash=commit.hexsha, added=added, removed=removed, first=head is None)
 
 
 # ---------------------------------------------------------------- Collect
@@ -692,6 +761,27 @@ def describe_failure(e: BaseException, device: DeviceConnectionInfo) -> tuple[st
     return describe_ssh_error(e), True
 
 
+# コンフィグの代わりに返ってきた、機器のエラー文の形（権限不足・Enable なし・コマンドの認可の失敗など）。行の先頭にだけ当てる
+_ERROR_OUTPUT_RE = re.compile(
+    r"%|error:|(error:?\s*)?(command )?authorization failed|(error:?\s*)?(invalid (input|command)|"
+    r"(unknown|unrecognized|incomplete|ambiguous) command|permission denied|access denied|"
+    r"insufficient privilege|invalid syntax|command fail(ed)?\b|unknown action|bad command name|"
+    r"((this command is|you are) )?not authorized|cannot execute command)",
+    re.IGNORECASE,
+)
+MIN_CONFIG_LINES = 5  # 行数がこれより少なく、かつエラー文の形のときだけ失敗にする（短いだけのコンフィグは保存する）
+
+
+def error_output(config_text: str) -> str | None:
+    """整形後のコンフィグが機器のエラー文なら、その 1 行を返す。コンフィグなら None"""
+    lines = [ln.strip() for ln in config_text.splitlines() if ln.strip()]
+    if len(lines) >= MIN_CONFIG_LINES:
+        return None
+    # Cisco は、エラー文の前に、誤りの位置を示す「^」だけの行を出す
+    first = next((ln for ln in lines if ln != "^"), "")
+    return first if _ERROR_OUTPUT_RE.match(first) else None
+
+
 def _check_startup(device: DeviceConnectionInfo, raw: str, startup_raw: str | None, extra_ignore: list[str] | None):
     """running と startup を比べる。対象外・無効なら state=None。比べられなくても収集は失敗にしない"""
     from app.services import startup_check  # startup_check → config_service の循環 import を避ける
@@ -725,6 +815,11 @@ def collect_config_sync(
         return CollectResult(success=False, error=skipped_message(skipped), retryable=retryable, ignore_skipped=skipped)
     if not config_text.strip():
         return CollectResult(success=False, error="取得したコンフィグが空でした")
+    if refused := error_output(config_text):
+        # 保存すると、全行を削除した変更として世代・通知・検査に出る。やり直しても同じなので再試行しない
+        return CollectResult(success=False, error=(
+            f"機器がコンフィグの表示を受け付けなかったため、保存しませんでした（機器の応答: {refused[:100]}）。"
+            "ログインユーザーの権限（コマンドの認可）と、Enable パスワードの設定を確認してください"))
 
     try:
         result = save_config(device.id, config_text, triggered_by)

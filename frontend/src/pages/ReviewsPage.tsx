@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useRef } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
@@ -7,6 +7,7 @@ import { LATEST, type Baseline } from "../baseline";
 import ReviewModal, { ReviewBadge } from "../components/ReviewModal";
 import { bulkMessage, bulkReview, clearReview, reviewError, setReview, type Review, type ReviewTarget } from "../review";
 import HelpLink from "../components/HelpLink";
+import { useLatest } from "../useLatest";
 
 /**
  * 変更の確認: 検出した変更（世代）に「確認済み」「想定外」を付け、未確認の変更を一覧にする。
@@ -56,16 +57,22 @@ function ChangesTab() {
     api.get<Group[]>("/device-groups/").then((r) => setGroups(r.data)).catch(() => undefined);
   }, []);
 
+  const latest = useLatest();
   const load = useCallback(() => {
+    const current = latest();
     api.get<ListResult>("/configs/reviews", { params: { state, days: days < 0 ? undefined : days, group_id: groupId || undefined } })
       .then((r) => {
+        if (!current()) return; // 絞り込みを変える前の応答
         setData(r.data);
         // 一覧から消えた行は選択から外す
         setSelected((s) => new Set([...s].filter((k) => r.data.items.some((c) => keyOf(c) === k))));
         setError("");
       })
-      .catch((e) => setError(errorMessage(e)));
-  }, [state, days, groupId]);
+      .catch((e) => { if (current()) setError(errorMessage(e)); });
+  }, [state, days, groupId, latest]);
+  // 操作（通信）のあとの読み直しは、その時点の絞り込みで行う
+  const loadRef = useRef(load);
+  loadRef.current = load;
   useEffect(() => {
     load();
   }, [load]);
@@ -89,7 +96,7 @@ function ChangesTab() {
       setError(reviewError(e));
     } finally {
       setBusy(false);
-      load(); // 途中で失敗しても、付いたところまでを一覧に反映する
+      loadRef.current(); // 途中で失敗しても、付いたところまでを一覧に反映する
     }
   };
   const items = data?.items ?? [];

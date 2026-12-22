@@ -1812,3 +1812,25 @@ def test_rule_with_stored_marker_can_still_be_renamed(env):
         assert r.status_code == 422 and "伏せ字を含むパターンは保存できません" in r.text
     finally:
         c.delete(f"/api/compliance/rules/{rid}", headers=env["operator"])
+
+
+@pytest.mark.parametrize("platform", ["cisco_ios", "cisco_xe"])
+def test_parser_view_secret_is_redacted(platform):
+    """IOS / IOS-XE の parser view の下の secret（CLI ビューへ入るパスワード）を本文・差分で伏せる"""
+    old = f"parser view NOC\n secret 5 $1$abcd${SECRET}A\n commands exec include show\n!\n"
+    new = old.replace(f"{SECRET}A", f"{SECRET}B")
+    assert f" secret {REDACTED}" in redact_text(old, platform).split("\n")
+    diff, _ = cs.compare_texts(old, new, "a", "b")
+    for out in (redact_diff_texts(diff, old, new, platform), redact_diff(diff, platform)):
+        assert SECRET not in out
+        assert f"- secret {REDACTED}" in out.split("\n") and f"+ secret {REDACTED}" in out.split("\n")
+    # 見出しがハンクの中にある行ごとの差分で、直前が別のブロックでも伏せる
+    diff = f"@@ -1,3 +1,3 @@\n interface Gi1\n parser view NOC\n  secret 5 {SECRET}\n"
+    assert SECRET not in redact_diff(diff, platform)
+
+
+@pytest.mark.parametrize("platform", ["cisco_ios", "juniper_junos", "hp_procurve", None])
+def test_parser_view_detail_is_redacted(platform):
+    """違反箇所の「見出し → 行」の parser view の secret は、username と同じく機種に関係なく伏せる"""
+    out = redact_detail(f"3行目: parser view NOC → secret 5 $1$abcd${SECRET}", platform)
+    assert SECRET not in out and out.startswith("3行目: parser view NOC → secret ") and out.endswith(REDACTED)

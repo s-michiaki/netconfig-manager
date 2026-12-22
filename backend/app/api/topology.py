@@ -10,12 +10,14 @@
 - 保存は楽観ロック（version）。他の人が先に保存していたら 409 を返す（確認と +1 は条件付きの UPDATE で不可分）
 """
 import json
+import logging
+import math
 import uuid
 from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field, StringConstraints, model_validator
+from pydantic import BaseModel, Field, StringConstraints, ValidationError, model_validator
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,6 +34,7 @@ from app.services.audit import Audit, get_audit
 from app.services.config_service import PLATFORMS
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 MAX_NODES = 1000
 MAX_EDGES = 3000
@@ -169,23 +172,55 @@ class MapUpdate(BaseModel):
     data: TopologyData | None = None  # 物理構成（指定したときだけ更新）
     logical: TopologyData | None = None  # 論理構成（指定したときだけ更新）
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_non_finite(cls, value):
+        """NaN・Infinity は先に 422 で断る。項目の検証に任せると、応答に入力値を載せられず 500 になる
+
+        ValueError だと同じく入力値が応答に載るので、HTTPException を直接送出する
+        """
+        stack = [value]
+        while stack:
+            v = stack.pop()
+            if isinstance(v, float) and not math.isfinite(v):
+                raise HTTPException(status_code=422, detail="数値に NaN・Infinity は使えません")
+            if isinstance(v, dict):
+                stack.extend(v.values())
+            elif isinstance(v, list):
+                stack.extend(v)
+        return value
+
 
 # ---------------------------------------------------------------- helpers
 
 
-def _parse(raw: str | None) -> TopologyData:
+def _error_summary(e: Exception) -> str:
+    """ログ用の要約。検証の失敗は件数と先頭 5 件の場所・理由だけ（入力の値は出さない。壊れたノードが多くても長くしない）"""
+    if not isinstance(e, ValidationError):
+        return str(e)
+    errors = e.errors(include_url=False, include_context=False, include_input=False)
+    head = "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in errors[:5])
+    return f"{len(errors)} 件のエラー（先頭: {head}）"
+
+
+def _parse(m: TopologyMap, raw: str | None, label: str) -> TopologyData:
+    """保存データを読む。読めないときは空の図にせずエラーにする（空の図を編集して保存すると元のデータが消えるため）"""
     try:
         return TopologyData.model_validate(json.loads(raw or EMPTY_TOPOLOGY))
-    except (ValueError, TypeError):
-        return TopologyData()
+    except (ValueError, TypeError) as e:
+        logger.error("構成図の保存データを読めません: id=%s %s: %s", m.id, label, _error_summary(e))
+        raise HTTPException(
+            status_code=500,
+            detail=f"構成図の{label}の保存データを読めません（データは変更していません。サーバーのログを確認してください）",
+        ) from e
 
 
 def _load_data(m: TopologyMap) -> TopologyData:
-    return _parse(m.data)
+    return _parse(m, m.data, "物理構成")
 
 
 def _load_logical(m: TopologyMap) -> TopologyData:
-    return _parse(m.logical_data)
+    return _parse(m, m.logical_data, "論理構成")
 
 
 def _device_ids(*docs: TopologyData) -> set[str]:
@@ -334,8 +369,11 @@ async def list_maps(db: AsyncSession = Depends(get_db)):
     maps = (await db.execute(select(TopologyMap).order_by(TopologyMap.name))).scalars().all()
     result = []
     for m in maps:
-        data = _load_data(m)
-        logical = _load_logical(m)
+        try:
+            data = _load_data(m)
+            logical = _load_logical(m)
+        except HTTPException:  # 読めない 1 枚のために一覧全体を失敗させない（開くとエラーになる。ログは _parse が残す）
+            data = logical = TopologyData()
         result.append(
             MapSummary(
                 id=m.id,
@@ -362,6 +400,8 @@ async def create_map(
     data = logical = EMPTY_TOPOLOGY
     if payload.copy_from:
         src = await _get_or_404(db, payload.copy_from)
+        _load_data(src)  # 読めないデータは複製しない
+        _load_logical(src)
         data, logical = src.data, src.logical_data
     m = TopologyMap(
         id=str(uuid.uuid4()), name=payload.name, description=payload.description or None, data=data,
@@ -410,6 +450,8 @@ async def update_map(
     audit: Audit = Depends(get_audit),
 ):
     m = await _get_or_404(db, map_id)
+    _load_data(m)  # 保存データを読めない構成図は上書きしない（名前だけの変更も、何も書かずにエラーにする）
+    _load_logical(m)
     if payload.version != m.version:
         raise _conflict(m)
     if not await claim_version(db, map_id, payload.version):

@@ -5,6 +5,7 @@ import HelpLink from "../components/HelpLink";
 import ModalDialog from "../components/ModalDialog";
 import { fmtBps } from "../monitoringFormat";
 import { useModalA11y } from "../useModal";
+import { useLatest } from "../useLatest";
 
 /**
  * モニタリング（試験導入）
@@ -167,11 +168,13 @@ function SeriesPanel({ iface, onClose }: { iface: Iface; onClose: () => void }) 
   const [hours, setHours] = useState(24);
   const [series, setSeries] = useState<Series | null>(null);
   const [error, setError] = useState("");
+  const latest = useLatest();
   const load = useCallback(() => {
+    const current = latest();
     api.get<Series>(`/monitoring/interfaces/${iface.id}/samples`, { params: { hours } })
-      .then((r) => { setSeries(r.data); setError(""); })
-      .catch((e) => setError(errorMessage(e)));
-  }, [iface.id, hours]);
+      .then((r) => { if (current()) { setSeries(r.data); setError(""); } })
+      .catch((e) => { if (current()) setError(errorMessage(e)); });
+  }, [iface.id, hours, latest]);
   useEffect(() => {
     load();
     const t = window.setInterval(load, 60_000);
@@ -220,22 +223,32 @@ function SeriesPanel({ iface, onClose }: { iface: Iface; onClose: () => void }) 
 function InterfacesTab({ devices }: { devices: SnmpDevice[] }) {
   const { can } = useAuth();
   const [deviceId, setDeviceId] = useState("");
-  const [items, setItems] = useState<Iface[]>([]);
-  const [top, setTop] = useState<Iface[]>([]);
+  const [items, setItems] = useState<Iface[] | null>(null); // null は読み込み中
+  const [top, setTop] = useState<Iface[] | null>(null);
   const [upOnly, setUpOnly] = useState(true);
   const [selected, setSelected] = useState<Iface | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const polled = devices.filter((d) => d.configured);
 
+  const latest = useLatest();
   const load = useCallback(() => {
+    const current = latest();
+    const fail = (e: unknown) => {
+      if (!current()) return;
+      setError(errorMessage(e));
+      (deviceId ? setItems : setTop)((v) => v ?? []);
+    };
     if (deviceId) {
-      api.get<Iface[]>("/monitoring/interfaces", { params: { device_id: deviceId } }).then((r) => setItems(r.data)).catch((e) => setError(errorMessage(e)));
+      api.get<Iface[]>("/monitoring/interfaces", { params: { device_id: deviceId } }).then((r) => { if (current()) setItems(r.data); }).catch(fail);
     } else {
-      api.get<Iface[]>("/monitoring/interfaces/top", { params: { limit: 20 } }).then((r) => setTop(r.data)).catch((e) => setError(errorMessage(e)));
+      api.get<Iface[]>("/monitoring/interfaces/top", { params: { limit: 20 } }).then((r) => { if (current()) setTop(r.data); }).catch(fail);
     }
-  }, [deviceId]);
+  }, [deviceId, latest]);
   useEffect(() => {
+    // 前の機器の表とエラーは残さない
+    setItems(null);
+    setError("");
     load();
     const t = window.setInterval(load, 60_000);
     return () => window.clearInterval(t);
@@ -250,7 +263,8 @@ function InterfacesTab({ devices }: { devices: SnmpDevice[] }) {
     }
   };
 
-  const rows = deviceId ? items.filter((i) => !upOnly || i.oper_up) : top;
+  const loading = (deviceId ? items : top) === null;
+  const rows = deviceId ? (items ?? []).filter((i) => !upOnly || i.oper_up) : top ?? [];
   return (
     <>
       <div className="mon-bar-row">
@@ -299,7 +313,7 @@ function InterfacesTab({ devices }: { devices: SnmpDevice[] }) {
               ))}
               {!rows.length && (
                 <tr><td colSpan={9} className="topo-muted" style={{ textAlign: "center", padding: 20 }}>
-                  まだ値がありません（{deviceId ? "2回目の取得から表示されます" : "帯域は2回目の取得から計算されます"}）
+                  {loading ? "読み込み中..." : `まだ値がありません（${deviceId ? "2回目の取得から表示されます" : "帯域は2回目の取得から計算されます"}）`}
                 </td></tr>
               )}
             </tbody>
@@ -317,7 +331,7 @@ function FwTab() {
   const { can } = useAuth();
   const [devices, setDevices] = useState<FwDevice[]>([]);
   const [deviceId, setDeviceId] = useState("");
-  const [rules, setRules] = useState<FwRule[]>([]);
+  const [rules, setRules] = useState<FwRule[] | null>(null); // null は読み込み中
   const [filter, setFilter] = useState<"all" | "unused" | "used">("all");
   const [q, setQ] = useState("");
   const [raw, setRaw] = useState<string | null>(null);
@@ -331,32 +345,67 @@ function FwTab() {
     }).catch((e) => setError(errorMessage(e)));
   }, []);
   useEffect(loadDevices, [loadDevices]);
+  const latest = useLatest();
   const loadRules = useCallback(() => {
     if (!deviceId) return;
-    api.get<FwRule[]>(`/monitoring/fw/${deviceId}/rules`).then((r) => setRules(r.data)).catch((e) => setError(errorMessage(e)));
-  }, [deviceId]);
-  useEffect(() => { setRaw(null); loadRules(); }, [loadRules]);
+    const current = latest();
+    api.get<FwRule[]>(`/monitoring/fw/${deviceId}/rules`)
+      .then((r) => { if (current()) setRules(r.data); })
+      .catch((e) => {
+        if (!current()) return;
+        setError(errorMessage(e));
+        setRules((v) => v ?? []);
+      });
+  }, [deviceId, latest]);
+  // いま表示している機器（切り替えたあとに、前の機器の応答で表示を変えない）
+  const shownDevice = useRef("");
+  const loadRulesRef = useRef(loadRules);
+  loadRulesRef.current = loadRules;
+  const refreshTimer = useRef<number>(undefined);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      window.clearTimeout(refreshTimer.current);
+    };
+  }, []);
+  useEffect(() => {
+    shownDevice.current = deviceId;
+    setRaw(null);
+    setRules(null);
+    setNotice("");
+    setError("");
+    loadRules();
+    return () => { shownDevice.current = ""; };
+  }, [deviceId, loadRules]);
 
   const dev = devices.find((d) => d.device_id === deviceId);
   const collect = async () => {
     setError("");
+    const id = deviceId;
     try {
-      await api.post(`/monitoring/fw/${deviceId}/collect`);
-      setNotice("取得を開始しました。終わったら表示を更新します");
-      window.setTimeout(() => { loadDevices(); loadRules(); setNotice(""); }, 15_000);
+      await api.post(`/monitoring/fw/${id}/collect`);
+      if (!mounted.current) return;
+      if (shownDevice.current === id) setNotice("取得を開始しました。終わったら表示を更新します");
+      // 別の機器へ切り替えても、カードの件数と最終取得は更新する。ルールは、そのとき選んでいる機器の分を読み直す
+      window.clearTimeout(refreshTimer.current);
+      refreshTimer.current = window.setTimeout(() => { loadDevices(); loadRulesRef.current(); setNotice(""); }, 15_000);
     } catch (e) {
-      setError(errorMessage(e));
+      if (shownDevice.current === id) setError(errorMessage(e));
     }
   };
   const showRaw = async () => {
+    const id = deviceId;
     try {
-      setRaw((await api.get<string>(`/monitoring/fw/${deviceId}/raw`, { responseType: "text" })).data);
+      const r = await api.get<string>(`/monitoring/fw/${id}/raw`, { responseType: "text" });
+      if (shownDevice.current === id) setRaw(r.data);
     } catch (e) {
-      setError(errorMessage(e));
+      if (shownDevice.current === id) setError(errorMessage(e));
     }
   };
   const isForti = dev?.platform === "fortinet";
-  const shown = rules
+  const shown = (rules ?? [])
     .filter((r) => filter === "all" || (filter === "unused" ? r.unused : !r.unused))
     .filter((r) => !q || r.name.toLowerCase().includes(q.toLowerCase()) || r.rule_id === q);
 
@@ -420,7 +469,7 @@ function FwTab() {
                 ))}
                 {!shown.length && (
                   <tr><td colSpan={8} className="topo-muted" style={{ textAlign: "center", padding: 20 }}>
-                    {rules.length ? "該当するルールはありません" : dev.collected_at ? "ルールを取得できていません" : "まだ取得していません"}
+                    {rules === null ? "読み込み中..." : rules.length ? "該当するルールはありません" : dev.collected_at ? "ルールを取得できていません" : "まだ取得していません"}
                   </td></tr>
                 )}
               </tbody>
@@ -453,9 +502,11 @@ function SnmpModal({ d, onClose, onSaved }: { d: SnmpDevice; onClose: () => void
   const [port, setPort] = useState(d.port ?? 161);
   const [community, setCommunity] = useState("");
   const [user, setUser] = useState(d.v3_user ?? "");
-  const [authProto, setAuthProto] = useState(d.v3_auth_proto ?? "SHA");
+  // v3 で設定済みの機器は、null を「なし」として表示する（既定値は新しく v3 にするときだけ）
+  const savedV3 = d.configured && d.version === "3";
+  const [authProto, setAuthProto] = useState(d.v3_auth_proto ?? (savedV3 ? "" : "SHA"));
   const [authKey, setAuthKey] = useState("");
-  const [privProto, setPrivProto] = useState(d.v3_priv_proto ?? "AES");
+  const [privProto, setPrivProto] = useState(d.v3_priv_proto ?? (savedV3 ? "" : "AES"));
   const [privKey, setPrivKey] = useState("");
   const [error, setError] = useState("");
   const [test, setTest] = useState("");

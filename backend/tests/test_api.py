@@ -103,3 +103,15 @@ def test_ws_auth(client, auth):
             client.websocket_connect(f"/api/terminal/ws/{pytest.device_id}") as ws:
         ws.send_text(f'{{"type":"auth","token":"{token}"}}')
         assert "タイムアウト" in ws.receive_text()
+
+
+def test_schedule_cron_longer_than_column_is_422(client, auth):
+    """正しい式でも、列の長さ（64 文字）を超えれば 422（PostgreSQL では保存のときに 500 になる）"""
+    ok = "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21 10 * * *"
+    over = ok.replace(" 10 * * *", " 1,10 * * *")
+    assert (len(ok), len(over)) == (64, 66)
+    res = client.post("/api/schedules/", json={"name": "long", "cron_expression": over}, headers=auth)
+    assert res.status_code == 422 and "64 文字以内" in res.text
+    res = client.post("/api/schedules/", json={"name": "long", "cron_expression": ok}, headers=auth)
+    assert res.status_code == 201
+    assert client.delete(f"/api/schedules/{res.json()['id']}", headers=auth).status_code == 204

@@ -56,7 +56,8 @@ case "$name" in
   git)
     if [ "$1" = -C ]; then
       case "$3" in
-        pull) [ -n "${FAKE_PULL_CHANGES_SELF:-}" ] && echo "# 更新された" >> "$2/scripts/setup.sh" ;;
+        pull) [ -n "${FAKE_PULL_CHANGES_SELF:-}" ] && echo "# 更新された" >> "$2/scripts/setup.sh"
+              [ -n "${FAKE_PULL_CHANGES_LIB:-}" ] && echo "# 更新された" >> "$2/scripts/lib/proxy.sh" ;;
         log) echo "abc1234 fake commit" ;;
       esac
     elif [ "$1" = clone ]; then
@@ -208,6 +209,7 @@ exec "$FAKE_REAL_CHMOD" "$@"
 """
 RM = r"""#!/bin/bash
 printf 'rm %s\n' "$*" >> "$FAKE_LOG"
+[ -n "${FAKE_RM_MARK_FAIL:-}" ] && [[ "$*" == *first-install-pending* ]] && exit 1
 exec "$FAKE_REAL_RM" "$@"
 """
 # 本物のまま使ってよいコマンド（ファイルの読み書き・文字列の加工だけ）
@@ -387,11 +389,12 @@ def assert_safe(b):
         for pat in DESTRUCTIVE:
             assert not re.search(pat, c), f"消す操作が呼ばれました: {c}"
     # rm は一時ファイルの後始末（rm -f <mktemp の名前>）と、ビルド用の追加の CA の写し（CA を使わない設定に戻したとき）と、
-    # .env の古い控え（ncm_prune_env_backups。env-YYYYmmdd-HHMMSS の名前だけ）だけ
+    # .env の古い控え（ncm_prune_env_backups。env-YYYYmmdd-HHMMSS の名前だけ）と、初回の完了の印だけ
     for c in calls:
         if c.startswith("rm "):
             assert (re.fullmatch(r"rm -f \S*/tmp/tmp\.\S+", c) or re.fullmatch(r"rm -f \S*/(backend|frontend)/build-ca/outbound-ca\.crt", c)
-                    or re.fullmatch(r"rm -f -- \S*/rootbackup/env-\d{8}-\d{6}", c)), c
+                    or re.fullmatch(r"rm -f -- \S*/rootbackup/env-\d{8}-\d{6}", c)
+                    or re.fullmatch(r"rm -f \S*/rootbackup/first-install-pending", c)), c
     # コンテナを止めるのは、ボリュームの所有者を合わせる間のアプリのコンテナ（backend・worker・beat）だけ（#38）
     for c in calls:
         if re.search(r"\bpodman stop\b", c):
@@ -1984,3 +1987,89 @@ def test_import_cert_ipv6_address_is_bracketed_in_public_url(alma_import):
     assert "PUBLIC_URL=https://[2001:db8::10]" in (b.install / ".env").read_text().splitlines()
     assert "https://[2001:db8::10]/" in r.stdout
     assert any(" -g " in c and "https://[2001:db8::10]/api/health" in c for c in b.calls() if c.startswith("curl"))
+
+
+def test_update_reruns_itself_when_only_lib_changed(box):
+    """proxy.sh などだけが変わった更新も、読み込み済みの古い内容で進めず、最初からやり直す"""
+    all_installed(box)
+    box.env_file()
+    r = box.run(FAKE_PULL_CHANGES_LIB="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "scripts/lib が更新されました。新しい内容でやり直します" in r.stdout
+    assert box.count(f"git -C {box.install} pull") == 1
+    assert box.count("podman-compose -f docker-compose.prod.yml build") == 1
+
+
+def _rename_install(box, name):
+    new = box.install.parent / name
+    box.install.rename(new)
+    box.install = new
+
+
+def test_backup_unit_gets_actual_project_name(alma):
+    """設置場所の名前と compose のプロジェクト名が違っても、定期バックアップがコンテナを探せる"""
+    all_installed(alma)
+    _rename_install(alma, "NetConfig")
+    alma.env_file()
+    r = alma.run(FAKE_CT_PROJECT="netconfig")
+    assert r.returncode == 0, r.stdout + r.stderr
+    unit = (alma.units / "netconfig-backup.service").read_text()
+    assert 'Environment="PROJECT_NAME=netconfig"' in unit
+
+
+def test_old_database_volume_is_found_by_normalized_name(alma):
+    all_installed(alma)
+    _rename_install(alma, "NetConfig")
+    root = alma.tmp / "vols"
+    (root / "netconfig_postgres_data").mkdir(parents=True)
+    r = alma.run(stdin="\n" * 8, FAKE_VOLUME_ROOT=str(root))
+    assert r.returncode == 1 and "netconfig_postgres_data" in r.stdout and "既存のデータベース" in r.stdout
+    assert not (alma.install / ".env").exists() and alma.count("podman-compose") == 0
+
+
+def test_rerun_after_failed_first_install_tells_how_to_read_password(alma):
+    all_installed(alma)
+    r = alma.run(stdin="\n" * 8, FAKE_FAIL_ON="podman-compose -f docker-compose.prod.yml build")
+    assert r.returncode != 0 and (alma.install / ".env").exists()
+    password = re.search(r"^ADMIN_PASSWORD=(.+)$", (alma.install / ".env").read_text(), re.M).group(1)
+    r = alma.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "パスワードはまだ表示していません" in r.stdout and "sudo grep -E '^ADMIN_(USERNAME|PASSWORD)='" in r.stdout
+    assert password not in r.stdout
+    # 一度最後まで進めば、次の更新では出さない
+    r = alma.run()
+    assert r.returncode == 0 and "パスワードはまだ表示していません" not in r.stdout
+
+
+def test_successful_first_install_leaves_no_pending_mark(alma):
+    all_installed(alma)
+    assert alma.run(stdin="\n" * 8).returncode == 0
+    assert not (alma.backup_dir / "first-install-pending").exists()
+    assert "まだ表示していません" not in alma.run().stdout
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_invalid_backup_calendar_message(alma, registered):
+    all_installed(alma)
+    alma.env_file(OLD_ENV + "BACKUP_ON_CALENDAR=bad\n")
+    if registered:
+        (alma.units / "netconfig-backup.timer").write_text("[Timer]\n")
+    r = alma.run(FAKE_ANALYZE_RC="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert ("定期バックアップは以前の設定のまま" in r.stdout) is registered
+    assert ("定期バックアップは登録していません" in r.stdout) is not registered
+
+
+def test_first_install_continues_when_pending_mark_cannot_be_written(alma):
+    all_installed(alma)
+    (alma.backup_dir / "first-install-pending").mkdir(parents=True)  # 同じ名前のディレクトリがあると書けない
+    r = alma.run(stdin="\n" * 8)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "印（" in r.stdout and "作れませんでした" in r.stdout and "✅ 完了" in r.stdout
+
+
+def test_first_install_continues_when_pending_mark_cannot_be_removed(alma):
+    all_installed(alma)
+    r = alma.run(stdin="\n" * 8, FAKE_RM_MARK_FAIL="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "消せませんでした" in r.stdout and "■ 停止" in r.stdout

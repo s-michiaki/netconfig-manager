@@ -10,6 +10,7 @@ import hmac
 import secrets
 import struct
 import time
+import unicodedata
 from urllib.parse import quote
 
 DIGITS = 6
@@ -40,8 +41,12 @@ def code_at(secret: str, step: int) -> str:
 
 
 def verify(secret: str, code: str, last_step: int | None = None, now: float | None = None) -> int | None:
-    """コードが正しければその時間枠を返す（保存して、次回 last_step として渡す）。誤り・使用済みなら None"""
-    code = "".join(c for c in code if c.isdigit())
+    """コードが正しければその時間枠を返す（保存して、次回 last_step として渡す）。誤り・使用済みなら None
+
+    全角の数字（日本語入力のまま打ったもの）は半角に直し、0〜9 だけを拾って照合する（空白・ハイフンや、貼り付けに混ざる
+    見えない文字は無視する）。str.isdigit で拾わないのは、ASCII 以外の数字も通し、hmac.compare_digest が例外になるため
+    """
+    code = "".join(c for c in unicodedata.normalize("NFKC", code) if c in "0123456789")
     if len(code) != DIGITS:
         return None
     step = current_step(now)
@@ -70,7 +75,8 @@ def qr_svg(uri: str) -> str:
 
 
 def _norm(code: str) -> str:
-    return "".join(c for c in code.lower() if c.isalnum())
+    # 全角の英数字は半角に直し、a〜z・0〜9 だけを拾う（発行した予備コードはこの文字だけなので、保存済みのハッシュは変わらない）
+    return "".join(c for c in unicodedata.normalize("NFKC", code).lower() if c in "abcdefghijklmnopqrstuvwxyz0123456789")
 
 
 def hash_recovery(code: str) -> str:

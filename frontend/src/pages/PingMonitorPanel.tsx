@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, errorMessage } from "../api/client";
 import { useModalA11y } from "../useModal";
+import { useLatest } from "../useLatest";
 
 /**
  * Ping監視の「常時監視」: 画面を開いていなくても worker が一定間隔で PING し、
@@ -109,11 +110,14 @@ function HistoryModal({ m, maxHours, onClose }: { m: Monitor; maxHours: number; 
   const [hours, setHours] = useState(24);
   const [h, setH] = useState<History | null>(null);
   const [error, setError] = useState("");
+  const latest = useLatest();
   useEffect(() => {
+    const current = latest();
     setError("");
     api.get<History>(`/ping/monitors/${encodeURIComponent(m.key)}/history`, { params: { hours } })
-      .then((r) => setH(r.data)).catch((e) => setError(errorMessage(e)));
-  }, [m.key, hours]);
+      .then((r) => { if (current()) setH(r.data); })
+      .catch((e) => { if (current()) setError(errorMessage(e)); });
+  }, [m.key, hours, latest]);
   return (
     <div className="modal-overlay">
       <div ref={dlg} className="modal pmon-modal" onClick={(e) => e.stopPropagation()}>

@@ -7,9 +7,10 @@ import { api, errorMessage } from "../api/client";
 import { CsvButton } from "../components/CsvButton";
 import { downloadCsv, downloadFile } from "../fileDownload";
 import HelpLink from "../components/HelpLink";
-import { END_KIND_NONE, endKindLabel, TERMINAL_END_LABELS } from "../terminalEnd";
+import { END_KIND_NONE, endKindLabel, TERMINAL_END_LABELS, recordingStoppedShort, recordingStoppedText } from "../terminalEnd";
 import { type CastEvent, duration, fmtBytes, fmtClock, fmtDate, fmtDetailValue, fmtValue, parseCast } from "../auditFormat";
 import { useModalA11y } from "../useModal";
+import { useLatest } from "../useLatest";
 
 interface AuditLog {
   id: string;
@@ -39,6 +40,7 @@ interface TerminalSessionItem {
   end_kind?: string | null; // 終了の理由の種類（terminalEnd.ts）。null はこの版より前の記録・終了を記録できなかったもの
   bytes_out: number;
   truncated: boolean;
+  recording_stopped?: string | null; // 途中までの記録の、止まった理由（limit / write_failed）。分からないときは null
   has_recording: boolean;
   has_text: boolean; // 読める形のテキスト（色や制御文字を除いたもの）があるか
 }
@@ -85,7 +87,7 @@ const FIELD_LABELS: Record<string, string> = {
   include_ungrouped: "未分類を含む", members: "メンバー数", discord: "Discord", slack: "Slack", teams: "Teams",
   credential_profile_id: "認証情報プロファイル(ID)", credential_profile: "認証情報プロファイル",
   group_id: "グループ", group: "グループ", color: "色", old_name: "変更前の名前", moved_to_ungrouped: "未分類に戻した台数",
-  reason_text: "理由の説明", end_kind: "終了の理由",
+  reason_text: "理由の説明", end_kind: "終了の理由", recording: "記録が止まった理由", unsent_chars: "機器へ送らなかった入力（文字数）",
 };
 
 function DetailText({ id, action, detail, truncated }: { id: string; action: string; detail: string | null; truncated?: boolean }) {
@@ -170,18 +172,21 @@ function LogsTab({ actions }: { actions: Record<string, string> }) {
       setError(errorMessage(e));
     }
   };
+  const latest = useLatest();
   const load = useCallback(async (o: number, a = applied) => {
+    const current = latest();
     setError("");
     try {
       const r = await api.get<Page<AuditLog>>("/audit/logs", {
         params: { ...filters(a), limit: PAGE_SIZE, offset: o },
       });
+      if (!current()) return; // 条件を変える前の応答
       setPage(r.data);
       setOffset(o);
     } catch (e) {
-      setError(errorMessage(e));
+      if (current()) setError(errorMessage(e));
     }
-  }, [filters, applied]);
+  }, [filters, applied, latest]);
 
   useEffect(() => {
     load(0);
@@ -406,7 +411,7 @@ function Player({ session, onClose }: { session: TerminalSessionItem; onClose: (
             </p>
             <p className="topo-muted topo-small">
               {fmtDate(session.started_at)} 〜 {session.ended_at ? fmtDate(session.ended_at) : "（終了時刻なし）"}
-              {session.truncated ? " ・上限に達したため途中までの記録です" : ""}
+              {session.truncated ? ` ・${recordingStoppedText(session.recording_stopped)}` : ""}
             </p>
           </div>
           <button className="btn" onClick={onClose}>閉じる</button>
@@ -484,7 +489,7 @@ function TextViewer({ session, line, onClose }: { session: TerminalSessionItem; 
             <p className="modal-title" style={{ marginBottom: 2 }}>{session.username}@{session.device_name} のテキスト</p>
             <p className="topo-muted topo-small">
               {fmtDate(session.started_at)} 〜 {session.ended_at ? fmtDate(session.ended_at) : "（終了時刻なし）"}
-              {session.truncated ? " ・上限に達したため途中までの記録です" : ""}
+              {session.truncated ? ` ・${recordingStoppedText(session.recording_stopped)}` : ""}
               {text !== null ? ` ・${lines.length} 行` : ""}
             </p>
           </div>
@@ -546,19 +551,22 @@ function SessionsTab() {
     }
   };
 
+  const latest = useLatest();
   const load = useCallback(async (o: number, a = applied) => {
+    const current = latest();
     setError("");
     try {
       const r = await api.get<Page<TerminalSessionItem>>("/audit/terminal-sessions", {
         params: { username: a.username || undefined, device: a.device || undefined,
           end_kind: a.endKind || undefined, limit: PAGE_SIZE, offset: o },
       });
+      if (!current()) return; // 条件を変える前の応答
       setPage(r.data);
       setOffset(o);
     } catch (e) {
-      setError(errorMessage(e));
+      if (current()) setError(errorMessage(e));
     }
-  }, [applied]);
+  }, [applied, latest]);
 
   useEffect(() => {
     load(0);
@@ -688,7 +696,7 @@ function SessionsTab() {
                         <div className="topo-muted topo-small">{s.end_reason}</div>
                       )}
                     </td>
-                    <td className="nowrap topo-small">{fmtBytes(s.bytes_out)}{s.truncated ? "（上限）" : ""}</td>
+                    <td className="nowrap topo-small">{fmtBytes(s.bytes_out)}{s.truncated ? `（${recordingStoppedShort(s.recording_stopped)}）` : ""}</td>
                     <td className="nowrap">
                       <button className="btn" disabled={!s.has_recording} onClick={() => setPlaying(s)}>再生</button>{" "}
                       <button className="btn" disabled={!s.has_text} onClick={() => setReading({ session: s })}

@@ -549,3 +549,28 @@ def test_watchdog_unknown_in_between_keeps_notified_state(ctx, monkeypatch):
     assert step("unknown", 8) == []
     assert step("ok", 9) == []  # 通知済みの異常が無ければ、unknown を挟んでも回復は出ない
     assert notified == [("warn", False), ("error", False), ("ok", True)]  # 通知の中身も経過のとおり
+
+
+def test_backup_without_env_file_is_flagged():
+    """.env が無いまま作ったバックアップは、成功でも注意にする"""
+    from app.tools import backup_report
+
+    report(*ok_args(**{"--encrypted": "yes"}), "--env-missing")
+    state = asyncio.run(system.load_backup_state())
+    assert state["last"]["env_missing"] is True
+    c = asyncio.run(system.check_backup(utcnow()))
+    assert c.status == "warn" and ".env が無い" in c.summary and c.items == ["env_missing"]
+    assert "暗号鍵が入っていません" in backup_report.describe(state["last"])[1]
+
+
+def test_backup_problems_are_shown_together():
+    """外部への保管の失敗・.env が無い・取り出し中の変化が重なったら、全部を出す"""
+    from app.tools import backup_report
+
+    report(*ok_args(**{"--encrypted": "yes", "--copy": "failed"}), "--env-missing", "--files-changed")
+    state = asyncio.run(system.load_backup_state())
+    assert state["last"]["files_changed"] is True
+    c = asyncio.run(system.check_backup(utcnow()))
+    assert c.status == "warn" and "外部へのコピー" in c.summary and ".env が無い" in c.summary and "欠けている可能性" in c.summary
+    assert c.items[0].startswith("offsite:") and c.items[1:] == ["env_missing", "files_changed"]
+    assert "欠けている可能性" in backup_report.describe(state["last"])[1]

@@ -2,7 +2,7 @@ import asyncio
 import os
 import sqlite3
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -17,6 +17,13 @@ from fastapi.testclient import TestClient
 
 from app import worker
 from app.main import app
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _tables():
+    """アプリを 1 度起動して表を作る（1 つのテストだけを選んで実行しても通るように）"""
+    with TestClient(app):
+        pass
 
 
 @pytest.fixture
@@ -210,3 +217,260 @@ async def _only(sid):
 def test_broker_connection_retry_on_startup_is_set():
     """起動時の再接続を明示している（Celery 6 で既定が変わる。指定しないと起動のたびに CPendingDeprecationWarning が出る）"""
     assert worker.celery_app.conf.broker_connection_retry_on_startup is True
+
+
+# ---------------------------------------------------------------- 判定が遅れたスケジュール（最後に判定した時刻からさかのぼる）
+
+
+JST = ZoneInfo("Asia/Tokyo")
+
+
+class _Dispatch:
+    """1 つだけのスケジュールを、時刻を指定して判定する（投入はせず、記録を集める）"""
+
+    def __init__(self, mp):
+        self.rows, self.records = [], []
+        self.collect, self.check = mock.MagicMock(), mock.MagicMock()
+
+        async def active():
+            return self.rows
+
+        async def rec(event, message, **kw):
+            self.records.append((event, message, kw))
+        mp.setattr(worker, "_active_schedules", active)
+        mp.setattr(worker, "_record", rec)
+        mp.setattr(worker, "collect_all_devices", self.collect)
+        mp.setattr(worker, "run_compliance_checks", self.check)
+
+    def at(self, *hms, day=28, tz=JST):
+        return worker.dispatch_schedules_at(datetime(2026, 10, day, *hms, tzinfo=tz))["dispatched"]
+
+
+@pytest.fixture
+def disp(r, monkeypatch):
+    return _Dispatch(monkeypatch)
+
+
+def test_dispatch_catches_up_fires_missed_while_worker_was_busy(disp):
+    """worker が埋まっていて判定が 90 秒を超えて遅れても、前回の判定からの予定を 1 回だけ実行する"""
+    disp.rows = [("s1", "16 8 * * *", "all", "検査", "compliance")]
+    assert disp.at(8, 14, 44) == []
+    assert disp.at(8, 17, 45) == ["s1"]
+    assert disp.at(8, 17, 45) == [] and disp.at(8, 18, 45) == []  # 溜まっていた判定・次の判定では繰り返さない
+    assert disp.check.delay.call_count == 1
+    event, message, kw = disp.records[0]
+    assert len(disp.records) == 1 and event == "schedule.run" and "08:16 の予定を遅れて実行" in message
+    assert kw["detail"]["scheduled_at"].startswith("2026-10-28T08:16")
+
+
+def test_dispatch_merges_several_missed_fires_into_one_run(disp):
+    disp.rows = [("s1", "*/5 * * * *", "all", "s", "collect")]
+    assert disp.at(8, 1, 0) == ["s1"]
+    assert disp.at(8, 42, 0) == ["s1"]  # 8:05〜8:40 の 8 回分を 1 回に
+    assert disp.at(8, 42, 1) == []
+    assert disp.collect.delay.call_count == 2
+    assert [e for e, _, _ in disp.records] == ["schedule.run"] * 2  # 1 時間以内なので「実行できなかった」は残さない
+
+
+def test_dispatch_mark_outlives_catch_up_range(disp, r):
+    """二重投入を防ぐ印は、さかのぼる範囲より長く残る（判定の時刻が古いまま残っていても、同じ予定を繰り返さない）"""
+    disp.rows = [("s1", "16 8 * * *", "all", "s", "collect")]
+    assert disp.at(8, 16, 30) == ["s1"]
+    key = next(iter(r.scan_iter("netconfig:schedule-fired:s1:*")))
+    assert r.ttl(key) > worker.SCHEDULE_CATCHUP.total_seconds()
+    r.hset(worker.SCHEDULE_CHECKED_KEY, "s1", datetime(2026, 10, 28, 8, 10, tzinfo=JST).timestamp())
+    assert disp.at(9, 10, 0) == []
+
+
+@pytest.mark.parametrize("kind,what", [("collect", "収集"), ("compliance", "コンプライアンスチェック")])
+def test_dispatch_records_fires_older_than_limit(disp, kind, what):
+    """1 時間より前の予定は実行せず、アクティビティに「実行できなかった」と 1 件だけ残す"""
+    disp.rows = [("s1", "0 1,2,3 * * *", "all", "夜間", kind)]
+    assert disp.at(0, 30, 0) == []
+    assert disp.at(7, 0, 0) == [] and disp.at(7, 0, 1) == []
+    assert len(disp.records) == 1
+    ev, message, kw = disp.records[0]
+    assert ev == "schedule.missed" and f"予定の{what}を実行できませんでした" in message
+    assert "2026/10/28 01:00 〜 2026/10/28 03:00" in message and kw["detail"]["schedule_kind"] == kind
+    assert disp.at(1, 0, 5, day=29) == ["s1"]  # 途中（7:00〜1:00）に予定は無いので、記録は増えない
+    assert [e for e, _, _ in disp.records] == ["schedule.missed", "schedule.run"]
+
+
+def test_dispatch_runs_recent_and_records_older(disp):
+    """止まっていた間に何回も予定があれば、1 時間以内の最後の 1 回を実行し、それより前は記録する"""
+    disp.rows = [("s1", "0 * * * *", "all", "毎時", "collect")]
+    assert disp.at(1, 0, 10) == ["s1"]
+    assert disp.at(5, 20, 0) == ["s1"]
+    assert disp.collect.delay.call_count == 2
+    assert [e for e, _, _ in disp.records] == ["schedule.run", "schedule.missed", "schedule.run"]
+    assert "02:00 〜 2026/10/28 04:00" in disp.records[1][1] and "05:00 の予定" in disp.records[2][1]
+
+
+def test_dispatch_without_record_uses_the_short_window(disp, r):
+    """記録が無い（初回・Redis の消去）・読めないときは、直近 90 秒の予定だけ"""
+    disp.rows = [("s1", "16 8 * * *", "all", "s", "collect")]
+    assert disp.at(8, 17, 45) == [] and disp.records == []
+    r.flushall()
+    r.hset(worker.SCHEDULE_CHECKED_KEY, "s1", "壊れた値")
+    assert disp.at(8, 17, 45) == [] and disp.records == []
+    r.flushall()
+    assert disp.at(8, 17, 20) == ["s1"]
+
+
+def test_dispatch_does_not_run_fires_while_schedule_was_off(disp):
+    """無効にしていた間の予定は、有効に戻してもさかのぼらない（「実行できなかった」とも残さない）"""
+    row = ("s1", "16 8 * * *", "all", "s", "collect")
+    disp.rows = [row]
+    disp.at(8, 10, 0)
+    disp.rows = []
+    disp.at(8, 11, 0)
+    disp.rows = [row]
+    assert disp.at(8, 30, 0) == [] and disp.records == []
+
+
+def test_is_due_measures_delay_in_utc_across_dst():
+    """夏時間の開始（1:59 の次が 3:00）をまたいでも、経過した時間で数える"""
+    now = datetime(2027, 3, 14, 3, 0, 10, tzinfo=ZoneInfo("America/New_York"))
+    assert worker.is_due("59 1 * * *", now).hour == 1  # 70 秒前（壁時計の引き算では 1 時間 1 分 10 秒前になる）
+
+
+def _runs(disp, expr: str, start: datetime, hours: int, tz=ZoneInfo("America/New_York")) -> list[str]:
+    """start（UTC）から 1 分ごとに判定し、投入した時刻（現地）を返す"""
+    disp.rows = [("s1", expr, "all", "s", "collect")]
+    out = []
+    for m in range(hours * 60):
+        now = (start + timedelta(minutes=m, seconds=10)).astimezone(tz)
+        if worker.dispatch_schedules_at(now)["dispatched"]:
+            out.append(f"{now:%H:%M%z}")
+    return out
+
+
+@pytest.mark.parametrize("expr,count", [("*/5 * * * *", 60), ("* * * * *", 300), ("0 * * * *", 5), ("30 1 * * *", 2),
+                                        ("30 2 * * *", 1)])
+def test_dispatch_on_the_day_dst_ends(disp, expr, count):
+    """夏時間の終了日（1 時台が 2 回）でも、短い間隔のスケジュールが止まらない（回数は以前の版と同じ）"""
+    assert len(_runs(disp, expr, datetime(2026, 11, 1, 4, 0, tzinfo=UTC), 5)) == count
+
+
+@pytest.mark.parametrize("expr,count", [("*/5 * * * *", 60), ("* * * * *", 300), ("0 * * * *", 5), ("30 1 * * *", 1)])
+def test_dispatch_on_the_day_dst_starts(disp, expr, count):
+    assert len(_runs(disp, expr, datetime(2027, 3, 14, 5, 0, tzinfo=UTC), 5)) == count
+
+
+def test_dispatch_nonexistent_time_runs_once(disp):
+    """夏時間の開始日に存在しない 2:30 は、3:30 に 1 回だけ（以前の版は 3:00〜3:30 に 11 回投入していた）"""
+    assert _runs(disp, "30 2 * * *", datetime(2027, 3, 14, 5, 0, tzinfo=UTC), 5) == ["03:30-0400"]
+
+
+def test_last_fire_late_in_the_first_hour(disp):
+    """2 回目の 1:00 の直後の判定でも、直前（1 回目の 1:59）の予定を拾う"""
+    ny = ZoneInfo("America/New_York")
+    now = datetime(2026, 11, 1, 1, 0, 10, tzinfo=ny, fold=1)
+    assert worker.is_due("59 1 * * *", now).astimezone(UTC) == datetime(2026, 11, 1, 5, 59, tzinfo=UTC)
+
+
+def test_dispatch_is_retried_after_a_failure_before_submitting(disp, r, monkeypatch):
+    """投入の前に失敗した（DB の一時的な失敗など）回は、次の判定でやり直す。ほかのスケジュールは止めない"""
+    disp.rows = [("s1", "16 8 * * *", "all", "検査", "compliance"), ("s2", "16 8 * * *", "all", "収集", "collect")]
+    disp.at(8, 14, 0)
+    ok = worker._record
+
+    async def fail(event, message, **kw):
+        if "検査" in message:
+            raise OSError("DB に接続できません")
+        await ok(event, message, **kw)
+    monkeypatch.setattr(worker, "_record", fail)
+    for minute in (16, 17, 18, 19):  # 90 秒を超えて続いても失わない
+        with pytest.raises(OSError):
+            disp.at(8, minute, 10)
+    assert disp.collect.delay.call_count == 1 and not disp.check.delay.called
+    monkeypatch.setattr(worker, "_record", ok)
+    assert disp.at(8, 20, 10) == ["s1"] and disp.at(8, 21, 10) == []
+    assert disp.check.delay.call_count == 1
+
+
+def test_dispatch_is_not_retried_after_submitting(disp):
+    """投入そのものの失敗では戻さない（届いていたときに二重に実行しない）"""
+    disp.rows = [("s1", "16 8 * * *", "all", "s", "collect")]
+    disp.collect.delay.side_effect = OSError("broker")
+    with pytest.raises(OSError):
+        disp.at(8, 16, 10)
+    disp.collect.delay.side_effect = None
+    assert disp.at(8, 16, 50) == [] and disp.collect.delay.call_count == 1
+
+
+def test_missed_record_is_retried_when_it_could_not_be_saved(disp, monkeypatch):
+    disp.rows = [("s1", "0 1 * * *", "all", "s", "collect")]
+    disp.at(0, 30, 0)
+    ok = worker._record
+
+    async def fail(*a, **kw):
+        raise OSError("DB に接続できません")
+    monkeypatch.setattr(worker, "_record", fail)
+    with pytest.raises(OSError):
+        disp.at(7, 0, 0)
+    monkeypatch.setattr(worker, "_record", ok)
+    disp.at(7, 1, 0)
+    assert [e for e, _, _ in disp.records] == ["schedule.missed"]
+
+
+def test_missed_event_label_and_level():
+    from app.services.activity import EVENTS, make_activity
+    assert EVENTS["schedule.missed"] == ("スケジュールの未実行", "warning")
+    a = make_activity("schedule.missed", "x")
+    assert (a.category, a.level) == ("schedule", "warning")
+
+
+def test_toggle_api_forgets_last_checked_time(monkeypatch):
+    """有効・無効の切り替えと作成で、判定の時刻の記録を消す。Redis に届かなくても API は成功する"""
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from app.services import login_limit
+
+    class Client:
+        """同じ Redis のうち、ハッシュの行を消す操作だけ"""
+        def __init__(self):
+            self.gone, self.down = [], False
+
+        async def hdel(self, key, field):
+            if self.down:
+                raise RedisConnectionError("届かない")
+            self.gone.append((key, field))
+    with TestClient(app) as c:
+        tok = c.post("/api/auth/token", data={"username": "admin", "password": "initial-pass-123"}).json()["access_token"]
+        h = {"Authorization": f"Bearer {tok}"}
+        from app.api import schedules as api
+        cl = Client()
+        monkeypatch.setattr(api, "login_limit", mock.Mock(client=lambda: cl))
+        assert login_limit.client() is not cl  # 差し替えるのはこの API の中だけ
+        sid = c.post("/api/schedules/", json={"name": "t", "cron_expression": "7 5 * * *"}, headers=h).json()["id"]
+        try:
+            assert cl.gone == [(worker.SCHEDULE_CHECKED_KEY, sid)]
+            for active in (False, True):
+                assert c.patch(f"/api/schedules/{sid}/toggle", headers=h).json()["is_active"] is active
+            assert cl.gone == [(worker.SCHEDULE_CHECKED_KEY, sid)] * 3
+            cl.down = True
+            assert c.patch(f"/api/schedules/{sid}/toggle", headers=h).status_code == 200
+        finally:
+            c.delete(f"/api/schedules/{sid}", headers=h)
+
+
+def test_missed_record_does_not_repeat_while_submitting_keeps_failing(disp, monkeypatch):
+    """投入の前の失敗が続いても、同じ予定を「未実行」として重ねて記録しない"""
+    disp.rows = [("s1", "0 * * * *", "all", "s", "collect")]
+    disp.at(1, 0, 10)
+    ok = worker._record
+
+    async def fail(event, message, **kw):
+        if event == "schedule.run":
+            raise OSError("DB に接続できません")
+        await ok(event, message, **kw)
+    monkeypatch.setattr(worker, "_record", fail)
+    for hour, minute in [(5, 20), (5, 21), (5, 59), (6, 1), (6, 2), (6, 30)]:
+        with pytest.raises(OSError):
+            disp.at(hour, minute, 0)
+    missed = [(kw["detail"]["first"][11:16], kw["detail"]["last"][11:16]) for e, _, kw in disp.records
+              if e == "schedule.missed"]
+    assert missed == [("02:00", "04:00"), ("05:00", "05:00")]
+    monkeypatch.setattr(worker, "_record", ok)
+    assert disp.at(6, 31, 0) == ["s1"]

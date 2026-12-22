@@ -3,6 +3,7 @@
 対象（target）: all（全機器）/ group:<グループID> / 機器 ID / tags（タグ。tag_ids。実行のときに、そのタグがどれか
 1 つでも付いている有効な機器＝OR。あとで付けた機器も入り、外した機器は外れる）
 """
+import logging
 import uuid
 from datetime import datetime
 from typing import Annotated, Literal
@@ -11,6 +12,7 @@ from zoneinfo import ZoneInfo
 from croniter import croniter
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,16 +21,36 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.permissions import Perm
 from app.models.device import Device, DeviceGroup, Schedule, ScheduleTag
-from app.services import device_tags
+from app.services import device_tags, login_limit
 from app.services.audit import Audit, get_audit
+from app.worker import SCHEDULE_CHECKED_KEY
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+MAX_CRON_LENGTH = Schedule.__table__.c.cron_expression.type.length  # 列の長さ
+
+
+async def _forget_checked(schedule_id: str) -> None:
+    """「最後に判定した時刻」の記録を消す（無効だった間・作る前の予定を、さかのぼって実行しない）
+
+    commit の前に呼ぶ（有効にしたあとに消すと、その間に判定が動いたとき古い時刻が使われる）。
+    Redis に届かなくても操作は続ける
+    """
+    try:
+        await login_limit.client().hdel(SCHEDULE_CHECKED_KEY, schedule_id)
+    except (RedisError, OSError) as e:
+        logger.warning("スケジュールの判定の記録を消せませんでした schedule=%s: %s", schedule_id, type(e).__name__)
 
 
 def validate_cron(expr: str) -> str:
     expr = " ".join(expr.split())
     if len(expr.split(" ")) != 5 or not croniter.is_valid(expr):
         raise ValueError("Cron式が不正です（5フィールド形式: 分 時 日 月 曜日）")
+    if len(expr) > MAX_CRON_LENGTH:
+        raise ValueError(f"Cron式は {MAX_CRON_LENGTH} 文字以内にしてください（長い列挙は、範囲や */n で短くするか、"
+                         "スケジュールを分けてください）")
     return expr
 
 
@@ -128,6 +150,7 @@ async def create_schedule(
     if tags:
         detail["tags"] = [n for _, n in tags]
     audit("schedule.create", target_type="schedule", target_id=schedule.id, target_name=schedule.name, detail=detail)
+    await _forget_checked(schedule.id)
     await db.commit()
     await db.refresh(schedule)
     return _to_response(schedule, tags)
@@ -156,6 +179,7 @@ async def toggle_schedule(schedule_id: str, db: AsyncSession = Depends(get_db), 
     if not schedule:
         raise HTTPException(status_code=404, detail="Schedule not found")
     schedule.is_active = not schedule.is_active
+    await _forget_checked(schedule.id)
     audit("schedule.update", target_type="schedule", target_id=schedule.id, target_name=schedule.name,
           detail={"is_active": schedule.is_active})
     await db.commit()

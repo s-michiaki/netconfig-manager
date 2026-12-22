@@ -260,6 +260,7 @@ class TerminalRecorder:
         self.start = time.monotonic()
         self.bytes = 0
         self.truncated = False
+        self.stopped: str | None = None  # 記録が止まった理由（"limit" / "write_failed"。止まっていなければ None）
         self._lock = threading.Lock()
         self._f = None
         try:
@@ -271,6 +272,7 @@ class TerminalRecorder:
         except OSError as e:
             logger.error("ターミナルの記録ファイルを作成できません (%s): %s", self.path, e)
             self._f = None
+            self.stopped = "write_failed"
 
     def _line(self, text: str) -> str:
         return (encrypt_line(text) if self.encrypt else text) + "\n"
@@ -287,15 +289,22 @@ class TerminalRecorder:
                 return
             line = json.dumps([round(time.monotonic() - self.start, 3), kind, data], ensure_ascii=False)
             size = len(line.encode("utf-8")) + 1  # 上限は暗号化前の大きさで数える
-            if self.bytes + size > settings.TERMINAL_LOG_MAX_BYTES:
-                self.truncated = True
-                note = "\r\n[記録の上限に達したため、これ以降は記録していません]\r\n"
-                self._f.write(self._line(json.dumps([round(time.monotonic() - self.start, 3), "o", note], ensure_ascii=False)))
+            try:
+                if self.bytes + size > settings.TERMINAL_LOG_MAX_BYTES:
+                    self.truncated, self.stopped = True, "limit"
+                    note = "\r\n[記録の上限に達したため、これ以降は記録していません]\r\n"
+                    event = [round(time.monotonic() - self.start, 3), "o", note]
+                    self._f.write(self._line(json.dumps(event, ensure_ascii=False)))
+                    self._f.flush()
+                    return
+                self._f.write(self._line(line))
                 self._f.flush()
-                return
-            self._f.write(self._line(line))
-            self.bytes += size
-            self._f.flush()
+                self.bytes += size
+            except OSError as e:
+                # 容量不足など。ファイルを作れないときと同じく、ターミナルは止めずに記録だけをやめる（途中までの印を付ける）
+                logger.error("ターミナルの記録を書き込めないため、このセッションの記録を止めます (%s): %s", self.path, e)
+                self.truncated, self.stopped = True, "write_failed"
+                self._close_file()
 
     def output(self, text: str) -> None:
         self._event("o", text)
@@ -305,12 +314,16 @@ class TerminalRecorder:
 
     def close(self) -> None:
         with self._lock:
-            if self._f is not None:
-                try:
-                    self._f.close()
-                except OSError:
-                    pass
-                self._f = None
+            self._close_file()
+
+    def _close_file(self) -> None:
+        """ファイルを閉じる（_lock を持って呼ぶ）"""
+        if self._f is not None:
+            try:
+                self._f.close()
+            except OSError:
+                pass
+            self._f = None
 
     def write_text(self) -> bool:
         """記録を読めるテキストに直して、並べて保存する（close のあとに呼ぶ。失敗しても記録そのものには影響させない）"""

@@ -71,3 +71,17 @@ export function closeMessage(code: number, reason: string): string {
   if (code === 1006) return "サーバーとの通信が切れました。ネットワークを確認して、再接続してください";
   return "接続が切断されました";
 }
+
+/** 途中までの記録の、止まった理由の文（監査ログの API の recording_stopped。分からない・以前の記録は理由を書かない） */
+export function recordingStoppedText(reason: string | null | undefined): string {
+  if (reason === "limit") return "上限に達したため途中までの記録です";
+  if (reason === "write_failed") return "サーバーで記録を書き込めなかったため途中までの記録です（容量不足など）";
+  return "途中までの記録です";
+}
+
+/** 一覧の「記録」の列に添える短い形 */
+export function recordingStoppedShort(reason: string | null | undefined): string {
+  if (reason === "limit") return "上限";
+  if (reason === "write_failed") return "書き込み失敗";
+  return "途中まで";
+}

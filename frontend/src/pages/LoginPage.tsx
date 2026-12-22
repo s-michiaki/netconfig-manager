@@ -1,6 +1,7 @@
 import { FormEvent, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { errorMessage, IDLE_REASON, login, verifyMfa } from "../api/client";
+import { codeInputHandlers } from "../otpCode";
 
 /** ログイン。2 段階認証を設定している人は、パスワードのあとに認証アプリのコード（または予備コード）を入力する */
 export default function LoginPage() {
@@ -67,7 +68,7 @@ export default function LoginPage() {
             <p className="login-note">2 段階認証: 認証アプリに表示されている 6 桁のコードを入力してください。</p>
             <div className="form-group">
               <label className="form-label" htmlFor="mfa-code">確認コード</label>
-              <input id="mfa-code" className="mono login-code" value={code} onChange={(e) => setCode(e.target.value)}
+              <input id="mfa-code" className="mono login-code" value={code} {...codeInputHandlers(setCode)}
                      inputMode="numeric" autoComplete="one-time-code" autoFocus maxLength={20} placeholder="123456" />
               <p className="login-hint">認証アプリが使えないときは、設定したときに控えた予備コード（xxxx-xxxx）を入力します。</p>
             </div>

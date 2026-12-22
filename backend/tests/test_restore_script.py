@@ -60,9 +60,20 @@ case "$1" in
       pg_isready) exit 0 ;;
       pg_restore)
         data=$(cat)
+        # ダンプの版の取り出し。FAKE_DUMP_REV が無ければ、版を取り出せないダンプ
+        if [[ " $* " == *" -t alembic_version "* ]]; then
+          [ -z "${FAKE_DUMP_REV:-}" ] || printf 'COPY public.alembic_version (version_num) FROM stdin;\n%s\n\\.\n' "$FAKE_DUMP_REV"
+          exit 0
+        fi
         if [[ " $* " == *" -l "* ]]; then [[ "$data" == PGDMP* ]] || exit 1; exit 0; fi
         printf 'pg_restore-stdin %s\n' "$data" >> "$FAKE_LOG"
         [ -z "${FAKE_PGRESTORE_FAIL:-}" ] || exit 1 ;;
+      sh)
+        # backend のコンテナの中の版。FAKE_IMAGE_REVS が無ければ見られない
+        if [[ "$*" == *migrations/versions* ]]; then
+          [ -n "${FAKE_IMAGE_REVS:-}" ] || exit 1
+          for r in $FAKE_IMAGE_REVS; do echo "revision = \"$r\""; done
+        fi ;;
       psql) data=$(cat 2>/dev/null || true); printf 'psql-stdin %s\n' "$data" >> "$FAKE_LOG" ;;
     esac ;;
 esac
@@ -91,6 +102,12 @@ for a in "$@"; do
   prev="$a"
 done
 exec "$real" "$@"
+"""
+# 偽の curl（起動の確認）: FAKE_CURL_FAIL を設定すると応答しない
+CURL = r"""#!/bin/bash
+printf 'curl %s\n' "$*" >> "$FAKE_LOG"
+[ -z "${FAKE_CURL_FAIL:-}" ] || exit 22
+echo '{"status":"ok"}'
 """
 # 偽の podman-compose: 受け取ったプロキシの環境変数と引数を記録し、秘密の値を含む行を出す（伏せ字の確認）
 COMPOSE = r"""#!/bin/bash
@@ -132,6 +149,8 @@ class Env:
         stub(rdir / "sudo", SUDO)
         stub(rdir / "podman-compose", COMPOSE)
         stub(rdir / "chown", CHOWN)
+        stub(rdir / "curl", CURL)
+        stub(rdir / "sleep", "#!/bin/bash\nexit 0\n")
         stub(rdir / "find", GUARD)
         stub(rdir / "tar", GUARD)
         self.rbin = rdir
@@ -1091,3 +1110,73 @@ def test_outbound_ca_after_pkcs12_is_restored(ev):
     assert r.returncode == 0, r.stdout + r.stderr
     assert sorted(p.name for p in (ev.install / "certs-outbound").iterdir()) == ["single.pem", "zz-last.pem"]
     assert "p12.crt は証明書として読めない" in r.stdout
+
+
+# ------------------------------------------------------------------ 起動の確認と、ダンプの版の確認
+def _add_versions(ev):
+    d = ev.install / "backend" / "migrations" / "versions"
+    d.mkdir(parents=True)
+    (d / "0001_initial.py").write_text('revision = "0001_initial"\ndown_revision = None\n')
+    (d / "0002_users.py").write_text('revision: str = "0002_users"\ndown_revision = "0001_initial"\n')
+
+
+def test_newer_dump_stops_before_any_change(ev):
+    f = ev.backup()
+    _add_versions(ev)
+    r = ev.restore(f, FAKE_DUMP_REV="0099_future")
+    assert r.returncode == 1 and "0099_future" in r.stdout and "setup.sh で更新" in r.stdout
+    assert not ev.changed_anything() and not [c for c in ev.calls() if c.startswith("podman-compose")]
+
+
+@pytest.mark.parametrize("rev", ["0001_initial", "0002_users"])
+def test_known_dump_revision_is_restored(ev, rev):
+    f = ev.backup()
+    _add_versions(ev)
+    r = ev.restore(f, FAKE_DUMP_REV=rev)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "比べられませんでした" not in r.stdout and "復元が完了しました" in r.stdout
+
+
+def test_dump_without_revision_warns_and_continues(ev):
+    f = ev.backup()
+    _add_versions(ev)
+    r = ev.restore(f)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "比べられませんでした" in r.stdout
+
+
+def test_app_not_responding_after_restore_is_an_error(ev):
+    f = ev.backup()
+    r = ev.restore(f, FAKE_CURL_FAIL="1", RESTORE_HEALTH_TIMEOUT="1")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "起動を確認できませんでした" in r.stdout and "logs --tail 50 backend" in r.stdout
+    assert "応答がありません" in r.stdout and "復元が完了しました" not in r.stdout
+    assert "マイグレーション中の可能性" in r.stdout and "最長 5 分" in r.stdout
+    assert [c for c in ev.calls() if c.startswith("curl")]
+
+
+@pytest.mark.parametrize("line", ["HTTP_PORT='8080'", 'HTTP_PORT="8080"'])
+def test_health_check_port_without_quotes(ev, line):
+    ev.env_file.write_text(ENV_A.replace("HTTP_PORT=80", line))
+    f = ev.backup()
+    r = ev.restore(f)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert any("http://localhost:8080/api/health" in c for c in ev.calls())
+
+
+def test_health_check_is_skipped_for_non_numeric_port(ev):
+    ev.env_file.write_text(ENV_A.replace("HTTP_PORT=80", "HTTP_PORT=abc"))
+    f = ev.backup()
+    r = ev.restore(f)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "HTTP_PORT が数字ではない" in r.stdout and not [c for c in ev.calls() if c.startswith("curl")]
+
+
+def test_dump_newer_than_running_image_stops(ev):
+    """コードは新しくても、動いている backend のイメージに版が無ければ止める"""
+    f = ev.backup()
+    _add_versions(ev)
+    r = ev.restore(f, FAKE_DUMP_REV="0002_users", FAKE_IMAGE_REVS="0001_initial")
+    assert r.returncode == 1 and "イメージが古い" in r.stdout and not ev.changed_anything()
+    r = ev.restore(f, FAKE_DUMP_REV="0002_users", FAKE_IMAGE_REVS="0001_initial 0002_users")
+    assert r.returncode == 0, r.stdout + r.stderr

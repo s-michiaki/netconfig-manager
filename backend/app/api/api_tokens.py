@@ -114,6 +114,8 @@ async def create_token(
     if not settings.API_TOKENS_ENABLED:
         raise HTTPException(status_code=409, detail="API トークンは使えない設定です（API_TOKENS_ENABLED）")
     ip = client_ip(request)
+    checked = (user.hashed_password, user.token_version or 0)
+    checked_role = user.role
     # パスワードの確認は、ログインと同じ回数の制限の中で行う（漏れたログインのトークンから総当たりさせない）。
     # ほかの本人の確認と同じく、ロックの開始は監査ログに残す（auth.begin_step_up）
     await begin_step_up(db, user, ip, "API トークンの発行")
@@ -122,6 +124,29 @@ async def create_token(
                                       detail={"name": payload.name, "reason": "パスワード誤り"}))
         raise HTTPException(status_code=422, detail="パスワードが正しくありません")
     await login_limit.step_up_success(user.username, ip)
+    # パスワードの照合の間に、強制ログアウト・無効化・リセットなど（API トークンも失効させる操作）が済んでいたら発行しない。
+    # 利用者の行をロックして読み直す: それらの操作は先に利用者の行を書き換えてからトークンを失効させるので、先に済んだものは
+    # ここで見つかり、後から来たものは commit を待ってから、ここで発行したトークンも失効させる（SQLite ではロックは付かない）。
+    # 上限の数え直しも、同時の発行で超えないようにこのロックの中で行う
+    u = User.__table__
+    now_user = (await db.execute(
+        select(u.c.hashed_password, u.c.token_version, u.c.is_active, u.c.role).where(u.c.id == user.id).with_for_update()
+    )).one_or_none()
+
+    async def refuse(reason: str) -> None:
+        log = make_log("api_token.create", user=user, ip=ip, success=False, detail={"name": payload.name, "reason": reason})
+        await db.rollback()  # 行のロックを放す
+        await record_now(db, log)
+
+    if (now_user is None or not now_user.is_active
+            or (now_user.hashed_password, now_user.token_version or 0) != checked):
+        await refuse("処理中にログインが無効になった")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"},
+                            detail="処理中にログインが無効になったため、発行しませんでした。ログインし直してください")
+    if now_user.role != checked_role:  # ロールの変更も API トークンを失効させる（ログインは有効なまま）
+        await refuse("処理中にロールが変わった")
+        raise HTTPException(status_code=409,
+                            detail="処理中にロールが変わったため、発行しませんでした。もう一度やり直してください")
     now = utcnow()
     if await api_tokens.count_active(db, user.id, now) >= api_tokens.MAX_TOKENS_PER_USER:
         raise HTTPException(

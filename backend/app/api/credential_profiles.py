@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import DBAPIError, IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -48,7 +48,33 @@ router = APIRouter()
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 Username = Annotated[str, StringConstraints(min_length=1, max_length=128)]
-Secret = Annotated[str, StringConstraints(max_length=100)]  # 暗号化後に VARCHAR(256) に収まる長さ
+
+
+def max_encrypted_bytes(column) -> int:
+    """暗号化して保存する列（EncryptedString）に収まる、暗号化前の長さの上限（UTF-8 のバイト数）
+
+    保存する値は "enc:" ＋ Fernet のトークン。トークンは、固定の 57 バイト（版 1・時刻 8・IV 16・HMAC 32）と、
+    16 バイト単位に切り上げた暗号文（必ず 1 バイト以上の詰め物が付く）を base64 にしたもの（core/crypto.py）。
+    例: VARCHAR(256) は 127 バイト、VARCHAR(1024) は 703 バイト
+    """
+    raw = (column.type.impl.length - len("enc:")) // 4 * 3
+    return (raw - 57) // 16 * 16 - 1
+
+
+def fits_encrypted(*columns) -> AfterValidator:
+    """暗号化後に列へ入る長さかの検証（文字数ではなくバイト数で見る。日本語は 1 文字 3 バイト）。踏み台・機器・メールでも使う"""
+    limit = min(max_encrypted_bytes(c) for c in columns)
+
+    def check(v: str) -> str:
+        if len(v.encode()) > limit:
+            raise ValueError(f"長すぎます（UTF-8 で {limit} バイト以内。日本語は 1 文字 3 バイト）")
+        return v
+    return AfterValidator(check)
+
+
+_c = CredentialProfile.__table__.c
+Secret = Annotated[str, StringConstraints(max_length=100),
+                   fits_encrypted(_c.password, _c.key_passphrase, _c.enable_secret)]
 PrivateKey = Annotated[str, StringConstraints(max_length=MAX_PRIVATE_KEY_LENGTH)]
 SECRET_FIELDS = {"password", "private_key", "key_passphrase", "enable_secret"}
 

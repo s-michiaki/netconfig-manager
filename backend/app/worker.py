@@ -32,6 +32,7 @@ import asyncio
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from zoneinfo import ZoneInfo
@@ -258,6 +259,10 @@ celery_app.conf.update(
 
 # このウィンドウ内に直近のcron発火時刻があれば実行する（beat の60秒間隔の揺らぎを吸収）
 SCHEDULE_WINDOW = timedelta(seconds=90)
+# worker が収集で埋まって判定が遅れたとき・止まっていたときに、さかのぼって実行する上限（これより前の予定は記録だけ残す）
+SCHEDULE_CATCHUP = timedelta(hours=1)
+# スケジュールごとの「最後に判定した時刻」（Redis のハッシュ。スケジュール ID → UNIX 時刻）
+SCHEDULE_CHECKED_KEY = "netconfig:schedule-checked"
 VULN_FETCH_LOCK_TIMEOUT = 1800  # 脆弱性の取得の最大（vuln_service.MAX_FETCH_SECONDS = 約 16 分）より長くする（テストで確認）
 # 同じ機器へ SSH で入る処理（コンフィグ収集・コマンド実行・FW ヒット数の取得）は1つずつにする。
 # FortiGate は接続のたびに console の output を変えて終了時に戻すため、重なると片方の出力がページングで止まる。
@@ -2041,11 +2046,98 @@ async def _active_schedules() -> list[tuple[str, str, str, str, str]]:
         return [(s.id, s.cron_expression, s.target, s.name, s.kind or "collect") for s in result.scalars().all()]
 
 
-def is_due(cron_expression: str, now: datetime) -> datetime | None:
-    """now の直前の発火時刻が SCHEDULE_WINDOW 内なら、その発火時刻を返す"""
-    # croniter は「開始時刻より前」の発火時刻を返すため、1秒進めて丁度の時刻も拾う
-    prev = croniter(cron_expression, now + timedelta(seconds=1)).get_prev(datetime)
-    return prev if now - prev < SCHEDULE_WINDOW else None
+def _last_fire(cron_expression: str, at: datetime) -> datetime:
+    """at 以前（at を含む）の最後の発火時刻
+
+    croniter には壁時計の時刻だけを渡し、実際の時刻（UTC）には自分で直す（croniter は、夏時間の終了日に 2 回ある時刻の
+    2 回目を返さず、開始日の存在しない時刻は、まだ来ていない時刻を返すことがあるため）。
+    2 回ある時刻は 2 回とも発火とし、存在しない時刻（2:30 など）は切り替えのぶん後ろ（3:30）で 1 回とする
+    """
+    tz = at.tzinfo
+    at_utc = at.astimezone(UTC)
+    offsets = {at.utcoffset(), (at_utc - timedelta(hours=3)).astimezone(tz).utcoffset()}  # 切り替えの直後は前の時差も見る
+    found = []
+    for offset in offsets:
+        # croniter は「開始時刻より前」の発火時刻を返すため、1秒進めて丁度の時刻も拾う
+        it = croniter(cron_expression, at_utc.replace(tzinfo=None) + offset + timedelta(seconds=1))
+        while True:
+            wall = it.get_prev(datetime)
+            first, second = (wall.replace(tzinfo=tz, fold=n).astimezone(UTC) for n in (0, 1))
+            exists = first.astimezone(tz).replace(tzinfo=None, fold=0) == wall
+            hits = [t for t in ((first, second) if exists else (first,)) if t <= at_utc]
+            if hits:
+                found.append(max(hits))
+                break
+    return max(found).astimezone(tz)
+
+
+def is_due(cron_expression: str, now: datetime, checked: datetime | None = None) -> datetime | None:
+    """実行する発火時刻を返す（無ければ None）。何回分あっても、最後の 1 回だけ
+
+    checked（最後に判定した時刻）から now までの発火を拾う。さかのぼるのは SCHEDULE_CATCHUP まで。
+    checked が無いとき・SCHEDULE_WINDOW より新しいときは、SCHEDULE_WINDOW の中だけを見る（重なりは発火時刻の印で防ぐ）
+    """
+    now_utc = now.astimezone(UTC)  # 引き算・比較は UTC で行う（壁時計では夏時間の切り替えでずれる）
+    since = now_utc - SCHEDULE_WINDOW
+    if checked is not None:
+        since = max(min(since, checked.astimezone(UTC)), now_utc - SCHEDULE_CATCHUP)
+    prev = _last_fire(cron_expression, now)
+    return prev if prev.astimezone(UTC) > since else None
+
+
+def missed_fires(cron_expression: str, now: datetime, checked: datetime | None) -> tuple[datetime, datetime] | None:
+    """SCHEDULE_CATCHUP より前で実行できなかった予定の（最初, 最後）。無ければ None"""
+    if checked is None:
+        return None
+    limit = (now.astimezone(UTC) - SCHEDULE_CATCHUP).astimezone(now.tzinfo)
+    if checked.timestamp() >= limit.timestamp():
+        return None
+    last = _last_fire(cron_expression, limit)
+    if last.timestamp() <= checked.timestamp():
+        return None
+    first = croniter(cron_expression, checked.astimezone(now.tzinfo).replace(tzinfo=None)).get_next(datetime)
+    return min(first.replace(tzinfo=now.tzinfo), last, key=datetime.timestamp), last
+
+
+def _schedule_checked(r, active_ids: set[str], tz) -> dict[str, datetime]:
+    """スケジュールごとの、最後に判定した時刻。いま有効でないものの記録は消す
+    （止めていた間の予定を、有効に戻したときにさかのぼって実行しない）"""
+    out: dict[str, datetime] = {}
+    stale = []
+    for k, v in r.hgetall(SCHEDULE_CHECKED_KEY).items():
+        sid = k.decode() if isinstance(k, bytes) else k
+        try:
+            if sid in active_ids:
+                out[sid] = datetime.fromtimestamp(float(v), tz)
+                continue
+        except (ValueError, OverflowError, OSError):
+            pass  # 読めない値は、記録が無いときと同じ扱い
+        stale.append(sid)
+    if stale:
+        r.hdel(SCHEDULE_CHECKED_KEY, *stale)
+    return out
+
+
+def _record_missed(schedule_id: str, name: str, cron_expression: str, target: str, compliance: bool,
+                   missed: tuple[datetime, datetime]) -> None:
+    """さかのぼれる上限を超えて実行できなかった予定を、アクティビティに 1 件残す"""
+    first, last = missed
+    # 溜まっていた判定が同時に動いても 1 件にする
+    key = f"netconfig:schedule-missed:{schedule_id}:{int(last.timestamp())}"
+    if not _redis().set(key, "1", nx=True, ex=int(SCHEDULE_CATCHUP.total_seconds()) * 2):
+        return
+    when = f"{first:%Y/%m/%d %H:%M}" + (f" 〜 {last:%Y/%m/%d %H:%M}" if last != first else "")
+    what = "コンプライアンスチェック" if compliance else "収集"
+    try:
+        _run_async(_record(
+            "schedule.missed", f"スケジュール「{name}」: {when} の予定の{what}を実行できませんでした（システムが止まっていたか、"
+            "worker がほかの処理で埋まっていました）",
+            detail={"cron": cron_expression, "target": target, "schedule_kind": "compliance" if compliance else "collect",
+                    "first": first.isoformat(), "last": last.isoformat()}, actor=f"スケジュール「{name}」"))
+    except Exception:
+        _redis().delete(key)  # 次の判定で記録し直す
+        raise
+    logger.warning("実行できなかったスケジュールの予定があります: schedule=%s %s", schedule_id, when)
 
 
 @celery_app.task
@@ -2062,85 +2154,126 @@ def dispatch_due_schedules():
     return dispatch_schedules_at(datetime.now(ZoneInfo(settings.TIMEZONE)))
 
 
+def _prepare_dispatch(schedule_id: str, cron_expression: str, target: str, name: str, kind: str, now: datetime,
+                      fire_at: datetime) -> Callable[[], object] | None:
+    """対象を確かめて開始の記録を残し、収集・検査を投入する関数を返す。実行しないとき（対象が無いなど）は None"""
+    actor = f"スケジュール「{name}」"
+    ref = str(uuid.uuid4())
+    compliance = kind == "compliance"
+    what = "コンプライアンスチェック" if compliance else "収集"
+    tag_ids: list[str] = []
+    where = ""
+    if target == "all":
+        device_name, msg = None, f"全機器の{what}を開始しました"
+    elif target == "tags":
+        # 実行の時点で、そのタグがどれか 1 つでも付いている有効な機器（あとで付けた機器も入り、外した機器は外れる）
+        tags = _run_async(_schedule_tags(schedule_id))
+        tag_ids, tag_names = [i for i, _ in tags], [n for _, n in tags]
+        if not tags:
+            _run_async(_record("schedule.invalid", f"スケジュール「{name}」の対象のタグがありません",
+                               detail={"target": target}, actor=actor))
+            return None
+        where = f"タグ「{'・'.join(tag_names)}」の"
+        device_name, msg = None, f"{where}有効な機器の{what}を開始しました"
+    elif target.startswith("group:"):
+        gname = _run_async(_group_name(target.split(":", 1)[1]))
+        if gname is None:
+            _run_async(_record("schedule.invalid", f"スケジュール「{name}」の対象グループが削除されています",
+                               detail={"target": target}, actor=actor))
+            return None
+        device_name, msg = None, f"グループ「{gname}」の{what}を開始しました"
+    else:
+        device_name, active = _run_async(_device_state(target))
+        if device_name is None:
+            _run_async(_record("schedule.invalid", f"スケジュール「{name}」の対象機器が削除されています",
+                               detail={"target": target}, actor=actor))
+            return None
+        if not active and not compliance:
+            # 一括・グループの収集と同じく、無効な機器は収集しない（スケジュールは残す。飛ばしたことを記録する）
+            _run_async(_record("collect.skipped", f"スケジュール「{name}」: 機器が無効のため、収集しませんでした",
+                               device_id=target, device_name=device_name,
+                               detail={"cron": cron_expression, "target": target, "reason": "inactive"},
+                               actor=actor, ref=ref))
+            return None
+        msg = f"{what}を開始しました"
+    # 開始の記録を先に残す（タスクの記録と同じ ref でまとまる）
+    many = target in ("all", "tags") or target.startswith("group:")
+    detail = {"cron": cron_expression, "target": target, "schedule_kind": kind}
+    if target == "tags":
+        detail["tags"] = tag_names
+    if now.astimezone(UTC) - fire_at.astimezone(UTC) >= SCHEDULE_WINDOW:
+        msg += f"（{fire_at:%H:%M} の予定を遅れて実行）"
+        detail["scheduled_at"] = fire_at.isoformat()
+    _run_async(_record("schedule.run", f"スケジュール「{name}」: {msg}",
+                       device_id=None if many else target,
+                       device_name=device_name,
+                       detail=detail, actor=actor, ref=ref))
+    if compliance and target == "tags":
+        return lambda: run_compliance_checks.delay(actor, ref, target, tag_ids, f"{where} ")
+    if compliance:
+        return lambda: run_compliance_checks.delay(actor, ref, target)
+    if target == "tags":
+        # 機器の展開と投入は別のタスクで（毎分の振り分けを止めない。全機器・グループと同じ）
+        return lambda: collect_all_devices.delay("schedule", actor, ref, None, tag_ids)
+    if target == "all":
+        return lambda: collect_all_devices.delay("schedule", actor, ref)
+    if target.startswith("group:"):
+        return lambda: collect_all_devices.delay("schedule", actor, ref, target.split(":", 1)[1])
+    return lambda: enqueue_collect(target, "schedule", actor, ref)
+
+
+def _dispatch_schedule(row: tuple[str, str, str, str, str], now: datetime, checked: datetime | None) -> bool:
+    """1 つのスケジュールを判定し、予定の時刻を迎えていれば投入する。投入したら True"""
+    schedule_id, cron_expression, target, name, kind = row
+    r = _redis()
+    try:
+        fire_at = is_due(cron_expression, now, checked)
+        missed = missed_fires(cron_expression, now, checked)
+    except (ValueError, KeyError):
+        logger.error("不正なCron式のためスキップ: schedule=%s expr=%r", schedule_id, cron_expression)
+        # 毎分呼ばれるため、記録は1時間に1回まで
+        if r.set(f"netconfig:schedule-invalid:{schedule_id}", "1", nx=True, ex=3600):
+            _run_async(_record("schedule.invalid", f"スケジュール「{name}」の Cron 式が不正なため実行できません",
+                               detail={"cron": cron_expression}, actor=f"スケジュール「{name}」"))
+        return False
+    if missed:
+        _record_missed(schedule_id, name, cron_expression, target, kind == "compliance", missed)
+        # 記録した分は、このあと失敗してやり直すときに重ねて記録しない
+        checked = max(checked, now.astimezone(UTC) - SCHEDULE_CATCHUP, key=datetime.timestamp)
+    r.hset(SCHEDULE_CHECKED_KEY, schedule_id, now.timestamp())
+    if fire_at is None:
+        return False
+    # 同じ発火時刻で二重に投入しないよう Redis で冪等にする（印は、さかのぼって拾う範囲より長く残す。
+    # fire_at は UTC の時刻にして使うので、夏時間の終了日に 2 回ある時刻も別の印になる）
+    key = f"netconfig:schedule-fired:{schedule_id}:{int(fire_at.timestamp())}"
+    if not r.set(key, "1", nx=True, ex=int((SCHEDULE_CATCHUP + SCHEDULE_WINDOW).total_seconds()) * 2):
+        return False
+    try:
+        submit = _prepare_dispatch(schedule_id, cron_expression, target, name, kind, now, fire_at)
+    except Exception:
+        # まだ投入していない（DB の一時的な失敗など）。次の判定でやり直せるよう、印と判定の時刻を戻す
+        r.delete(key)
+        r.hset(SCHEDULE_CHECKED_KEY, schedule_id, (checked or now - SCHEDULE_WINDOW).timestamp())
+        raise
+    if submit is None:
+        return False
+    submit()  # ここから先の失敗では戻さない（投入できていたときに二重にしない）
+    logger.info("スケジュール実行: %s (kind=%s target=%s)", schedule_id, kind, target)
+    return True
+
+
 def dispatch_schedules_at(now: datetime) -> dict:
     dispatched = []
-    for schedule_id, cron_expression, target, name, kind in _run_async(_active_schedules()):
+    error: Exception | None = None
+    schedules = _run_async(_active_schedules())
+    checked = _schedule_checked(_redis(), {s[0] for s in schedules}, now.tzinfo)
+    for row in schedules:
         try:
-            fire_at = is_due(cron_expression, now)
-        except (ValueError, KeyError):
-            logger.error("不正なCron式のためスキップ: schedule=%s expr=%r", schedule_id, cron_expression)
-            # 毎分呼ばれるため、記録は1時間に1回まで
-            if _redis().set(f"netconfig:schedule-invalid:{schedule_id}", "1", nx=True, ex=3600):
-                _run_async(_record("schedule.invalid", f"スケジュール「{name}」の Cron 式が不正なため実行できません",
-                                   detail={"cron": cron_expression}, actor=f"スケジュール「{name}」"))
-            continue
-        if fire_at is None:
-            continue
-        # 同じ発火時刻で二重に投入しないよう Redis で冪等にする
-        key = f"netconfig:schedule-fired:{schedule_id}:{int(fire_at.timestamp())}"
-        if not _redis().set(key, "1", nx=True, ex=int(SCHEDULE_WINDOW.total_seconds()) * 2):
-            continue
-        actor = f"スケジュール「{name}」"
-        ref = str(uuid.uuid4())
-        compliance = kind == "compliance"
-        what = "コンプライアンスチェック" if compliance else "収集"
-        tag_ids: list[str] = []
-        where = ""
-        if target == "all":
-            device_name, msg = None, f"全機器の{what}を開始しました"
-        elif target == "tags":
-            # 実行の時点で、そのタグがどれか 1 つでも付いている有効な機器（あとで付けた機器も入り、外した機器は外れる）
-            tags = _run_async(_schedule_tags(schedule_id))
-            tag_ids, tag_names = [i for i, _ in tags], [n for _, n in tags]
-            if not tags:
-                _run_async(_record("schedule.invalid", f"スケジュール「{name}」の対象のタグがありません",
-                                   detail={"target": target}, actor=actor))
-                continue
-            where = f"タグ「{'・'.join(tag_names)}」の"
-            device_name, msg = None, f"{where}有効な機器の{what}を開始しました"
-        elif target.startswith("group:"):
-            gname = _run_async(_group_name(target.split(":", 1)[1]))
-            if gname is None:
-                _run_async(_record("schedule.invalid", f"スケジュール「{name}」の対象グループが削除されています",
-                                   detail={"target": target}, actor=actor))
-                continue
-            device_name, msg = None, f"グループ「{gname}」の{what}を開始しました"
-        else:
-            device_name, active = _run_async(_device_state(target))
-            if device_name is None:
-                _run_async(_record("schedule.invalid", f"スケジュール「{name}」の対象機器が削除されています",
-                                   detail={"target": target}, actor=actor))
-                continue
-            if not active and not compliance:
-                # 一括・グループの収集と同じく、無効な機器は収集しない（スケジュールは残す。飛ばしたことを記録する）
-                _run_async(_record("collect.skipped", f"スケジュール「{name}」: 機器が無効のため、収集しませんでした",
-                                   device_id=target, device_name=device_name,
-                                   detail={"cron": cron_expression, "target": target, "reason": "inactive"},
-                                   actor=actor, ref=ref))
-                continue
-            msg = f"{what}を開始しました"
-        # 開始の記録を先に残す（タスクの記録と同じ ref でまとまる）
-        many = target in ("all", "tags") or target.startswith("group:")
-        detail = {"cron": cron_expression, "target": target, "schedule_kind": kind}
-        if target == "tags":
-            detail["tags"] = tag_names
-        _run_async(_record("schedule.run", f"スケジュール「{name}」: {msg}",
-                           device_id=None if many else target,
-                           device_name=device_name,
-                           detail=detail, actor=actor, ref=ref))
-        if compliance and target == "tags":
-            run_compliance_checks.delay(actor, ref, target, tag_ids, f"{where} ")
-        elif compliance:
-            run_compliance_checks.delay(actor, ref, target)
-        elif target == "tags":
-            # 機器の展開と投入は別のタスクで（毎分の振り分けを止めない。全機器・グループと同じ）
-            collect_all_devices.delay("schedule", actor, ref, None, tag_ids)
-        elif target == "all":
-            collect_all_devices.delay("schedule", actor, ref)
-        elif target.startswith("group:"):
-            collect_all_devices.delay("schedule", actor, ref, target.split(":", 1)[1])
-        else:
-            enqueue_collect(target, "schedule", actor, ref)
-        dispatched.append(schedule_id)
-        logger.info("スケジュール実行: %s (kind=%s target=%s)", schedule_id, kind, target)
+            if _dispatch_schedule(row, now, checked.get(row[0])):
+                dispatched.append(row[0])
+        except Exception as e:  # noqa: BLE001 - 1 つの失敗で、残りのスケジュールの判定を止めない
+            logger.exception("スケジュールの判定・投入に失敗しました: schedule=%s", row[0])
+            error = error or e
+    if error is not None:
+        raise error  # タスクは今までどおり失敗にする
     return {"dispatched": dispatched}

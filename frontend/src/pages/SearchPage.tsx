@@ -33,6 +33,10 @@ interface SearchRequest {
   scope: Scope; since: string | null; until: string | null;
 }
 
+// 過去の世代も含める検索は、サーバーが 30 秒で打ち切って部分的な結果を返すので、画面はそれより長く待つ
+const HISTORY_TIMEOUT_MS = 60_000;
+const timeoutFor = (scope: Scope) => (scope === "history" ? HISTORY_TIMEOUT_MS : undefined);
+
 const fmt = (iso: string) => new Date(iso).toLocaleString("ja-JP", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 
 /** 過去の世代も含める検索の1行: いまもあるか、最初・最後に見つかった世代（世代管理へのリンク） */
@@ -105,7 +109,8 @@ export default function SearchPage() {
       scope, since: scope === "history" ? since || null : null, until: scope === "history" ? until || null : null,
     };
     try {
-      const r = await api.post<Result>("/configs/search", req);
+      const timeout = timeoutFor(req.scope);
+      const r = await api.post<Result>("/configs/search", req, timeout ? { timeout } : undefined);
       setResult(r.data);
       setLastRequest(req);
     } catch (err) {
@@ -123,7 +128,7 @@ export default function SearchPage() {
     setError("");
     setCsvNote("");
     try {
-      const h = await downloadFilePost("/configs/search/export", lastRequest, "config_search.csv");
+      const h = await downloadFilePost("/configs/search/export", lastRequest, "config_search.csv", timeoutFor(lastRequest.scope));
       const rows = Number(h["x-search-rows"] ?? 0);
       const total = Number(h["x-search-total-lines"] ?? 0);
       const timedOut = Number(h["x-search-timed-out"] ?? 0);

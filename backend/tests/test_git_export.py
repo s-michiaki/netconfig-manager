@@ -220,6 +220,11 @@ def test_helpers(tmp_path):
     ("https://git.example.test/a@b.git", "https://git.example.test/a@b.git"),  # 認証情報なし: パスの @ でホストを消さない
     ("https://[::1]:443/x@y", "https://[::1]:443/x@y"),
     ("git@git.example.test:team/r.git", "git@git.example.test:team/r.git"),
+    ("ssh://git:pa55@git.example.test/r.git", "ssh://***@git.example.test/r.git"),
+    ("SSH://git:p@5/w@git.example.test:22/r.git", "SSH://***@git.example.test:22/r.git"),
+    ("ssh://git@git.example.test:22/r@x.git", "ssh://git@git.example.test:22/r@x.git"),
+    ("ssh://git.example.test:22/r@x.git", "ssh://git.example.test:22/r@x.git"),
+    ("ssh://[::1]/r@x.git", "ssh://[::1]/r@x.git"),
 ])
 def test_mask_setting_url(url, shown):
     """設定の URL の表示（画面・システム状態）は、認証情報があれば最後の @ で分けて組み立て直す"""
@@ -589,3 +594,216 @@ def test_git_destination_prompt_is_still_answered(outbound_settings, monkeypatch
     leaked = base64.b64encode(f"oauth2:{token}".encode()).decode()
     assert not any(token in c or leaked in c for c in px.connects)  # プロキシへの CONNECT にはトークンを載せない
     assert token not in msg and _no_secret(msg)
+
+
+# ---------------------------------------------------------------- push 先の変更・途中の失敗・長い名前
+
+
+def _sync(env):
+    return git_export.sync(env["r"], worker._run_async(worker._export_devices()))
+
+
+def test_changed_destination_is_pushed(env, monkeypatch, tmp_path):
+    """コンフィグが変わっていなくても、URL・ブランチを変えたら新しい保存先へ push する"""
+    cs.save_config(env["devs"][0]["id"], "hostname a\n", "manual")
+    assert _sync(env)["ok"] and _sync(env).get("skipped")
+    second = tmp_path / "second.git"
+    git.Repo.init(second, bare=True)
+    # 新しい保存先への push に失敗しても、前の保存先へ送ったことを「送信済み」とみなさない
+    monkeypatch.setattr(settings, "GIT_EXPORT_URL", str(tmp_path / "missing.git"))
+    assert _sync(env)["ok"] is False and _sync(env)["ok"] is False
+    monkeypatch.setattr(settings, "GIT_EXPORT_URL", str(second))
+    res = _sync(env)
+    assert res["ok"] and not res.get("skipped") and "README.md" in remote_files(second)
+    assert _sync(env).get("skipped")
+    monkeypatch.setattr(settings, "GIT_EXPORT_BRANCH", "backup")
+    assert not _sync(env).get("skipped") and "backup" in [h.name for h in git.Repo(second).heads]
+    assert _sync(env).get("skipped")
+
+
+def test_destination_is_compared_without_credentials(env, monkeypatch):
+    """認証情報だけの変更では push し直さない。記録にも認証情報を残さない。以前の版の記録では 1 回だけ push する"""
+    cs.save_config(env["devs"][0]["id"], "hostname a\n", "manual")
+    calls = []
+    monkeypatch.setattr(git_export, "push", lambda repo: calls.append(1) or repo.head.commit.hexsha)
+    monkeypatch.setattr(settings, "GIT_EXPORT_URL", "https://user1:first-pw@git.example.test/a.git")
+    _sync(env)
+    for url in ("https://user2:sec@nd/pw@git.example.test/a.git", "https://git.example.test/a.git"):
+        monkeypatch.setattr(settings, "GIT_EXPORT_URL", url)
+        assert _sync(env).get("skipped"), url
+        raw = env["r"].get(git_export.STATE_KEY).decode()
+        assert not any(s in raw for s in ("first-pw", "nd/pw", "user1", "user2")), raw
+    assert len(calls) == 1
+    old = {k: v for k, v in git_export.load_state(env["r"]).items() if not k.startswith("pushed_")}
+    env["r"].set(git_export.STATE_KEY, json.dumps(old))
+    assert not _sync(env).get("skipped") and _sync(env).get("skipped") and len(calls) == 2
+
+
+def test_export_recovers_after_a_failed_write(env, tmp_path):
+    """書き出しが途中で失敗しても、次の同期で新しい内容を送る"""
+    a, b, t = env["devs"][0], env["devs"][1], env["t"]
+    cs.save_config(a["id"], "hostname old\n", "manual")
+    cs.save_config(b["id"], "hostname b\n", "manual")
+    assert _sync(env)["ok"]
+    cs.save_config(a["id"], "hostname NEW\n", "manual")
+    lock = tmp_path / "export" / ".git" / "index.lock"
+    lock.touch()
+    assert _sync(env)["ok"] is False and lock.exists()  # 新しいロックは、使っている最中かもしれないので消さない
+    lock.unlink()
+    res = _sync(env)
+    assert res["ok"] and res["devices"] == [a["name"]]
+    assert remote_files(env["remote"])[f"本社_{t}/gx-a-{t}.txt"] == "hostname NEW\n"
+    # 失敗のあとにその機器が削除されても、ファイルを消して続けられる
+    cs.save_config(a["id"], "hostname NEWER\n", "manual")
+    lock.touch()
+    assert _sync(env)["ok"] is False
+    lock.unlink()
+    env["c"].delete(f"/api/devices/{a['id']}", headers=env["admin"])
+    assert _sync(env)["ok"] and f"本社_{t}/gx-a-{t}.txt" not in remote_files(env["remote"])
+
+
+def test_export_commit_failure_is_retried(env, monkeypatch):
+    """index に入れたあとのコミットの失敗でも、変わった機器の名前付きで次に送る"""
+    a = env["devs"][0]
+    cs.save_config(a["id"], "hostname a\n", "manual")
+    assert _sync(env)["ok"]
+    cs.save_config(a["id"], "hostname a2\n", "manual")
+    with monkeypatch.context() as mp:
+        mp.setattr(git.IndexFile, "commit", lambda *x, **k: (_ for _ in ()).throw(OSError("容量不足")))
+        assert _sync(env)["ok"] is False
+    res = _sync(env)
+    assert res["ok"] and res["committed"] and res["devices"] == [a["name"]]
+
+
+def test_export_removes_stale_lock(env, tmp_path):
+    """強制終了で残った古い index.lock は、次の同期で片付ける"""
+    cs.save_config(env["devs"][0]["id"], "hostname a\n", "manual")
+    assert _sync(env)["ok"]
+    cs.save_config(env["devs"][0]["id"], "hostname b\n", "manual")
+    lock = tmp_path / "export" / ".git" / "index.lock"
+    lock.touch()
+    os.utime(lock, (0, 0))
+    assert _sync(env)["ok"] and not lock.exists()
+
+
+def test_long_names_fit_in_file_name_limit(env):
+    """長い日本語の名前は UTF-8 のバイト数で切る。255 バイトに収まっていた名前は変えない"""
+    D = git_export.DeviceFile
+
+    def names(*devs):
+        return [p.split("/") for p in git_export._layout(list(devs))]
+    fits = "あ" * 83 + "xy"  # 251 バイト＋.txt = 255
+    assert names(D("1" * 8, fits, "h", "p", "a" * 200)) == [["a" * 120, fits + ".txt"]]
+    assert names(D("1" * 8, fits + "z", "h", "p", None)) == [["未分類", fits + ".txt"]]
+    long = "東" * 100
+    out = names(D("11111111-x", long, "h", "p", long), D("22222222-y", long + "2", "h", "p", long))
+    assert all(len(part.encode()) <= 255 and "東" in part for path in out for part in path)
+    assert len({tuple(p) for p in out}) == 2 and out[1][1].endswith("_22222222.txt")
+    # 1 台の長い名前で、全体の push が止まらない
+    d = env["devs"][1]
+    assert env["c"].put(f"/api/devices/{d['id']}", json={"name": long}, headers=env["admin"]).status_code == 200
+    cs.save_config(d["id"], "hostname b\n", "manual")
+    res = _sync(env)
+    assert res["ok"], res
+    assert any(p.startswith("未分類/東") for p in remote_files(env["remote"]))
+
+
+@pytest.mark.parametrize("change", ["rename", "delete"])
+def test_name_with_brackets_does_not_remove_other_devices(env, change, monkeypatch, tmp_path):
+    """名前の [ ] をパターンとして読まない（「SW[1]」の改名・削除で「SW1」のファイルを消さない）"""
+    c, h, (a, b), t = env["c"], env["admin"], env["devs"], env["t"]
+    assert c.put(f"/api/devices/{a['id']}", json={"name": f"{t}SW1"}, headers=h).status_code == 200
+    assert c.put(f"/api/devices/{b['id']}", json={"name": f"{t}SW[1]", "group_id": env["group"]["id"]},
+                 headers=h).status_code == 200
+    cs.save_config(a["id"], "hostname a\n", "manual")
+    cs.save_config(b["id"], "hostname b\n", "manual")
+    assert _sync(env)["ok"]
+    # 消した直後の index も見る（あとの処理が入れ直すので、結果だけでは余分な削除に気づけない）
+    after, orig = [], git.IndexFile.remove
+
+    def remove(self, *a, **kw):
+        out = orig(self, *a, **kw)
+        after.append({p for p, _ in git.Repo(tmp_path / "export").index.entries})
+        return out
+    monkeypatch.setattr(git.IndexFile, "remove", remove)
+    if change == "rename":
+        c.put(f"/api/devices/{b['id']}", json={"name": f"{t}new"}, headers=h)
+    else:
+        c.delete(f"/api/devices/{b['id']}", headers=h)
+    assert _sync(env)["ok"]
+    files = remote_files(env["remote"])
+    assert len(after) == 1 and f"本社_{t}/{t}SW1.txt" in after[0] and f"本社_{t}/{t}SW[1].txt" not in after[0]
+    assert files.get(f"本社_{t}/{t}SW1.txt") == "hostname a\n" and f"本社_{t}/{t}SW[1].txt" not in files
+    assert (f"本社_{t}/{t}new.txt" in files) == (change == "rename")
+
+
+def test_literal_wildcards_in_old_paths_are_removed_literally(env, tmp_path):
+    """リポジトリに * や ? を含むファイルが残っていても、それだけを消す（safe_name はこれらを _ に直す）"""
+    cs.save_config(env["devs"][0]["id"], "hostname a\n", "manual")
+    assert _sync(env)["ok"]
+    before = set(remote_files(env["remote"]))
+    repo = git.Repo(tmp_path / "export")
+    for name in ("*", "README?md"):
+        (tmp_path / "export" / name).write_text("x")
+        repo.index.add([name])
+    repo.index.commit("以前のファイル")
+    assert _sync(env)["ok"] and set(remote_files(env["remote"])) == before
+
+
+def test_state_keeps_only_a_hash_of_the_destination(env, monkeypatch):
+    """push 先の記録に、URL に書いた認証情報を残さない。URL のまま残した記録は読んだときに置き換える"""
+    cs.save_config(env["devs"][0]["id"], "hostname a\n", "manual")
+    monkeypatch.setattr(git_export, "push", lambda repo: repo.head.commit.hexsha)
+    url = "ssh://git:pa55-word@git.example.test/r.git"
+    monkeypatch.setattr(settings, "GIT_EXPORT_URL", url)
+    assert _sync(env)["ok"]
+    state = git_export.load_state(env["r"])
+    assert len(state["pushed_url"]) == 64 and "pa55-word" not in env["r"].get(git_export.STATE_KEY).decode()
+    env["r"].set(git_export.STATE_KEY, json.dumps({**state, "pushed_url": url}))
+    assert "pa55-word" not in json.dumps(git_export.load_state(env["r"]))
+    assert _sync(env).get("skipped") and "pa55-word" not in env["r"].get(git_export.STATE_KEY).decode()
+
+
+def _break_blob(device_id: str, text: str, how: str) -> None:
+    sha = cs.blob_sha(text.encode())
+    f = cs.repo_path(device_id) / ".git" / "objects" / sha[:2] / sha[2:]
+    f.chmod(0o644)
+    if how == "broken":
+        f.write_bytes(b"broken")
+    else:
+        f.unlink()
+
+
+@pytest.mark.parametrize("how", ["broken", "missing"])
+def test_unreadable_device_is_kept_and_reported(env, how):
+    """履歴を読めない機器のファイルは消さず、失敗として機器名を出す。ほかの機器は送る。同じ内容の収集で直る"""
+    (a, b), t = env["devs"], env["t"]
+    pa, pb = f"本社_{t}/gx-a-{t}.txt", f"未分類/gx-b-{t}.txt"
+    cs.save_config(a["id"], "hostname a\n", "manual")
+    cs.save_config(b["id"], "hostname b\n", "manual")
+    assert _sync(env)["ok"]
+    readme = remote_files(env["remote"])["README.md"]
+    _break_blob(a["id"], "hostname a\n", how)
+    cs.save_config(b["id"], "hostname b2\n", "manual")
+    res = _sync(env)
+    files = remote_files(env["remote"])
+    assert res["ok"] is False and a["name"] in res["error"] and b["name"] not in res["error"]
+    assert files[pa] == "hostname a\n" and files[pb] == "hostname b2\n" and f"[{a['name']}]" in files["README.md"]
+    assert [ln for ln in readme.splitlines() if a["name"] in ln] == [
+        ln for ln in files["README.md"].splitlines() if a["name"] in ln]
+    # 読めない間に改名されても、前のファイルを残す
+    env["c"].put(f"/api/devices/{a['id']}", json={"name": f"gx-a9-{t}"}, headers=env["admin"])
+    assert _sync(env)["ok"] is False and remote_files(env["remote"])[pa] == "hostname a\n"
+    # 同じ内容を収集すると履歴が直り、次の同期で正常に戻る
+    assert cs.save_config(a["id"], "hostname a\n", "manual").success
+    assert _sync(env)["ok"]
+    files = remote_files(env["remote"])
+    assert files[f"本社_{t}/gx-a9-{t}.txt"] == "hostname a\n" and pa not in files
+
+
+def test_device_without_generation_is_not_an_error(env):
+    """リポジトリはあるが世代がまだ無い（初回の保存の失敗など）機器は、未収集として扱う"""
+    a, b = env["devs"]
+    cs._get_or_init_repo(a["id"])
+    cs.save_config(b["id"], "hostname b\n", "manual")
+    assert _sync(env)["ok"]

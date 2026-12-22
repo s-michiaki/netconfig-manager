@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { api, errorMessage, setToken } from "../api/client";
+import { codeInputHandlers } from "../otpCode";
 import { useModalA11y } from "../useModal";
 
 /**
@@ -94,7 +95,7 @@ export default function MfaModal({ enabled, onClose, onChanged }: { enabled: boo
         <p className="mfa-secret mono">{setup.secret}</p>
         <div className="form-group">
           <label className="form-label" htmlFor="mfa-enable-code">2. アプリに表示された 6 桁のコード</label>
-          <input id="mfa-enable-code" className="mono" value={code} onChange={(e) => setCode(e.target.value)}
+          <input id="mfa-enable-code" className="mono" value={code} {...codeInputHandlers(setCode)}
                  inputMode="numeric" autoComplete="one-time-code" maxLength={8} placeholder="123456" />
         </div>
         {error && <p className="form-error">{error}</p>}
@@ -152,7 +153,7 @@ export default function MfaModal({ enabled, onClose, onChanged }: { enabled: boo
         )}
         <div className="form-group">
           <label className="form-label" htmlFor="mfa-code2">確認コード</label>
-          <input id="mfa-code2" className="mono" value={code} onChange={(e) => setCode(e.target.value)} inputMode="numeric"
+          <input id="mfa-code2" className="mono" value={code} {...codeInputHandlers(setCode)} inputMode="numeric"
                  autoComplete="one-time-code" maxLength={20} placeholder="123456" />
         </div>
         {error && <p className="form-error">{error}</p>}

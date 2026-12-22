@@ -15,12 +15,14 @@ from unittest import mock
 import fakeredis
 import pytest
 from fastapi.testclient import TestClient
+from pysnmp.proto.rfc1902 import OctetString
 
 from app import worker
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.timeutil import utcnow
 from app.main import app
+from app.models.device import Device
 from app.models.monitoring import IfSample, MonInterface, SnmpSetting
 from app.services import fw_hits, monitoring
 
@@ -470,3 +472,122 @@ def test_poll_all_does_not_hold_transaction_during_snmp(ctx, enabled):
     rows = {x["device_id"]: x for x in c.get("/api/monitoring/snmp", headers=admin).json()}
     assert rows[d["id"]]["last_polled_at"] and rows[d["id"]]["last_error"] is None
     assert c.delete(f"/api/monitoring/snmp/{d['id']}", headers=admin).status_code == 204
+
+
+def test_poll_all_uses_engine_per_v3_device(ctx, enabled):
+    """v3 は SnmpEngine を機器ごとに、v2c は 1 つを共有し、全部閉じる（v3 で共有すると同じユーザー名の認証に失敗する）"""
+    c, admin = ctx["c"], ctx["admin"]
+    devs = []  # v2c 2 台 + v3 2 台
+    for body in ({"version": "2c", "community": "public"}, {"version": "2c", "community": "other"},
+                 *({"version": "3", "v3_user": "monitor", "v3_auth_proto": "SHA", "v3_auth_key": key}
+                   for key in ("authpass-one", "authpass-two"))):
+        d = device(c, admin)
+        assert c.put(f"/api/monitoring/snmp/{d['id']}", json=body, headers=admin).status_code == 200
+        devs.append(d["id"])
+    created, used = [], {}
+
+    def new_engine():
+        created.append(mock.Mock())
+        return created[-1]
+
+    async def fake_poll(t, engine):
+        used[t.device_id] = engine
+        engine.close_dispatcher.assert_not_called()  # 使っている間は閉じない
+        await asyncio.sleep(0)
+        if t.device_id in (devs[1], devs[3]):
+            raise monitoring.SnmpError("応答なし")  # 失敗しても閉じる
+        return [], utcnow()
+
+    async def run():
+        async with AsyncSessionLocal() as db:
+            return await monitoring.poll_all(db)
+    with mock.patch.object(monitoring, "SnmpEngine", side_effect=new_engine), \
+            mock.patch.object(monitoring, "poll_interfaces", side_effect=fake_poll):
+        asyncio.run(run())
+    assert used[devs[0]] is used[devs[1]] and len({id(used[d]) for d in devs}) == 3
+    assert len(created) == 3 and set(devs) <= set(used)  # ほかのテストが残した v2c の機器は共有のエンジンを使う
+    for e in created:
+        e.close_dispatcher.assert_called_once_with()
+    for i in devs:
+        assert c.delete(f"/api/monitoring/snmp/{i}", headers=admin).status_code == 204
+
+
+def test_snmp_test_unresolvable_host(ctx, enabled):
+    """名前を解決できない機器の「接続を試す」は 500 にせず、理由を付けて 422"""
+    c, admin = ctx["c"], ctx["admin"]
+    d = device(c, admin, hostname="no-such-host.invalid")
+    assert c.put(f"/api/monitoring/snmp/{d['id']}", json={"version": "2c", "community": "public"},
+                 headers=admin).status_code == 200
+    r = c.post(f"/api/monitoring/snmp/{d['id']}/test", headers=admin)
+    assert r.status_code == 422 and "SNMP で応答がありません" in r.json()["detail"]
+    assert c.delete(f"/api/monitoring/snmp/{d['id']}", headers=admin).status_code == 204
+
+
+@pytest.mark.parametrize("raw, text", [
+    ("東京本社".encode(), "東京本社"),
+    ("東京本社".encode("cp932"), "東京本社"),
+    (b"up\x00link", "uplink"),
+    (b"a\x81 z", "a\ufffd z"),
+    (b"line1\r\nline2", "line1\r\nline2"),
+    ("東京本社".encode()[:-1], "東京本"),  # 長さの上限で文字の途中で切れた UTF-8
+    ("東京本社".encode()[:-2], "東京本"),
+    ("a😀".encode()[:-1], "a"),
+])
+def test_snmp_strings_are_decoded(raw, text):
+    """ifName・ifAlias は UTF-8 → cp932 → 置き換えの順に読み、NUL は除く"""
+    values = {
+        monitoring.OID_IFNAME: {1: OctetString(raw)},
+        monitoring.OID_ALIAS: {1: OctetString(raw)},
+    }
+
+    async def fake_walk(engine, t, oid):
+        return values.get(oid, {})
+
+    target = monitoring.SnmpTarget("x", "x", "192.0.2.1", 161, "2c", community="public")
+    with mock.patch.object(monitoring, "_walk", side_effect=fake_walk):
+        readings, _ = asyncio.run(monitoring.poll_interfaces(target, None))
+    assert readings[0].name == text and readings[0].alias == text
+
+
+def test_top_interfaces_excludes_stale(ctx, enabled):
+    """「使用率の高い順」は、最近取得できた・有効な機器・有効な SNMP 設定のインタフェースだけ"""
+    c, admin, view = ctx["c"], ctx["admin"], ctx["view"]
+    fresh, stale, inactive, off, unset = (device(c, admin)["id"] for _ in range(5))
+
+    async def setup():
+        async with AsyncSessionLocal() as db:
+            interval = timedelta(seconds=settings.MONITOR_INTERVAL_SEC)
+            for d in (fresh, stale, inactive, off, unset):
+                if d != unset:
+                    db.add(SnmpSetting(device_id=d, enabled=d != off, version="2c"))
+                db.add(MonInterface(device_id=d, if_index=1, name="ge-0/0/0", speed_mbps=100, oper_up=True,
+                                    in_bps=99e6, out_bps=0.0,
+                                    last_at=utcnow() - interval * (10 if d == stale else 2)))
+            (await db.get(Device, inactive)).is_active = False
+            await db.commit()
+    asyncio.run(setup())
+    top = c.get("/api/monitoring/interfaces/top", params={"limit": 200}, headers=view).json()
+    assert {x["device_id"] for x in top} & {fresh, stale, inactive, off, unset} == {fresh}
+    for d in (fresh, stale, inactive, off):
+        assert c.delete(f"/api/monitoring/snmp/{d}", headers=admin).status_code == 204
+
+
+@pytest.mark.parametrize("user, key", [("mon", "パスワードですよね"), ("u" * 33, "secretkey-" + "for-test")])
+def test_snmp_test_invalid_value(ctx, enabled, user, key):
+    """SNMP の型に合わない設定の値は 422（固定の文。応答・最終エラーに鍵を載せない）"""
+    c, admin = ctx["c"], ctx["admin"]
+    d = device(c, admin)
+    url = f"/api/monitoring/snmp/{d['id']}"
+    assert c.put(url, json={"version": "3", "v3_user": user, "v3_auth_proto": "SHA", "v3_auth_key": key},
+                 headers=admin).status_code == 200
+    r = c.post(f"{url}/test", headers=admin)
+    assert r.status_code == 422 and "設定の値を確かめてください" in r.json()["detail"] and key not in r.text
+
+    async def run():
+        async with AsyncSessionLocal() as db:
+            return await monitoring.poll_all(db)
+    with mock.patch.object(settings, "SNMP_TIMEOUT", 0.2), mock.patch.object(settings, "SNMP_RETRIES", 0):
+        asyncio.run(run())
+    rows = {x["device_id"]: x for x in c.get("/api/monitoring/snmp", headers=admin).json()}
+    assert rows[d["id"]]["last_error"] and key not in rows[d["id"]]["last_error"]
+    assert c.delete(url, headers=admin).status_code == 204

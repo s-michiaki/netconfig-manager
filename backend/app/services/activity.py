@@ -20,6 +20,7 @@ EVENTS: dict[str, tuple[str, str]] = {
     "collect.batch": ("一括収集の開始", "info"),
     "schedule.run": ("スケジュール実行", "info"),
     "schedule.invalid": ("スケジュールの設定エラー", "error"),
+    "schedule.missed": ("スケジュールの未実行", "warning"),
     "compliance.violation": ("違反の発生", "warning"),
     "compliance.resolved": ("違反の解消", "info"),
     "compliance.exempted": ("違反の除外（例外）", "info"),

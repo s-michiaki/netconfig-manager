@@ -23,10 +23,14 @@ WebSocket SSHターミナル
 """
 import asyncio
 import codecs
+import contextlib
 import json
 import logging
 import threading
+import time
 import uuid
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import paramiko
@@ -60,6 +64,15 @@ WS_CLOSE_NOT_FOUND = 4404
 # 画面には新しいトークンを返しているので、画面側はログイン画面へ移らずに（トークンを消さずに）つなぎ直せる
 WS_CLOSE_TOKEN_REFRESHED = 4409
 MIN_SIZE, MAX_SIZE = 1, 1000
+# 機器への入力の送信（長い貼り付けで、機器の SSH の受信ウィンドウが空くのを待つことがある）
+SEND_CHUNK = 65536  # 1 回に渡すバイト数（実際に送れる量は paramiko がウィンドウに合わせて決める）
+SEND_STALL_SEC = 60  # 1 バイトも送れない時間がこれを超えたら、接続が切れたものとして終える
+# 送信中のもの（1 回の貼り付け）の後ろにためておける入力の文字数。超えたら理由を出して切る（受信を待たせると、その間
+# ブラウザの切断・Ctrl-C に気づけないため。1 回の貼り付けの大きさは制限しない）
+MAX_WAITING_INPUT = 1024 * 1024
+CTRL_C = "\x03"
+INPUT_FLUSH_SEC = 1  # ブラウザが切れたとき、受け取り済みの入力を送り終えるのを待つ時間
+CLOSE_WAIT_SEC = 2  # SSH をふつうの手順で閉じるのを待つ時間。過ぎたら（送信が詰まっている）通信ごと閉じる
 
 # 切断後の後片付けタスク（途中で破棄されないよう参照を保持する）
 _cleanup_tasks: set[asyncio.Task] = set()
@@ -156,6 +169,9 @@ class SSHTerminal:
         self.jump_client: paramiko.SSHClient | None = None
         self.ssh: paramiko.SSHClient | None = None
         self.channel: paramiko.Channel | None = None
+        # いま送っている入力の進み（送り終えたバイト数・最後に送れた時刻）。送信のスレッドが書き、受け付け側が読む
+        self.sent_bytes = 0
+        self.moved_at = 0.0
 
     def connect(self, cols: int, rows: int) -> None:
         # 秘密鍵は接続前に読み込み、形式・パスフレーズの誤りを分かりやすいエラーにする
@@ -196,19 +212,80 @@ class SSHTerminal:
         if self.channel and not self.channel.closed:
             self.channel.resize_pty(width=cols, height=rows)
 
-    def send(self, data: str) -> None:
-        if self.channel and not self.channel.closed:
-            self.channel.sendall(data.encode("utf-8"))
+    def send(self, data: str, cancelled: Callable[[], bool] = lambda: False) -> bool:
+        """入力を機器へ送る（ブロッキング）。SEND_STALL_SEC の間まったく進まなければ False
+
+        channel の時間切れ（settimeout）は recv のためのものだが、送信にも効く。機器の処理が遅くて受信ウィンドウが
+        空かないだけなら、残りを持ったまま続ける（channel.send は何も送っていないときだけ時間切れになるので、
+        二重に送ることはない）。止める合図（cancelled）・チャンネルの終了では、残りを捨てて戻る（終了の理由は
+        読み取り側が決める）。どこまで送れたかは sent_bytes に残る
+        """
+        self.sent_bytes, self.moved_at = 0, time.monotonic()
+        payload = data.encode("utf-8")
+        while self.sent_bytes < len(payload):
+            ch = self.channel
+            if cancelled() or ch is None or ch.closed:
+                return True
+            try:
+                sent = ch.send(payload[self.sent_bytes:self.sent_bytes + SEND_CHUNK])
+            except TimeoutError:
+                if time.monotonic() - self.moved_at >= SEND_STALL_SEC:
+                    return False
+                continue
+            except OSError:
+                if ch.closed:  # 確かめた直後に閉じた
+                    return True
+                raise
+            if sent == 0:  # チャンネルが閉じた
+                return True
+            self.sent_bytes += sent
+            self.moved_at = time.monotonic()
+        return True
 
     def close(self) -> None:
-        try:
-            if self.channel:
-                self.channel.close()
-        finally:
-            if self.ssh:
-                self.ssh.close()
-            if self.jump_client:
-                self.jump_client.close()
+        """SSH を閉じる（例外は出さず、ログに残す）
+
+        TCP の送信まで詰まっていると、チャンネルを閉じる合図も送れずに止まる（送信中のスレッドも戻らない）。ふつうの手順は
+        別のスレッドで行い、CLOSE_WAIT_SEC で終わらなければ、踏み台・機器の順に通信ごと閉じて、止まっている送信を解く
+        （機器との通信は踏み台のチャンネルの中を通るので、踏み台が先）
+        """
+        transport = self.ssh.get_transport() if self.ssh else None
+
+        def quietly(target) -> None:
+            if target is not None:
+                try:
+                    target.close()
+                except Exception as e:  # noqa: BLE001 - 閉じる途中の失敗で、残りの後片付けを止めない
+                    logger.warning("SSH の切断の途中でエラーが起きました device=%s: %r", self.device.name, e)
+
+        def polite() -> None:
+            quietly(self.channel)
+            quietly(self.ssh)
+
+        t = threading.Thread(target=polite, daemon=True, name="terminal-close")
+        t.start()
+        t.join(CLOSE_WAIT_SEC)
+        quietly(self.jump_client)
+        if t.is_alive():
+            logger.warning("送信が詰まっているため、SSH の通信ごと閉じます device=%s", self.device.name)
+            quietly(transport)
+
+
+class _Input:
+    """機器へ送る入力 1 つ（dropped: この Ctrl-C の前に捨てた、送信待ちの文字数）"""
+
+    def __init__(self, data: str, waiting: bool, dropped: int = 0):
+        self.data = data
+        self.waiting = waiting  # 送信待ちの量に数えたか（すぐ送り始めるものは数えない）
+        self.dropped = dropped
+        self.abort = threading.Event()  # 残りを送らずに捨てる合図（Ctrl-C）
+
+
+def _unsent_chars(data: str, sent_bytes: int) -> int:
+    """送れなかった文字数（中身は記録しない）"""
+    if not sent_bytes:
+        return len(data)
+    return len(data.encode("utf-8", "replace")[sent_bytes:].decode("utf-8", "ignore"))
 
 
 async def _load_device(device_id: str) -> DeviceConnectionInfo | None:
@@ -376,6 +453,79 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
     reader.start()
 
     # --- 4. クライアントからの入力
+    # 送信は、受け取った順に専用のスレッド 1 本で行う。機器が受け取るのを待つ間も、WebSocket の受信（切断の検出）を止めず、
+    # 共用のスレッド（ほかの人の接続・後片付け）もふさがないため
+    inputs: asyncio.Queue[_Input] = asyncio.Queue()
+    waiting = 0  # inputs にたまっている文字数（すぐ送り始めるものは除く）
+    current: _Input | None = None  # 送信中のもの
+    sending: asyncio.Future | None = None  # その送信（スレッド）
+    failed = False  # 送信をやめた（以後の入力は捨てる）
+    unsent = 0  # 送らずに捨てた文字数（監査ログに数だけを残す）
+    send_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="terminal-send")
+
+    def drop_waiting() -> int:
+        """送信待ちの入力をすべて捨てる。捨てた文字数を返す"""
+        nonlocal waiting, unsent
+        n = 0
+        while not inputs.empty():
+            n += len(inputs.get_nowait().data)
+            inputs.task_done()
+        waiting = 0
+        unsent += n
+        return n
+
+    async def give_up(kind: str, text: str | None) -> None:
+        """送信をやめて、理由を出して切る"""
+        nonlocal failed
+        failed = True
+        if stop.is_set() or live.revoked is not None:
+            return
+        remote_kind.append(kind)
+        remote_closed.set()
+        await _close_ws(websocket, kind, text)
+
+    async def send_one(item: _Input) -> bool:
+        """1 つ送る。まったく進まなければ False"""
+        nonlocal sending
+
+        def cancelled() -> bool:
+            return stop.is_set() or live.revoked is not None or failed or item.abort.is_set()
+
+        session.sent_bytes, session.moved_at = 0, time.monotonic()
+        sending = loop.run_in_executor(send_pool, session.send, item.data, cancelled)
+        sending.add_done_callback(lambda f: f.cancelled() or f.exception())  # 待たずに終わるときに、例外の警告を出さない
+        while not (await asyncio.wait({sending}, timeout=1))[0]:
+            # TCP の送信まで詰まると、send の中で止まって戻らないので、ここでも進みを見る
+            if time.monotonic() - session.moved_at > SEND_STALL_SEC + 1:
+                return False
+        return sending.result()
+
+    async def send_inputs() -> None:
+        nonlocal waiting, current, unsent
+        aborted = 0  # 直前の、Ctrl-C で途中でやめた送信の残り
+        while True:
+            item = await inputs.get()
+            if item.waiting:
+                waiting -= len(item.data)
+            current = item
+            session.sent_bytes = 0
+            if not failed:
+                try:
+                    if n := item.dropped + aborted:
+                        with contextlib.suppress(Exception):  # ブラウザが切れている
+                            await websocket.send_text(f"\r\n[Ctrl-C のため、まだ送っていなかった入力 {n} 文字を捨てました]\r\n")
+                    if not await send_one(item):
+                        await give_up(terminal_end.CONNECTION_LOST, _SEND_STALLED_TEXT)
+                except Exception:  # noqa: BLE001
+                    logger.exception("ターミナルの入力を送信できませんでした user=%s device=%s", user.username, device.name)
+                    await give_up(terminal_end.INTERNAL_ERROR, None)
+            rest = _unsent_chars(item.data, session.sent_bytes)
+            unsent += rest
+            aborted = rest if item.abort.is_set() else 0
+            current = None
+            inputs.task_done()
+
+    sender = asyncio.create_task(send_inputs())
     end_kind = terminal_end.USER_CLOSED  # ブラウザ側から終わったときの種類（強制の切断・機器側の終了が優先）
     try:
         while True:
@@ -388,7 +538,19 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
                 continue
             kind = msg.get("type")
             if kind == "input" and isinstance(msg.get("data"), str):
-                await loop.run_in_executor(None, session.send, msg["data"])
+                data = msg["data"]
+                dropped = 0
+                if data == CTRL_C:
+                    # 流し込みを止める: 送信待ちと送信中の残りを捨ててから、Ctrl-C を送る（機器が受信済みの分は戻せない）
+                    dropped = drop_waiting()
+                    if current is not None:
+                        current.abort.set()
+                wait = current is not None or not inputs.empty()
+                if wait:
+                    waiting += len(data)
+                inputs.put_nowait(_Input(data, wait, dropped))
+                if waiting > MAX_WAITING_INPUT and not failed:
+                    await give_up(terminal_end.CONNECTION_LOST, _TOO_MUCH_INPUT_TEXT)
             elif kind == "resize":
                 c, r = _clamp_size(msg.get("cols"), cols), _clamp_size(msg.get("rows"), rows)
                 recorder.resize(c, r)
@@ -396,6 +558,9 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
     except WebSocketDisconnect as e:
         # 1012 は、サーバーが停止の処理に入った印があるときだけ「サーバーの停止」（クライアントが送った 1012 は信用しない）
         end_kind = terminal_end.ws_disconnect_kind(e.code)
+        # コマンドを打ってすぐ閉じたときも、受け取り済みの入力は送る（機器が受け取らないときは待ち切らずに捨てる）
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(inputs.join(), INPUT_FLUSH_SEC)
     except RuntimeError:
         pass  # こちらから閉じたあと（機器側の終了・強制の切断）。種類はそちらで決まる
     except asyncio.CancelledError:
@@ -406,9 +571,18 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
         raise
     finally:
         stop.set()
+        sender.cancel()  # 送信中のスレッドは、stop かチャンネルの終了を見て戻る
+        send_pool.shutdown(wait=False)
 
         async def finish() -> None:
-            await loop.run_in_executor(None, session.close)
+            try:
+                await loop.run_in_executor(None, session.close)
+            except Exception:  # noqa: BLE001 - 切断の失敗で、記録と監査ログの保存を止めない
+                logger.exception("SSH の切断に失敗しました user=%s device=%s", user.username, device.name)
+            if sending is not None:
+                await asyncio.wait({sending}, timeout=2)  # どこまで送れたかが決まるのを待つ
+            left = _unsent_chars(current.data, session.sent_bytes) if current is not None else 0
+            drop_waiting()
             await loop.run_in_executor(None, reader.join, 2)  # 出力の書き込みが終わるのを待つ
             recorder.close()
             # 読める形のテキストも保存する（大きな記録でも応答を止めないよう、別スレッドで変換する）
@@ -425,12 +599,13 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
             record.end_kind = final_kind
             record.bytes_out = recorder.bytes
             record.truncated = recorder.truncated
-            await _save(record, make_log(
-                "terminal.close", user=user, ip=ip,
-                detail={"session_id": record.id, "seconds": int((ended - started).total_seconds()),
-                        "reason": final_kind, "reason_text": record.end_reason},
-                **target,
-            ))
+            detail = {"session_id": record.id, "seconds": int((ended - started).total_seconds()),
+                      "reason": final_kind, "reason_text": record.end_reason}
+            if recorder.stopped:
+                detail["recording"] = recorder.stopped  # 記録が途中で止まった理由（limit / write_failed）
+            if unsent + left:
+                detail["unsent_chars"] = unsent + left  # 機器へ送らずに捨てた入力の文字数（中身は残さない）
+            await _save(record, make_log("terminal.close", user=user, ip=ip, detail=detail, **target))
             logger.info("ターミナル終了 user=%s device=%s", user.username, device.name)
 
         # 接続が切れたときにこの処理自体がキャンセルされても、SSH の切断と記録の保存は最後まで行う
@@ -447,10 +622,19 @@ _REMOTE_END_TEXTS = {
 }
 
 
-async def _close_ws(websocket: WebSocket, kind: str | None = None) -> None:
+# 機器が入力を受け取らないまま SEND_STALL_SEC を過ぎたときの文
+_SEND_STALLED_TEXT = ("機器が入力を受け取らない状態が続いたため、切断しました。"
+                      "貼り付けた内容は途中までしか入っていない可能性があります。機器の設定を確かめてください")
+
+# 送信待ちの入力が MAX_WAITING_INPUT を超えたときの文
+_TOO_MUCH_INPUT_TEXT = ("機器の受け取りが追いつかず、送信待ちの入力が多くなりすぎたため、切断しました。"
+                        "貼り付けた内容は途中までしか入っていない可能性があります。機器の設定を確かめてください")
+
+
+async def _close_ws(websocket: WebSocket, kind: str | None = None, text: str | None = None) -> None:
     """機器からの出力が終わったので WebSocket を閉じる。close の reason に種類を入れる（画面の表示に使う）"""
     try:
-        await websocket.send_text(f"\r\n[{_REMOTE_END_TEXTS.get(kind, 'セッションが終了しました')}]\r\n")
+        await websocket.send_text(f"\r\n[{text or _REMOTE_END_TEXTS.get(kind, 'セッションが終了しました')}]\r\n")
         await websocket.close(reason=kind)
     except Exception:  # noqa: BLE001
         pass

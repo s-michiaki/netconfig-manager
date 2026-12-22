@@ -116,6 +116,8 @@ RULES: tuple[Rule, ...] = (
     _rest("username", rf"{_LEAD}username{_S}{_NAME}{_S}(?:[^\n]*?[ \t])??(?:password|secret){_S}",
           "username 利用者名 … password / secret …（Cisco 系・Arista・AlliedWare Plus・Dell・Mellanox など。"
           "IOS では値が行の最後なので、値から行末までを伏せる）"),
+    _rest("parser_view", rf"{_LEAD}parser{_S}view{_S}{_NAME}{_S}(?:[^\n]*?[ \t])??secret{_S}",
+          "parser view 名前 … secret …（IOS / IOS-XE の CLI ビュー。違反箇所の「見出し → 行」のように 1 行になった形）"),
     _rest("procurve", rf"{_LEAD}password{_S}(?:manager|operator){_S}(?:user-name{_S}{_NAME}{_S})?",
           "password manager / operator user-name 利用者名 …（HPE ProCurve / Aruba OS-Switch）"),
     _rest("password", rf"{_LEAD}password{_S}(?![{{;]|encryption\b)",
@@ -241,14 +243,15 @@ def _apply(line: str, rules: tuple[Rule, ...]) -> str:
 # ---------------------------------------------------------------- username のブロックの下の secret（文脈つき）
 # 行頭の secret は IOS-XR だけの規則（Junos の RADIUS の secret は伏せない仕様）だが、IOS-XR の機器を別の機種
 # （cisco_ios など）で登録していると、username のブロックの下の「 secret 10 $6$…」が伏せられない。
+# また IOS / IOS-XE の「parser view 名前」の下の「 secret 5 $1$…」（CLI ビューへ入るパスワード）も同じ形。
 # そこで、前後の行が分かる経路（本文・本文で作った差分・行ごとの差分のハンクの中）では、
-# 字下げしない「username 利用者名」の行のあとに続く、字下げした「secret …」の行を、機種に関係なく伏せる
+# 字下げしない「username 利用者名」「parser view 名前」の行のあとに続く、字下げした「secret …」の行を、機種に関係なく伏せる
 # （コンプライアンスの「見出し → 行」は行を strip() してあるので、redact_detail が全体に当てる username の規則で伏せる）。
 # 字下げしない行（「!」など）が来たらブロックは終わり。1 行だけの入力（redact_line）では文脈が無いので、
 # Cisco の機種に限って行頭の secret を常に伏せる（_contextless_rules）。行ごとに伏せる差分（redact_diff）では、
 # ハンクの先頭からの字下げした行は、ブロックの中か分からないので伏せる側に倒す（_block_unknown）
 _SECRET_RULES = tuple(r for r in RULES if r.name == "secret")  # 規則の組（_split の控えに使い回す）
-_USERNAME_HEAD = re.compile(r"username[ \t]++\S", _I)
+_USERNAME_HEAD = re.compile(r"(?:username|parser[ \t]++view)[ \t]++\S", _I)  # ブロックの見出し
 _INDENTED_SECRET = re.compile(r"[ \t]++secret[ \t]++\S", _I)
 
 

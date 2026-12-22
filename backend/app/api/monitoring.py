@@ -9,7 +9,9 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import PlainTextResponse
+from pyasn1.error import PyAsn1Error
 from pydantic import BaseModel, Field, StringConstraints
+from pysnmp.error import PySnmpError
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -36,6 +38,7 @@ router = APIRouter(dependencies=[Depends(require_enabled)])
 MAX_POINTS = 600  # グラフ1本あたりの点の上限（超える期間はまとめて平均・最大を返す）
 NICE_BUCKETS = (600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400)
 UNUSED_DAYS = 30  # この日数より前から一度も使われていないルールを「未使用」とする
+TOP_FRESH_INTERVALS = 3  # 「使用率の高い順」に出すのは、最後の取得が取得間隔のこの回数分以内のもの
 
 Secret = Annotated[str, StringConstraints(max_length=256)]
 
@@ -181,8 +184,13 @@ async def test_snmp(device_id: str, db: AsyncSession = Depends(get_db)) -> dict:
         raise HTTPException(status_code=404, detail="SNMP の設定がありません")
     try:
         return await snmp_get_info(target_of(s, d))
-    except (SnmpError, OSError) as e:
+    except (SnmpError, PySnmpError, OSError) as e:  # PySnmpError: 名前を解決できないなど
         raise HTTPException(status_code=422, detail=f"SNMP で応答がありません: {e}") from e
+    except PyAsn1Error:  # 例外の文面に鍵などの設定の値が入りうるので、応答には載せず、つなげない
+        raise HTTPException(
+            status_code=422,
+            detail="SNMP の設定の値を確かめてください（ユーザー名は 32 文字以内、ユーザー名・パスワードは半角の英数字と記号）",
+        ) from None
 
 
 @router.post("/snmp/poll", dependencies=[Depends(require(Perm.COLLECT))])
@@ -238,10 +246,16 @@ async def list_interfaces(device_id: str | None = None, db: AsyncSession = Depen
 
 @router.get("/interfaces/top", response_model=list[InterfaceOut], dependencies=[Depends(require(Perm.MONITOR_READ))])
 async def top_interfaces(limit: int = Query(20, ge=1, le=200), db: AsyncSession = Depends(get_db)):
-    """直近の使用率が高い順（速度が分かる稼働中のインタフェース）"""
+    """直近の使用率が高い順（速度が分かる稼働中のインタフェース）
+
+    取得に失敗し続けている・無効にした機器などの古い値は出さない
+    """
+    since = utcnow() - timedelta(seconds=settings.MONITOR_INTERVAL_SEC * TOP_FRESH_INTERVALS)
     rows = (await db.execute(
         select(MonInterface, Device.name).join(Device, Device.id == MonInterface.device_id)
-        .where(MonInterface.oper_up.is_(True), MonInterface.in_bps.is_not(None))
+        .join(SnmpSetting, SnmpSetting.device_id == MonInterface.device_id)
+        .where(MonInterface.oper_up.is_(True), MonInterface.in_bps.is_not(None), MonInterface.last_at >= since,
+               Device.is_active.is_(True), SnmpSetting.enabled.is_(True))
     )).all()
     items = [_if_out(i, n) for i, n in rows]
     items.sort(key=lambda x: max(x.in_util or 0, x.out_util or 0, 0), reverse=True)

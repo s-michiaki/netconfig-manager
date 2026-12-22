@@ -269,13 +269,13 @@ function Editor(props: EditorProps) {
   const edgesRef = useRef(edges);
   nodesRef.current = nodes;
   edgesRef.current = edges;
-  const history = useRef<{ past: Snapshot[]; future: Snapshot[]; savedAt: number; lastKey: string; lastAt: number; batching: boolean }>(
-    { past: [], future: [], savedAt: 0, lastKey: "", lastAt: 0, batching: false }
+  const history = useRef<{ past: Snapshot[]; future: Snapshot[]; savedAt: number; sendingAt: number; lastKey: string; lastAt: number; batching: boolean }>(
+    { past: [], future: [], savedAt: 0, sendingAt: -1, lastKey: "", lastAt: 0, batching: false }
   );
   const [historyLen, setHistoryLen] = useState({ past: 0, future: 0 });
   const syncHistory = () => setHistoryLen({ past: history.current.past.length, future: history.current.future.length });
   const resetHistory = useCallback(() => {
-    history.current = { past: [], future: [], savedAt: 0, lastKey: "", lastAt: 0, batching: false };
+    history.current = { past: [], future: [], savedAt: 0, sendingAt: -1, lastKey: "", lastAt: 0, batching: false };
     setHistoryLen({ past: 0, future: 0 });
   }, []);
   /** 変更の直前に呼ぶ。key を渡すと、同じ key が続く間（1.5 秒以内）は1回分にまとめる */
@@ -288,10 +288,12 @@ function Editor(props: EditorProps) {
       return;
     }
     if (h.past.length < h.savedAt) h.savedAt = -1; // 保存した状態には戻れなくなった
+    if (h.past.length < h.sendingAt) h.sendingAt = -1;
     h.past.push({ nodes: nodesRef.current, edges: edgesRef.current });
     if (h.past.length > HISTORY_LIMIT) {
       h.past.shift();
       h.savedAt -= 1;
+      h.sendingAt -= 1;
     }
     h.future = [];
     h.lastKey = key;
@@ -309,18 +311,31 @@ function Editor(props: EditorProps) {
     onDirtyRef.current(d);
   }, []);
 
-  /** keepHistory: 保存の結果を反映するとき。キャンバスは今の表示のまま、取り消しの履歴も残す */
-  const applyDetail = useCallback((d: MapDetail, keepHistory = false) => {
+  // 画面を閉じた（別の構成図へ切り替えた）あとに届いた保存の応答で、親の「未保存」を書き換えない
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  /**
+   * saved: 保存の結果を反映するとき（値は、送った内容がいまのキャンバスと違うか）。
+   * キャンバスは今の表示のまま、取り消しの履歴も残す
+   */
+  const applyDetail = useCallback((d: MapDetail, saved?: { changed: boolean }) => {
     setDetail(d);
     setStatuses(d.devices);
-    setDirty(false);
     setConflict(false);
-    if (keepHistory) {
+    if (saved) {
       const h = history.current;
-      h.savedAt = h.past.length;
-      h.lastKey = ""; // 保存の前後の入力は別々に取り消す
+      // 保存した位置は、送った時点の履歴の位置。その位置に戻れなくなっていたら、変更が無いときだけ今の位置にする
+      h.savedAt = h.sendingAt >= 0 ? h.sendingAt : saved.changed ? -1 : h.past.length;
+      h.sendingAt = -1;
+      h.lastKey = ""; // 応答の前後の入力も別々に取り消す
+      setDirty(saved.changed);
       return;
     }
+    setDirty(false);
     const flow = toFlow(docOf(d));
     setNodes(flow.nodes);
     setEdges(flow.edges);
@@ -385,9 +400,17 @@ function Editor(props: EditorProps) {
     carryRef.current = null;
   }, []);
 
+  const draggingRef = useRef(false);
   const onNodesChange = useCallback((changes: NodeChange<TopoNode>[]) => {
     // ドラッグの開始は onNodeDragStart、サイズ変更は開始時の1回だけ記録する
     if (changes.some((c) => c.type === "remove")) checkpoint();
+    // 矢印キーの移動は dragging: false だけが届く（ドラッグの終わりの false は、開始時に記録済みなので除く）
+    if (changes.some((c) => c.type === "position" && c.dragging === true)) {
+      draggingRef.current = true;
+    } else if (changes.some((c) => c.type === "position" && c.dragging === false)) {
+      if (!draggingRef.current) checkpoint("move");
+      draggingRef.current = false;
+    }
     const resizing = changes.some((c) => c.type === "dimensions" && c.resizing === true);
     if (resizing && !resizingRef.current) checkpoint();
     if (changes.some((c) => c.type === "dimensions" && c.resizing !== undefined)) resizingRef.current = resizing;
@@ -668,13 +691,23 @@ function Editor(props: EditorProps) {
     if (!detail) return;
     setSaving(true);
     setError("");
+    // 保存中もキャンバスは編集できるので、送った内容と履歴の位置を控える
+    const sent = fromFlow(nodes, edges, rf.getViewport());
+    const h = history.current;
+    h.sendingAt = h.past.length;
+    h.lastKey = ""; // 保存の前後の入力は別々に取り消す
     try {
       // 表示中のキャンバスだけを保存する（もう一方は変わらない）
       const r = await api.put<MapDetail>(`/topology/maps/${mapId}`, {
         version: detail.version,
-        [view === "logical" ? "logical" : "data"]: fromFlow(nodes, edges, rf.getViewport()),
+        [view === "logical" ? "logical" : "data"]: sent,
       });
-      applyDetail(r.data, true);
+      if (!mounted.current) {
+        onChanged();
+        return;
+      }
+      const now = fromFlow(nodesRef.current, edgesRef.current, sent.viewport!);
+      applyDetail(r.data, { changed: JSON.stringify(now) !== JSON.stringify(sent) });
       setNotice("保存しました");
       onChanged();
     } catch (e) {
@@ -897,8 +930,8 @@ img{display:block;max-width:100%;max-height:${landscape ? "250mm" : "370mm"};mar
                 <span className="topo-dirty-slot">{dirty && <span className="topo-dirty">未保存の変更あり</span>}</span>
                 <button className="btn topo-undo" onClick={undo} disabled={!historyLen.past} title="取り消す（Ctrl+Z）" aria-label="取り消す">↶</button>
                 <button className="btn topo-undo" onClick={redo} disabled={!historyLen.future} title="やり直す（Ctrl+Shift+Z / Ctrl+Y）" aria-label="やり直す">↷</button>
-                <button className="btn" onClick={discard} disabled={!dirty} title="保存済みの状態に戻す">変更を破棄</button>
-                <button className="btn" onClick={toggleEditing}>編集を終了</button>
+                <button className="btn" onClick={discard} disabled={!dirty || saving} title="保存済みの状態に戻す">変更を破棄</button>
+                <button className="btn" onClick={toggleEditing} disabled={saving}>編集を終了</button>
                 <button className="btn btn-primary topo-save" onClick={save} disabled={saving || !dirty}>
                   {saving ? "保存中..." : "保存"}
                 </button>

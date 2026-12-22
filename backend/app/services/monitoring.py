@@ -10,6 +10,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from pyasn1.error import PyAsn1Error
 from pysnmp.hlapi.v3arch.asyncio import (
     CommunityData,
     ContextData,
@@ -29,6 +30,7 @@ from pysnmp.hlapi.v3arch.asyncio import (
     usmNoAuthProtocol,
     usmNoPrivProtocol,
 )
+from pysnmp.proto.rfc1902 import univ
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -125,6 +127,29 @@ async def _walk(engine: SnmpEngine, t: SnmpTarget, oid: str) -> dict[int, object
     return out
 
 
+def _text(val) -> str:
+    """SNMP の文字列を UTF-8（読めなければ cp932、それも駄目なら置き換え）で読む。NUL は除く（PostgreSQL に保存できない）
+
+    pysnmp の str() は latin-1 として読むので、日本語の ifAlias などが文字化けする。
+    文字列でない値（noSuchObject などの Null を含む）はそのままの表示にする
+    """
+    if not isinstance(val, univ.OctetString) or isinstance(val, univ.Null):
+        return val.prettyPrint()
+    raw = bytes(val)
+    for encoding in ("utf-8", "cp932"):
+        try:
+            text = raw.decode(encoding)
+            break
+        except UnicodeDecodeError as e:
+            # 機器が長さの上限で切った UTF-8（末尾の文字が途中まで）は、cp932 で読むと全体が文字化けするので末尾を落とす
+            if encoding == "utf-8" and e.reason == "unexpected end of data" and len(raw) - e.start <= 3:
+                text = raw[:e.start].decode("utf-8")
+                break
+    else:
+        text = raw.decode("utf-8", errors="replace")
+    return text.replace("\x00", "")
+
+
 async def snmp_get_info(t: SnmpTarget, engine: SnmpEngine | None = None) -> dict[str, str]:
     """接続確認用（sysName / sysDescr）"""
     own = engine is None
@@ -138,7 +163,7 @@ async def snmp_get_info(t: SnmpTarget, engine: SnmpEngine | None = None) -> dict
             raise SnmpError(str(err))
         if status:
             raise SnmpError(status.prettyPrint())
-        vals = [v.prettyPrint() for _, v in binds]
+        vals = [_text(v) for _, v in binds]
         return {"sys_name": vals[0], "sys_descr": vals[1][:300]}
     finally:
         if own:
@@ -165,7 +190,7 @@ async def poll_interfaces(t: SnmpTarget, engine: SnmpEngine) -> tuple[list[IfRea
     for idx, name in names.items():
         a = alias.get(idx)
         out.append(IfReading(
-            if_index=idx, name=str(name)[:128], alias=(str(a)[:256] or None) if a is not None else None,
+            if_index=idx, name=_text(name)[:128], alias=(_text(a)[:256] or None) if a is not None else None,
             speed_mbps=int(speed[idx]) if idx in speed else None,
             oper_up=int(oper.get(idx, 2)) == 1,
             in_octets=int(hc_in[idx]) if idx in hc_in else None,
@@ -220,21 +245,36 @@ async def poll_all(db: AsyncSession) -> dict:
     # （PostgreSQL の idle in transaction を避ける）。rollback() では読み込んだ設定が失効して後で読めなくなるため
     # commit() で閉じる（セッションは expire_on_commit=False なので、下で s の属性をそのまま更新できる）
     await db.commit()
-    engine = SnmpEngine()
     sem = asyncio.Semaphore(MAX_CONCURRENT)
+    shared: SnmpEngine | None = None  # v2c の機器で共有するエンジン
 
     async def one(t: SnmpTarget):
+        nonlocal shared
         async with sem:
+            # SNMPv3 は機器ごとに別の SnmpEngine を使う。共有すると、pysnmp が認証情報をユーザー名で覚えるため、
+            # 同じユーザー名で違うパスワードの機器を同時に取得したときに鍵が入れ替わり、認証に失敗する。
+            # v2c は共有する（エンジンの作成は同期で時間がかかり、台数分作るとイベントループが止まる）
+            own = None
             try:
+                if t.version == "3":
+                    engine = own = SnmpEngine()
+                else:
+                    engine = shared = shared or SnmpEngine()
                 readings, read_at = await poll_interfaces(t, engine)
                 return t, (readings, read_at), None
+            except PyAsn1Error as e:  # 設定の値が SNMP の型に合わない。文面に鍵などが入りうるので型の名前だけ残す
+                return t, None, type(e).__name__
             except Exception as e:  # noqa: BLE001 - 1台の失敗で全体を止めない
                 return t, None, str(e) or type(e).__name__
+            finally:
+                if own is not None:
+                    own.close_dispatcher()
 
     try:
         results = await asyncio.gather(*(one(t) for t in targets))
     finally:
-        engine.close_dispatcher()
+        if shared is not None:
+            shared.close_dispatcher()
     ok = failed = samples = 0
     by_id = {s.device_id: s for s, _ in rows}
     for t, got, err in results:

@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.credential_profiles import fits_encrypted
 from app.api.deps import get_current_user, require
 from app.core.database import get_db
 from app.core.permissions import Perm
@@ -41,7 +42,9 @@ Host = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256, pattern=r"^[A-Za-z0-9.:_\-\[\]%]+$")
 ]
 Username = Annotated[str, StringConstraints(min_length=1, max_length=128)]
-Secret = Annotated[str, StringConstraints(max_length=100)]  # 暗号化後に VARCHAR(256) に収まる長さ
+# 暗号化後に列へ収まる長さ
+Secret = Annotated[str, StringConstraints(max_length=100),
+                   fits_encrypted(JumpHost.__table__.c.password, JumpHost.__table__.c.key_passphrase)]
 PrivateKey = Annotated[str, StringConstraints(max_length=MAX_PRIVATE_KEY_LENGTH)]
 Port = Annotated[int, Field(ge=1, le=65535)]
 

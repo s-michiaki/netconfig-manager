@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api, errorMessage } from "../api/client";
 import { PERM, useAuth } from "../auth";
@@ -6,6 +6,7 @@ import { CsvButton } from "../components/CsvButton";
 import { downloadCsv } from "../fileDownload";
 import HelpLink from "../components/HelpLink";
 import { useModalA11y } from "../useModal";
+import { useLatest } from "../useLatest";
 
 /**
  * 脆弱性・サポート期限: 機器の OS バージョンを、ベンダーの勧告（Palo Alto・Fortinet）・悪用確認済み一覧（CISA KEV）・
@@ -191,19 +192,34 @@ function MatchesTab({ groups, canWrite, deviceId, onDevice, notListed }: {
   if (page.key !== filterKey) setPage({ key: filterKey, offset: 0 });
   const offset = page.key === filterKey ? page.offset : 0;
   const setOffset = (n: number) => setPage({ key: filterKey, offset: n });
+  const latest = useLatest();
   const load = useCallback(() => {
+    const current = latest();
     api.get<MatchList>("/vulns/matches", { params: toQuery({ ...params(), limit: PAGE, offset }) })
-      .then((r) => { setData(r.data); setError(""); })
-      .catch((e) => setError(errorMessage(e)));
-  }, [params, offset]);
+      .then((r) => {
+        if (!current()) return; // 条件を変える前の応答
+        const { total } = r.data;
+        if (offset > 0 && offset >= total) {
+          // 確認済みにするなどで最後のページが空になった: 残っている最後のページへ戻る（読み直しは effect が行う）
+          setPage({ key: JSON.stringify(params()), offset: Math.max(0, Math.floor((total - 1) / PAGE)) * PAGE });
+          return;
+        }
+        setData(r.data);
+        setError("");
+      })
+      .catch((e) => { if (current()) setError(errorMessage(e)); });
+  }, [params, offset, latest]);
   useEffect(() => { load(); }, [load]);
+  // 操作（通信）のあとの読み直しは、その時点の絞り込みとページで行う
+  const loadRef = useRef(load);
+  loadRef.current = load;
 
   const unack = async (m: Match) => {
     setError("");
     try {
       await api.post(`/vulns/matches/${m.id}/unack`);
       setMessage(`${m.device_name} の ${m.advisory.ext_id} を未確認に戻しました`);
-      load();
+      loadRef.current();
     } catch (e) {
       setError(errorMessage(e));
     }
@@ -250,7 +266,14 @@ function MatchesTab({ groups, canWrite, deviceId, onDevice, notListed }: {
           </button>
         )}
         <span style={{ flex: 1 }} />
-        <CsvButton onClick={() => downloadCsv("/vulns/matches/export", toQuery(params()), "vulns.csv")} />
+        <CsvButton onClick={async () => {
+          setError("");
+          try {
+            await downloadCsv("/vulns/matches/export", toQuery(params()), "vulns.csv");
+          } catch (e) {
+            setError(errorMessage(e));
+          }
+        }} />
       </div>
       {error && <p className="form-error">{error}</p>}
       {message && <p className="review-message">{message}</p>}
@@ -349,7 +372,7 @@ function MatchesTab({ groups, canWrite, deviceId, onDevice, notListed }: {
         </div>
       )}
       {ack && <AckModal match={ack} onClose={() => setAck(null)}
-        onDone={() => { setMessage(`${ack.device_name} の ${ack.advisory.ext_id} を確認済みにしました`); setAck(null); load(); }} />}
+        onDone={() => { setMessage(`${ack.device_name} の ${ack.advisory.ext_id} を確認済みにしました`); setAck(null); loadRef.current(); }} />}
     </>
   );
 }
