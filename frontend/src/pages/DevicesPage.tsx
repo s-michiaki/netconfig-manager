@@ -200,8 +200,8 @@ function DeviceModal({
           </p>
         )}
         <div className="form-group">
-          <label className="form-label">ホスト名（識別名）</label>
-          <input value={form.name} onChange={(e) => set("name", e.target.value)} />
+          <label className="form-label" htmlFor="dev-name">ホスト名（識別名）</label>
+          <input id="dev-name" value={form.name} onChange={(e) => set("name", e.target.value)} />
         </div>
         <div className="form-group">
           <label className="form-label" htmlFor="dev-group">グループ</label>
@@ -226,13 +226,13 @@ function DeviceModal({
             onPendingChange={setTagPending} />
         </div>
         <div className="form-group">
-          <label className="form-label">IPアドレス / FQDN</label>
-          <input value={form.hostname} onChange={(e) => set("hostname", e.target.value)} disabled={lockTarget} />
+          <label className="form-label" htmlFor="dev-host">IPアドレス / FQDN</label>
+          <input id="dev-host" value={form.hostname} onChange={(e) => set("hostname", e.target.value)} disabled={lockTarget} />
         </div>
         <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 10 }}>
           <div className="form-group">
-            <label className="form-label">プラットフォーム</label>
-            <select value={form.platform} onChange={(e) => set("platform", e.target.value)}>
+            <label className="form-label" htmlFor="dev-platform">プラットフォーム</label>
+            <select id="dev-platform" value={form.platform} onChange={(e) => set("platform", e.target.value)}>
               {!platformInfo && <option value={form.platform}>{form.platform}</option>}
               {platformGroups.map(([vendor, list]) => (
                 <optgroup key={vendor} label={vendor}>
@@ -242,16 +242,16 @@ function DeviceModal({
             </select>
           </div>
           <div className="form-group">
-            <label className="form-label">SSHポート</label>
-            <input type="number" min={1} max={65535} value={form.port} onChange={(e) => set("port", +e.target.value)}
+            <label className="form-label" htmlFor="dev-port">SSHポート</label>
+            <input type="number" id="dev-port" min={1} max={65535} value={form.port} onChange={(e) => set("port", +e.target.value)}
               disabled={lockTarget} />
           </div>
         </div>
         {platformInfo?.note && <p className="form-hint platform-note">ⓘ {platformInfo.note}</p>}
         <div className="form-group">
-          <label className="form-label">接続経路</label>
+          <label className="form-label" htmlFor="dev-route">接続経路</label>
           <div style={{ display: "flex", gap: 8 }}>
-            <select value={form.jump_host_id} disabled={lockTarget}
+            <select id="dev-route" value={form.jump_host_id} disabled={lockTarget}
               onChange={(e) => { set("jump_host_id", e.target.value); setReach(null); }}>
               <option value="">直接接続</option>
               {jumpHosts.map((j) => <option key={j.id} value={j.id}>踏み台経由: {j.name}（{j.hostname}）</option>)}
@@ -321,10 +321,10 @@ function DeviceModal({
           </div>
           <p className="section-label" style={{ marginTop: 6 }}>認証（パスワード・SSH秘密鍵のどちらか、または両方）</p>
           <div className="form-group">
-            <label className="form-label">
+            <label className="form-label" htmlFor="dev-pw">
               パスワード{ownSaved && device.has_password ? "（設定済み。変更時のみ入力）" : ""}
             </label>
-            <input type="password" autoComplete="new-password" value={form.password}
+            <input type="password" id="dev-pw" autoComplete="new-password" value={form.password}
               onChange={(e) => set("password", e.target.value)} disabled={form.clear_password} />
             {ownSaved && device.has_password && (
               <label className="form-check" style={{ marginTop: 6 }}>
@@ -334,10 +334,11 @@ function DeviceModal({
             )}
           </div>
           <div className="form-group">
-            <label className="form-label">
+            <label className="form-label" htmlFor="dev-key">
               SSH秘密鍵（OpenSSH / PEM 形式）{ownSaved && device.has_private_key ? `— 設定済み: ${device.key_info ?? ""}` : "（任意）"}
             </label>
             <textarea
+              id="dev-key"
               className="mono"
               rows={4}
               value={form.private_key}
@@ -363,8 +364,8 @@ function DeviceModal({
           </div>
           {(form.private_key || (ownSaved && device.has_private_key && !form.clear_private_key)) && (
             <div className="form-group">
-              <label className="form-label">鍵のパスフレーズ（鍵が保護されている場合）</label>
-              <input type="password" autoComplete="new-password" value={form.key_passphrase}
+              <label className="form-label" htmlFor="dev-passphrase">鍵のパスフレーズ（鍵が保護されている場合）</label>
+              <input type="password" id="dev-passphrase" autoComplete="new-password" value={form.key_passphrase}
                 onChange={(e) => set("key_passphrase", e.target.value)} />
             </div>
           )}
@@ -372,10 +373,10 @@ function DeviceModal({
             <p className="form-error">パスワードとSSH秘密鍵の少なくとも一方が必要です</p>
           )}
           <div className="form-group">
-            <label className="form-label">
+            <label className="form-label" htmlFor="dev-enable">
               Enableシークレット（任意{ownSaved && device.has_enable_secret ? "・設定済み。変更時のみ入力" : ""}）
             </label>
-            <input type="password" autoComplete="new-password" value={form.enable_secret}
+            <input type="password" id="dev-enable" autoComplete="new-password" value={form.enable_secret}
               onChange={(e) => set("enable_secret", e.target.value)} disabled={form.clear_enable_secret} />
             {ownSaved && device.has_enable_secret && (
               <label className="form-check" style={{ marginTop: 6 }}>
@@ -388,8 +389,8 @@ function DeviceModal({
           </>
         )}
         <div className="form-group">
-          <label className="form-label">応答待ち時間（秒・任意）</label>
-          <input type="number" min={10} max={600} value={form.read_timeout}
+          <label className="form-label" htmlFor="dev-timeout">応答待ち時間（秒・任意）</label>
+          <input type="number" id="dev-timeout" min={10} max={600} value={form.read_timeout}
             placeholder={`空欄で既定値${defaultTimeout ? `（${defaultTimeout}秒）` : ""}`}
             onChange={(e) => set("read_timeout", e.target.value)} />
           <p style={{ fontSize: 11, marginTop: 4, color: timeoutValid ? "var(--color-muted)" : "var(--color-danger)" }}>
@@ -399,8 +400,8 @@ function DeviceModal({
           </p>
         </div>
         <div className="form-group">
-          <label className="form-label">説明（任意）</label>
-          <input value={form.description} onChange={(e) => set("description", e.target.value)} />
+          <label className="form-label" htmlFor="dev-desc">説明（任意）</label>
+          <input id="dev-desc" value={form.description} onChange={(e) => set("description", e.target.value)} />
         </div>
         <label className="form-check" style={{ marginBottom: 14 }}>
           <input type="checkbox" checked={form.is_active} onChange={(e) => set("is_active", e.target.checked)} />
@@ -910,7 +911,7 @@ export default function DevicesPage() {
             </select>
           )}
           {tagFilter.length > 0 && (
-            <span className="tag-chips tag-filter-active" aria-label="絞り込み中のタグ">
+            <span role="group" className="tag-chips tag-filter-active" aria-label="絞り込み中のタグ">
               {tagFilter.map((t) => (
                 <span key={t} className="tag-chip">
                   {t}

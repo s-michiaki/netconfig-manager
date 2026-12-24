@@ -177,3 +177,18 @@ def test_rootless_warning(osb, tmp_path):  # noqa: F811
     r = installed_env(osb, tmp_path, FAKE_PS_RC="125", FAKE_UID="1000", no_sudo=True)
     assert "[WARN] rootless Podman は既定で" in r.stdout
     assert "setup.sh は root で導入するので、setup.sh を使う場合は関係ありません" in r.stdout
+
+
+def test_checks_ports_from_env_and_options(osb, tmp_path):  # noqa: F811
+    """選んだポートを調べる: -p・-s、無ければ .env、どちらも無ければ 80・443"""
+    from test_proxy_scripts import stub
+    for n, body in (("ss", FAKE_SS), ("podman", FAKE_PODMAN), ("id", FAKE_ID)):
+        stub(osb.dir / "stubs" / n, body)
+    inst = tmp_path / "netconfig-manager"
+    inst.mkdir()
+    (inst / ".env").write_text('HTTP_PORT="8080"\r\nHTTPS_PORT=8443\n')
+    kw = {"INSTALL_DIR": str(inst), "PROJECT_NAME": "netconfig-manager"}
+    out = check(osb, **kw).stdout
+    assert "ポート 8080 " in out and "ポート 8443 " in out and "ポート 80 " not in out
+    out = check(osb, args=("-p", "9080", "-s", "9443"), **kw).stdout
+    assert "ポート 9080 " in out and "ポート 9443 " in out and "8080" not in out

@@ -140,7 +140,7 @@ class Settings(BaseSettings):
     LOGIN_MAX_FAILURES: int = 5  # 同じユーザー名・同じ接続元からの失敗の上限
     LOGIN_MAX_FAILURES_PER_IP: int = 20  # 同じ接続元からの失敗の上限（ユーザー名を問わない）
     LOGIN_FAILURE_WINDOW_MIN: int = 10  # 失敗を数える期間（分）
-    LOGIN_LOCK_MIN: int = 15  # 上限に達したときにログインを止める時間（分）
+    LOGIN_LOCK_MIN: int = 15  # 上限に達したときにログインを止める時間（分。数える期間の残りのほうが長ければ、その終わりまで）
     # API トークン（app/services/api_tokens.py）。false にすると、発行も、発行済みのトークンでの API の利用もできない
     API_TOKENS_ENABLED: bool = True
     # API の一覧（/docs）と OpenAPI のスキーマ（/openapi.json）を backend で出すか。既定は出さない（ログインなしで見られるため）。
@@ -168,6 +168,8 @@ class Settings(BaseSettings):
     AUDIT_HASH_CHAIN: bool = False
     # アクティビティログ（収集の結果など）の保持日数。スケジュール収集の「変更なし」で件数が増えやすいため短め
     ACTIVITY_LOG_RETENTION_DAYS: int = Field(default=90, ge=0)
+    # 収集ログ（収集のたびの成功・失敗）の保持日数。既定の 0 は消さない。機器ごとの最後の成功・最後の失敗は、過ぎても残す
+    COLLECT_LOG_RETENTION_DAYS: int = Field(default=0, ge=0)
     # 収集で変更が無かったときも記録するか（False なら変更あり・失敗などだけ記録）
     ACTIVITY_LOG_UNCHANGED: bool = True
 

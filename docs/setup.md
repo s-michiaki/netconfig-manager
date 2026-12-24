@@ -23,7 +23,7 @@
 | Ubuntu 24.04 LTS | スクリプトは対応済み。**実機での導入は未確認** | apt・ufw・AppArmor |
 | RHEL 10・Rocky Linux 10・CentOS Stream 10 | 同じ手順で動く想定（AlmaLinux 以外は実機で確認していません。判定は ok） | dnf（podman-compose は EPEL）・firewalld・SELinux |
 | Debian 12 以降 | 未確認（Ubuntu と同じ手順で試します。実行時に警告を出します） | apt・ufw・AppArmor |
-| 上記以外 | 対象外 | `setup.sh` は dnf が無ければ止まります。`check_env.sh` は警告を出します |
+| 上記以外 | 対象外 | `setup.sh` は（dnf があっても）対象外の OS と判定して、パッケージを入れる前に止まります。`check_env.sh` は警告を出します |
 
 - `scripts/` のスクリプト（`setup.sh`・`check_env.sh`・`import_cert.sh`・`backup.sh`・`restore.sh`・`collect_logs.sh`）は、同じものを両方の OS で使います。OS の判定と、OS ごとに違う操作（パッケージの導入・ファイアウォール）は `scripts/lib/os.sh` の 1 か所にまとめています（`/etc/os-release` の `ID`・`VERSION_ID`・`ID_LIKE` で判定）
 - AlmaLinux / RHEL 10 系での動きは変えていません（分岐を足しただけです）。ただし `setup.sh` だけをダウンロードして初回に実行したときは、リポジトリが無く OS の共通部品（`lib/os.sh`）を読めないため、先に git を入れてリポジトリを取得してから読み込みます（取得の前に、`/etc/os-release` で明らかに対象外の OS なら止まります。リポジトリの中の `setup.sh` も、対象外の OS なら、パッケージを入れる前に止まります）
@@ -64,12 +64,13 @@ bash setup.sh
   - backend・worker・beat は root 以外（uid・gid 10001）で動きます（v1.73.0 から。[「コンテナの権限」](security.md#コンテナの権限)）。ビルドのあと・作り直しの前に、コンフィグ履歴・known_hosts・ターミナルの記録のボリュームの中身の所有者を uid 10001 に合わせます（root で動いていた版からの更新の 1 回だけ。その間はアプリのコンテナを止めます。合っていれば確かめるだけ）。合わせられなかったときは、作り直さずに止まり、いまの状態と再実行の方法を表示します（もう一度実行すれば続きから合わせます）。`certs-outbound/` の CA の証明書（`.pem`・`.crt`・`.cer`。`.env` の `OUTBOUND_CA_FILE` が指すファイルは拡張子を問いません）は、アプリが読めるようにほかの人の読む権限を付けます。ボリュームの名前は、既存のコンテナの label のプロジェクト名から決めます（設置場所の名前と違えば警告）。起動のあと、backend・worker のコンテナが見つからない、または 3 つの置き場所に書き込めないときは、直し方を表示して異常終了します。最後に、3 つのコンテナが root 以外で動いているかを確かめます。前の版へ戻す手順は[「前の版へ戻す」](operations.md#前の版へ戻す)
   - 取り直したイメージの作成日時は「システム状態」の「コンテナのイメージ」に表示します。OS や PostgreSQL などのセキュリティ修正を取り込むため、**月に 1 回程度は `setup.sh` を実行してください**
   - 更新では何も聞きません。ポートは `.env` の `HTTP_PORT`・`HTTPS_PORT` をそのまま使います
-  - ポートや IP アドレスを聞き直したいときは `bash scripts/setup.sh --reconfigure`
+  - ポートや IP アドレスを聞き直したいときは `bash scripts/setup.sh --reconfigure`。通知のリンク先（`.env` の `PUBLIC_URL`）は、IP アドレスかポートを実際に変えたときだけ扱います（全部 Enter なら触れません）。前の設定から自動で作った値なら新しい値に更新し、手で変えた値は変えずに警告します。自動で設定した値は `/root/netconfig-manager-backup/public-url-auto` に控え、今の値が控えと同じなら、そのホスト（入力したホスト名など）が IP 欄の既定になります（サーバーの IP アドレスが変わったときは、新しい値を入力してください）。控えの無い以前の導入で、手で変えた値と区別できないときは、変えずに警告します
+  - 初回に手で入力する `ADMIN_USERNAME`・`ADMIN_PASSWORD` には、空白・`$`・引用符・バックスラッシュ・制御文字は使えません（`.env` で別の値として読まれるため、入力し直しを求めます）
   - `git pull` で `setup.sh` 自身が更新されたときは、新しい内容で自動的に最初からやり直します（2 回実行する必要はありません）
   - ビルドと作り直し（プロキシの引き継ぎ・追加の CA の `build-ca/` への配置・`OS_UPGRADE`・出力の伏せ字・起動にはプロキシを渡さない）は `scripts/lib/compose.sh` にまとめてあり、`import_cert.sh`・`restore.sh` も同じ手順を使います。ビルドや作り直し（`up -d --force-recreate`）が失敗したときは、どこで止まったか・ログの見方・再実行の方法を表示します
   - 最後の「✅ 完了」は、画面の応答と自己診断（worker・スケジューラー）を確かめた印です。backend のコンテナが見つからず自己診断をしなかったときは「⚠ 完了（自己診断は未実施…）」と表示します。証明書（`certs/`）があるのに HTTPS で応答しないとき（証明書を読み込めず HTTP で起動したとき）は警告を出します
   - 入力した IP アドレスは、URL と `.env` に入るので、英数字と `.` `:` `-` だけを受け付けます（`import_cert.sh` も同じ）
-- 導入前の環境確認だけを行う場合は `bash scripts/check_env.sh`（`-d`・`-j`・`-f` で渡す機器・踏み台の宛先は、ホスト名・IP アドレスの形（`HOST`・`HOST:PORT`・`[IPv6]:PORT`。IPv6 はゾーンつき `fe80::1%eth0` も可。ホスト名は英数字と `.` `_` `-`）だけを受け付け（形の違うものは、値ではなく「ファイルの何行目」「-d の何個目」で示します）、コマンドの文字列には埋め込まずに接続します。他人が作った一覧のファイルでも、中身がコマンドとして動くことはありません）
+- 導入前の環境確認だけを行う場合は `bash scripts/check_env.sh`（調べるポートは `-p HTTP`・`-s HTTPS` の指定、無ければ `.env` の値、無ければ 80・443。`setup.sh` は選んだポートを渡します。`-d`・`-j`・`-f` で渡す機器・踏み台の宛先は、ホスト名・IP アドレスの形（`HOST`・`HOST:PORT`・`[IPv6]:PORT`。IPv6 はゾーンつき `fe80::1%eth0` も可。ホスト名は英数字と `.` `_` `-`）だけを受け付け（形の違うものは、値ではなく「ファイルの何行目」「-d の何個目」で示します）、コマンドの文字列には埋め込まずに接続します。他人が作った一覧のファイルでも、中身がコマンドとして動くことはありません）
 - OS ごとの違い:
 
 | 項目 | AlmaLinux / RHEL 10 系 | Ubuntu 24.04 LTS（実機未確認） |
@@ -237,6 +238,7 @@ bash /opt/netconfig-manager/scripts/import_cert.sh
 - HTTPS 対応前の構成で動いている・`HTTPS_PORT` や `PUBLIC_URL` を変えた場合は、コンテナを作り直します。手順は `setup.sh` と同じ（`scripts/lib/compose.sh`: プロキシの環境変数をビルドに引き継ぎ、追加の CA を `build-ca/` に置き、`OS_UPGRADE` を渡す。起動にはプロキシを渡さず、`podman-compose` の出力の秘密は伏せる。DB・コンフィグ履歴は保持）。イメージの取り直し（`podman pull`）だけは行いません（`setup.sh` で行います）。プロキシの設定（`.env` の `OUTBOUND_PROXY` など）は `setup.sh` と同じ読み方で、形式が正しくなければ証明書・`.env` に触れる前に止まります
 - 作り直し（ビルド・起動）が失敗したときは、証明書の配置と `.env` の変更は済んでいてコンテナは古いままであることと、ログの見方・再実行の方法（`setup.sh` で作り直す）を表示して止まります
 - 証明書を再発行したときも、同じスクリプトをもう一度実行してください
+- `PUBLIC_URL` が空か `http://`（手で書いたホスト名を含む）なら、IP 欄のホストの HTTPS の URL にします。すでに `https://` のときは、IP アドレスか `HTTPS_PORT` を実際に変えたときだけ扱い、前の設定から自動で作った値なら更新、手で変えた値は変えずに警告します（控えが無く、実行前に証明書が無かったときは変えません）
 - `.env`（`HTTPS_PORT`・`PUBLIC_URL`）を変える前に、`setup.sh` と同じ場所（`/root/netconfig-manager-backup/env-<日時>`。root のみ読める 600）へ控えを取ります。`.env` の `HTTP_PORT`・`HTTPS_PORT`・`PUBLIC_URL` は `setup.sh` と同じ読み方（前後の引用符と CR を除く）で、`HTTP_PORT="80` のように引用符が片方だけの値は不正として、何も変えずに止まります。`scripts/lib/os.sh`（`ncm_env_get`・`ncm_backup_env`）が古いままスクリプトだけ新しい場合も、`.env` に触れる前に止まります
 - 証明書が読み込めない状態で起動した場合は、既定では画面に入れなくならないよう HTTP で起動します（nginx のログに理由を出力）。HTTP へ切り替えずに止めるには、下の「HTTPS の必須化」
 - HTTP に戻す場合は `certs/server.crt`・`certs/server.key` を削除して frontend コンテナを再起動（`HTTPS_REQUIRED=true` にしているなら、先に `false` に戻して `setup.sh` を実行）
@@ -274,13 +276,12 @@ bash /opt/netconfig-manager/scripts/import_cert.sh
 # - config_repo:/app/configs:z
 ```
 
-### systemd サービス化
+### 再起動後の自動起動（systemd）
+
+`setup.sh` は `podman-restart.service` を有効にします（サーバーの再起動後にコンテナを起動する仕組み）。これとは別のサービス（`podman generate systemd` で作るユニットなど）を登録しないでください。同じコンテナを二重に起動するおそれがあります。手で導入した場合は、次の 1 行で有効にします（Ubuntu 24.04 は、上の「Ubuntu 24.04 LTS で使う」のドロップインも必要です）。
 
 ```bash
-# podman-compose を systemd サービスとして登録
-sudo podman generate systemd --new --name netconfig-manager \
-  > /etc/systemd/system/netconfig-manager.service
-sudo systemctl enable --now netconfig-manager
+sudo systemctl enable --now podman-restart.service
 ```
 
 ### firewalld ポート開放

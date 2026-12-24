@@ -679,7 +679,7 @@ function SessionsTab() {
           <div className="table-scroll">
             <table className="data-table audit-table">
               <thead>
-                <tr><th>開始</th><th>接続時間</th><th>ユーザー</th><th>機器</th><th>経由</th><th>終了</th><th>記録</th><th /></tr>
+                <tr><th>開始</th><th>接続時間</th><th>ユーザー</th><th>機器</th><th>経由</th><th>終了</th><th>記録</th><th aria-label="操作" /></tr>
               </thead>
               <tbody>
                 {page.items.map((s) => (

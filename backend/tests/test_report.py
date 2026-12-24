@@ -1029,6 +1029,54 @@ def test_send_now_api(ctx, world, firsts, sent):
     assert "SECRETTOKEN2" not in r3.text
 
 
+def test_send_now_is_recorded_like_periodic_sends(ctx, world, firsts, sent, monkeypatch):
+    """「いま送る」の結果も、アクティビティ（手動の印つき）と、通知設定の最後の送信・最後のエラーに残る。
+    定期の送信の記録（report_sends）には入れない（同じ期間の定期の送信を止めないため）"""
+    _calls, fail = sent
+    c, u = ctx["c"], ctx["user"]("operator")
+    hook = D.format(nid(), "SECRET" + "TOKEN3")
+    put_me(ctx, u, discord_webhook=hook, report="weekly")
+
+    def send(status=200):
+        monkeypatch.setattr(report, "take_send_slot", _no_wait)
+        r = c.post("/api/notifications/me/report", params={"period": "week"}, headers=u["h"])
+        assert r.status_code == status
+
+    def state():
+        async def go():
+            async with AsyncSessionLocal() as db:
+                s = (await db.execute(select(NotificationSetting).where(
+                    NotificationSetting.owner_type == "user", NotificationSetting.owner_id == u["id"]))).scalar_one()
+                n = (await db.execute(select(func.count()).select_from(ReportSend).where(
+                    ReportSend.setting_id == s.id))).scalar_one()
+                acts = (await db.execute(select(ActivityLog).where(ActivityLog.actor == u["name"])
+                                         .order_by(ActivityLog.at))).scalars().all()
+                return s.last_sent_at, s.last_error, n, [(a.event, a.message, a.detail) for a in acts]
+        return run(go())
+
+    async def _no_wait(user_id):
+        return 0
+    send()
+    at, err, n, acts = state()
+    assert at is not None and err is None and n == 0
+    assert [a[0] for a in acts] == ["notify.sent"] and "手動" in acts[0][1] and json.loads(acts[0][2])["manual"] is True
+    fail["discord"] = "Webhook が無効です（HTTP 404）"
+    send()
+    _, err, n, acts = state()
+    assert err == "Discord: Webhook が無効です（HTTP 404）" and n == 0
+    assert acts[-1][0] == "notify.failed" and "手動" in acts[-1][1] and "HTTP 404" in acts[-1][1]
+    assert "TOKEN3" not in json.dumps(acts)
+
+    async def boom(*a, **kw):
+        raise RuntimeError("秘密の文字列")
+    monkeypatch.setattr(report, "build_report", boom)
+    with pytest.raises(RuntimeError):
+        send()
+    _, err, _, acts = state()
+    assert err == "定期レポートの作成に失敗しました（RuntimeError）" and "手動" in acts[-1][1]
+    assert "秘密の文字列" not in json.dumps(acts, ensure_ascii=False)
+
+
 def test_send_now_slot_falls_back_to_memory_without_redis(monkeypatch):
     from redis.exceptions import RedisError
 
@@ -1569,3 +1617,14 @@ def test_discord_field_length_is_judged_after_breaking_links(monkeypatch):
     dc = report.build_payload("discord", fake_report())
     assert steps[0] == report.TOP_STEPS[0] and steps[-1] == 0  # 上位の件数を減らして収めた
     assert dc["embeds"][0]["fields"][0]["value"] == "短い"
+
+
+def test_retention_note_for_collect_logs(monkeypatch):
+    """収集ログの保持期間が集計の期間より短いときだけ注記する（0 は消さないので出さない）"""
+    start, now = datetime(2026, 2, 1, tzinfo=JST), report.to_utc(NOW)
+    monkeypatch.setattr(settings, "ACTIVITY_LOG_RETENTION_DAYS", 0)
+    monkeypatch.setattr(settings, "AUDIT_LOG_RETENTION_DAYS", 0)
+    for days, n in ((0, 0), (62, 0), (10, 1)):
+        monkeypatch.setattr(settings, "COLLECT_LOG_RETENTION_DAYS", days)
+        notes = report._retention_notes(start, now)
+        assert len(notes) == n and all("収集ログ" in x and "10 日" in x for x in notes)

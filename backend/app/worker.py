@@ -3,8 +3,8 @@ Celeryワーカー定義
 - collect_device_config: 単一デバイスのコンフィグ収集タスク
 - collect_all_devices: 全デバイスの一括収集タスク
 - dispatch_due_schedules: beat から毎分起動され、DBのスケジュールに従って収集を投入する
-- purge_audit_logs: beat から毎日起動され、保持期間を過ぎた監査ログ・ターミナル記録・コマンド実行の結果を削除する
-  （失効・期限切れから 30 日を過ぎた API トークンも）
+- purge_audit_logs: beat から毎日起動され、保持期間を過ぎた監査ログ・ターミナル記録・アクティビティ・収集ログ・
+  Ping監視の結果・コマンド実行の結果・定期レポートの送信の記録を削除する（失効・期限切れから 30 日を過ぎた API トークンも）
 - audit_chain_tick: 監査ログのハッシュの連鎖を埋め、syslog へ転送し、1 日 1 回連鎖を検証する（30 秒ごと。
   AUDIT_HASH_CHAIN・AUDIT_SYSLOG_HOST が無効なら何もしない。services/audit_chain.py）
 - run_command_device: コマンド実行（表示コマンドの一括実行）の機器 1 台ぶん。実行前にもう一度コマンドを検証する
@@ -95,6 +95,7 @@ from app.services.config_service import (
     collect_config_sync,
     describe_failure,
     head_commit_hash,
+    head_commit_record,
 )
 from app.services.connection import load_connection_info
 from app.services.ignore_rules import SKIP_TIMEOUT, SKIP_TOO_HEAVY, SKIP_UNAVAILABLE, WARN_RATIO
@@ -263,6 +264,11 @@ SCHEDULE_WINDOW = timedelta(seconds=90)
 SCHEDULE_CATCHUP = timedelta(hours=1)
 # スケジュールごとの「最後に判定した時刻」（Redis のハッシュ。スケジュール ID → UNIX 時刻）
 SCHEDULE_CHECKED_KEY = "netconfig:schedule-checked"
+# 実行できなかった予定の記録（_record_missed）: 同じスケジュールの記録の間隔、まとめている分の置き場所と期限、数える上限
+MISSED_RECORD_INTERVAL = timedelta(hours=1)
+SCHEDULE_MISSED_PREFIX = "netconfig:schedule-missed:"
+SCHEDULE_MISSED_TTL = 7 * 86400
+MISSED_COUNT_MAX = 1000
 VULN_FETCH_LOCK_TIMEOUT = 1800  # 脆弱性の取得の最大（vuln_service.MAX_FETCH_SECONDS = 約 16 分）より長くする（テストで確認）
 # 同じ機器へ SSH で入る処理（コンフィグ収集・コマンド実行・FW ヒット数の取得）は1つずつにする。
 # FortiGate は接続のたびに console の output を変えて終了時に戻すため、重なると片方の出力がページングで止まる。
@@ -457,6 +463,13 @@ async def _save_result(
             record(db, "collect.changed", f"コンフィグの変更を検出しました（+{result.added} / -{result.removed} 行）",
                    detail={"commit": result.commit_hash, "added": result.added, "removed": result.removed,
                            "seconds": seconds}, **kw)
+        elif lost := await _restore_snapshot(db, device_id):
+            what = (f"前回までに取得した最初のコンフィグ（{lost['added']} 行）" if lost["first"]
+                    else f"前回までに検出したコンフィグの変更（+{lost['added']} / -{lost['removed']} 行）")
+            record(db, "collect.first" if lost["first"] else "collect.changed",
+                   f"{what}の記録がデータベースに無かったため、世代の一覧に補いました（今回の変更はありません）",
+                   detail={"commit": lost["commit_hash"], "added": lost["added"], "removed": lost["removed"],
+                           "restored": True, "seconds": seconds}, **kw)
         elif settings.ACTIVITY_LOG_UNCHANGED:
             record(db, "collect.unchanged", "変更はありませんでした", detail={"seconds": seconds}, **kw)
         for sk in result.ignore_skipped:
@@ -486,6 +499,25 @@ async def _save_result(
             result.unsaved_notify = await _save_startup(db, device_id, result.startup, kw)
         await db.commit()
         return inventory_changes
+
+
+async def _restore_snapshot(db: AsyncSession, device_id: str) -> dict | None:
+    """最新の世代（Git のコミット）に対応する config_snapshots の行が無ければ補い、その値を返す（あれば None）
+
+    「変更なし」の回に呼ぶ。コミットのあと DB への保存に失敗すると、次からは「変更なし」になり、行の無い世代が
+    変更の一覧・確認に出ないままになるため
+    """
+    head = head_commit_hash(device_id)
+    if head is None or (await db.execute(select(ConfigSnapshot.id).where(
+            ConfigSnapshot.device_id == device_id, ConfigSnapshot.commit_hash == head).limit(1))).first():
+        return None
+    lost = head_commit_record(device_id)
+    if lost is None:
+        return None
+    logger.warning("世代の行が無かったため補いました device=%s commit=%s", device_id, head)
+    db.add(ConfigSnapshot(device_id=device_id, commit_hash=lost["commit_hash"], collected_at=lost["collected_at"],
+                          lines_added=lost["added"], lines_removed=lost["removed"], triggered_by=lost["triggered_by"]))
+    return lost
 
 
 async def _save_inventory(db: AsyncSession, device_id: str, facts: dict, kw: dict) -> list[list[str]]:
@@ -671,7 +703,8 @@ def collect_device_config(
     keeper.hold("collect", lock)
     will_retry = wait_for_ssh = False
     device = None
-    collect_state.mark(_redis(), device_id, "running", triggered_by, owner=owner)
+    running = collect_state.RunningMark(r, device_id, triggered_by, owner)
+    keeper.hold("state", running)  # 「収集中」の印も、ロックと同じ間隔で延ばす
     try:
         device = _run_async(_get_device(device_id))
         if not device:
@@ -754,6 +787,7 @@ def collect_device_config(
     except _WaitForLock:
         pass  # 後片付け（finally）のあとで再試行に回す
     finally:
+        keeper.release(running)  # 先に延長を止める（消した印を書き直さないように）
         # やり直す場合は「再試行待ち」、SSH ロックを待つ場合は「収集待ち」、それ以外（成功・失敗・例外）は状態を消す
         if will_retry:
             collect_state.mark(_redis(), device_id, "retry", triggered_by, owner=owner)
@@ -1249,6 +1283,7 @@ def resume_compliance_checks() -> int:
 async def _purge() -> dict:
     async with _sessionmaker()() as db:
         result = await purge_old(db)
+        result["collect_logs"] = await collect_state.purge_logs(db)  # 機器ごとの最後の成功・失敗は残す
         result["ping_results"] = await ping_monitor_svc.purge(db)
         result["command_runs"] = await command_run_svc.purge_old_runs(db)
         result["api_tokens"] = await api_tokens_svc.purge_old(db)  # 失効・期限切れから 30 日を過ぎた API トークン
@@ -1393,7 +1428,7 @@ def fetch_vulns(force: bool = False):
 
 @celery_app.task
 def purge_audit_logs():
-    """保持期間（AUDIT_LOG_RETENTION_DAYS / TERMINAL_LOG_RETENTION_DAYS）を過ぎた記録を削除する"""
+    """保持期間（AUDIT_LOG_RETENTION_DAYS・COLLECT_LOG_RETENTION_DAYS など、記録ごとの設定）を過ぎた記録を削除する"""
     result = _run_async(_purge())
     if any(result.values()):
         logger.info("古いログを削除しました: %s", result)
@@ -2046,6 +2081,13 @@ async def _active_schedules() -> list[tuple[str, str, str, str, str]]:
         return [(s.id, s.cron_expression, s.target, s.name, s.kind or "collect") for s in result.scalars().all()]
 
 
+def _fires_at(wall: datetime, tz) -> tuple[datetime, ...]:
+    """壁時計の時刻に当たる実際の時刻（UTC）。2 回ある時刻は 2 つ（ふだんは同じ値）、存在しない時刻は切り替えのぶん後ろの 1 つ"""
+    first, second = (wall.replace(tzinfo=tz, fold=n).astimezone(UTC) for n in (0, 1))
+    exists = first.astimezone(tz).replace(tzinfo=None, fold=0) == wall
+    return (first, second) if exists else (first,)
+
+
 def _last_fire(cron_expression: str, at: datetime) -> datetime:
     """at 以前（at を含む）の最後の発火時刻
 
@@ -2061,14 +2103,28 @@ def _last_fire(cron_expression: str, at: datetime) -> datetime:
         # croniter は「開始時刻より前」の発火時刻を返すため、1秒進めて丁度の時刻も拾う
         it = croniter(cron_expression, at_utc.replace(tzinfo=None) + offset + timedelta(seconds=1))
         while True:
-            wall = it.get_prev(datetime)
-            first, second = (wall.replace(tzinfo=tz, fold=n).astimezone(UTC) for n in (0, 1))
-            exists = first.astimezone(tz).replace(tzinfo=None, fold=0) == wall
-            hits = [t for t in ((first, second) if exists else (first,)) if t <= at_utc]
+            hits = [t for t in _fires_at(it.get_prev(datetime), tz) if t <= at_utc]
             if hits:
                 found.append(max(hits))
                 break
     return max(found).astimezone(tz)
+
+
+def next_fire(cron_expression: str, at: datetime) -> datetime:
+    """at より後の最初の発火時刻（画面の「次回の実行」）。夏時間の扱いは _last_fire と同じにする"""
+    tz = at.tzinfo
+    at_utc = at.astimezone(UTC)
+    # 前の時差: 開始日の存在しない時刻（切り替えのぶん後ろで発火する）、後の時差: 終了日の 2 回目の時刻を拾う
+    offsets = {(at_utc + timedelta(hours=h)).astimezone(tz).utcoffset() for h in (-3, 0, 3)}
+    found = []
+    for offset in offsets:
+        it = croniter(cron_expression, at_utc.replace(tzinfo=None) + offset)
+        while True:
+            hits = [t for t in _fires_at(it.get_next(datetime), tz) if t > at_utc]
+            if hits:
+                found.append(min(hits))
+                break
+    return min(found).astimezone(tz)
 
 
 def is_due(cron_expression: str, now: datetime, checked: datetime | None = None) -> datetime | None:
@@ -2095,8 +2151,7 @@ def missed_fires(cron_expression: str, now: datetime, checked: datetime | None) 
     last = _last_fire(cron_expression, limit)
     if last.timestamp() <= checked.timestamp():
         return None
-    first = croniter(cron_expression, checked.astimezone(now.tzinfo).replace(tzinfo=None)).get_next(datetime)
-    return min(first.replace(tzinfo=now.tzinfo), last, key=datetime.timestamp), last
+    return next_fire(cron_expression, checked.astimezone(now.tzinfo)), last
 
 
 def _schedule_checked(r, active_ids: set[str], tz) -> dict[str, datetime]:
@@ -2118,26 +2173,65 @@ def _schedule_checked(r, active_ids: set[str], tz) -> dict[str, datetime]:
     return out
 
 
+def _count_fires(cron_expression: str, first: datetime, last: datetime) -> int:
+    """first から last まで（両端を含む）の予定の回数。MISSED_COUNT_MAX で数えるのをやめる"""
+    n, at = 1, first
+    while n < MISSED_COUNT_MAX and (at := next_fire(cron_expression, at)).timestamp() <= last.timestamp():
+        n += 1
+    return n
+
+
 def _record_missed(schedule_id: str, name: str, cron_expression: str, target: str, compliance: bool,
-                   missed: tuple[datetime, datetime]) -> None:
-    """さかのぼれる上限を超えて実行できなかった予定を、アクティビティに 1 件残す"""
-    first, last = missed
-    # 溜まっていた判定が同時に動いても 1 件にする
-    key = f"netconfig:schedule-missed:{schedule_id}:{int(last.timestamp())}"
-    if not _redis().set(key, "1", nx=True, ex=int(SCHEDULE_CATCHUP.total_seconds()) * 2):
-        return
-    when = f"{first:%Y/%m/%d %H:%M}" + (f" 〜 {last:%Y/%m/%d %H:%M}" if last != first else "")
-    what = "コンプライアンスチェック" if compliance else "収集"
+                   missed: tuple[datetime, datetime] | None, now: datetime) -> bool:
+    """さかのぼれる上限を超えて実行できなかった予定を、アクティビティに残す
+
+    同じスケジュールの記録は MISSED_RECORD_INTERVAL に 1 件まで。その間に増えた分は Redis に溜め、時間がたったところで
+    回数を付けて 1 件にまとめる（投入の前の失敗が続く間、毎分のスケジュールで毎分 1 件ずつ増えないように）。
+    Redis の値: last=数え終えた最後の予定、recorded=最後に記録した時刻、first・count=まだ記録していない最初の予定と回数
+    ロックが取れず missed を数えられなかったときは False（呼び出し側は判定の時刻を進めず、次の判定で数え直す）
+    """
+    r = _redis()
+    key = SCHEDULE_MISSED_PREFIX + schedule_id
+    if missed is None and not r.hexists(key, "count"):
+        return True
+    # 溜まっていた判定が同時に動いても、片方だけが数えて記録する
+    lock = device_lock.make_lock(r, f"{key}:lock")
+    if not lock.acquire(blocking=False):
+        return missed is None
     try:
+        st = {k.decode(): float(v) for k, v in r.hgetall(key).items()}
+        if missed:
+            first, last = missed
+            if first.timestamp() <= st.get("last", 0):  # 数え終えた分（記録に失敗してやり直したときなど）は除く
+                first = next_fire(cron_expression, datetime.fromtimestamp(st["last"], now.tzinfo))
+            if first.timestamp() <= last.timestamp():
+                st = {**st, "last": last.timestamp(), "first": st.get("first", first.timestamp()),
+                      "count": st.get("count", 0) + _count_fires(cron_expression, first, last)}
+                r.hset(key, mapping=st)
+                r.expire(key, SCHEDULE_MISSED_TTL)
+        if "count" not in st or 0 <= now.timestamp() - st.get("recorded", 0) < MISSED_RECORD_INTERVAL.total_seconds():
+            return True
+        first, last = (datetime.fromtimestamp(st[k], now.tzinfo) for k in ("first", "last"))
+        count = int(st["count"])
+        when = f"{first:%Y/%m/%d %H:%M}" + (f" 〜 {last:%Y/%m/%d %H:%M}" if last != first else "")
+        times = f"{MISSED_COUNT_MAX} 回以上" if count >= MISSED_COUNT_MAX else f"{count} 回"
+        what = "コンプライアンスチェック" if compliance else "収集"
         _run_async(_record(
-            "schedule.missed", f"スケジュール「{name}」: {when} の予定の{what}を実行できませんでした（システムが止まっていたか、"
-            "worker がほかの処理で埋まっていました）",
+            "schedule.missed", f"スケジュール「{name}」: {when} の予定の{what}を実行できませんでした（{times}分。"
+            "システムが止まっていたか、worker がほかの処理で埋まっていたか、開始の処理の失敗が続いていました）",
             detail={"cron": cron_expression, "target": target, "schedule_kind": "compliance" if compliance else "collect",
-                    "first": first.isoformat(), "last": last.isoformat()}, actor=f"スケジュール「{name}」"))
-    except Exception:
-        _redis().delete(key)  # 次の判定で記録し直す
-        raise
-    logger.warning("実行できなかったスケジュールの予定があります: schedule=%s %s", schedule_id, when)
+                    "first": first.isoformat(), "last": last.isoformat(), "count": count},
+            actor=f"スケジュール「{name}」"))
+        # 記録できなかったとき（例外）は溜めた分が残り、次の判定で記録し直す
+        r.hset(key, "recorded", now.timestamp())
+        r.hdel(key, "first", "count")
+        logger.warning("実行できなかったスケジュールの予定があります: schedule=%s %s（%s）", schedule_id, when, times)
+        return True
+    finally:
+        try:
+            lock.release()
+        except redis.exceptions.RedisError:
+            pass  # 期限で外れる
 
 
 @celery_app.task
@@ -2236,11 +2330,13 @@ def _dispatch_schedule(row: tuple[str, str, str, str, str], now: datetime, check
             _run_async(_record("schedule.invalid", f"スケジュール「{name}」の Cron 式が不正なため実行できません",
                                detail={"cron": cron_expression}, actor=f"スケジュール「{name}」"))
         return False
-    if missed:
-        _record_missed(schedule_id, name, cron_expression, target, kind == "compliance", missed)
+    # 記録するものが無い回も呼ぶ（まとめている分を、1 時間たったところで記録する）
+    counted = _record_missed(schedule_id, name, cron_expression, target, kind == "compliance", missed, now)
+    if missed and counted:
         # 記録した分は、このあと失敗してやり直すときに重ねて記録しない
         checked = max(checked, now.astimezone(UTC) - SCHEDULE_CATCHUP, key=datetime.timestamp)
-    r.hset(SCHEDULE_CHECKED_KEY, schedule_id, now.timestamp())
+    if counted:  # 数えられなかった回は進めない（この回の投入は行う。次の判定で繰り返さないよう、下の印で防ぐ）
+        r.hset(SCHEDULE_CHECKED_KEY, schedule_id, now.timestamp())
     if fire_at is None:
         return False
     # 同じ発火時刻で二重に投入しないよう Redis で冪等にする（印は、さかのぼって拾う範囲より長く残す。

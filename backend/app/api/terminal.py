@@ -68,9 +68,15 @@ MIN_SIZE, MAX_SIZE = 1, 1000
 SEND_CHUNK = 65536  # 1 回に渡すバイト数（実際に送れる量は paramiko がウィンドウに合わせて決める）
 SEND_STALL_SEC = 60  # 1 バイトも送れない時間がこれを超えたら、接続が切れたものとして終える
 # 送信中のもの（1 回の貼り付け）の後ろにためておける入力の文字数。超えたら理由を出して切る（受信を待たせると、その間
-# ブラウザの切断・Ctrl-C に気づけないため。1 回の貼り付けの大きさは制限しない）
+# ブラウザの切断・Ctrl-C に気づけないため。1 回の貼り付けの大きさは制限しない。直前の打鍵の送信中に届いたものも、
+# ほかに待っているものが無ければ同じ）
 MAX_WAITING_INPUT = 1024 * 1024
 CTRL_C = "\x03"
+# Ctrl-C を押したときに、まだ送っていない入力がこの文字数以下なら、捨てずに順に送る（ほぼ同時に打った y・Enter などを
+# 落とさないため）。前の Ctrl-C をまだ送れていないうちに、もう一度押したときは、文字数によらず捨てる（機器が詰まっていて、
+# 待っている短いコマンドを取り消したいとき）
+CTRL_C_KEEP_CHARS = 256
+PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"  # 括弧つき貼り付け（bracketed paste）の始まり・終わり
 INPUT_FLUSH_SEC = 1  # ブラウザが切れたとき、受け取り済みの入力を送り終えるのを待つ時間
 CLOSE_WAIT_SEC = 2  # SSH をふつうの手順で閉じるのを待つ時間。過ぎたら（送信が詰まっている）通信ごと閉じる
 
@@ -212,7 +218,7 @@ class SSHTerminal:
         if self.channel and not self.channel.closed:
             self.channel.resize_pty(width=cols, height=rows)
 
-    def send(self, data: str, cancelled: Callable[[], bool] = lambda: False) -> bool:
+    def send(self, data: str | bytes, cancelled: Callable[[], bool] = lambda: False) -> bool:
         """入力を機器へ送る（ブロッキング）。SEND_STALL_SEC の間まったく進まなければ False
 
         channel の時間切れ（settimeout）は recv のためのものだが、送信にも効く。機器の処理が遅くて受信ウィンドウが
@@ -221,7 +227,7 @@ class SSHTerminal:
         読み取り側が決める）。どこまで送れたかは sent_bytes に残る
         """
         self.sent_bytes, self.moved_at = 0, time.monotonic()
-        payload = data.encode("utf-8")
+        payload = data if isinstance(data, bytes) else data.encode("utf-8")
         while self.sent_bytes < len(payload):
             ch = self.channel
             if cancelled() or ch is None or ch.closed:
@@ -272,13 +278,57 @@ class SSHTerminal:
 
 
 class _Input:
-    """機器へ送る入力 1 つ（dropped: この Ctrl-C の前に捨てた、送信待ちの文字数）"""
+    """機器へ送る入力 1 つ（discards: 前の入力を捨てる Ctrl-C か。dropped: 捨てた、送信待ちの文字数）"""
 
-    def __init__(self, data: str, waiting: bool, dropped: int = 0):
+    def __init__(self, data: str, waiting: bool, discards: bool = False, dropped: int = 0):
         self.data = data
-        self.waiting = waiting  # 送信待ちの量に数えたか（すぐ送り始めるものは数えない）
+        self.waiting = waiting  # 送信待ちの量に数えたか（すぐ送り始めるもの・1 回の大きな貼り付けは数えない）
+        self.discards = discards
         self.dropped = dropped
+        self.lead = b""  # この入力の前に送るもの（途中で切った貼り付けの後始末。_SentTail）
         self.abort = threading.Event()  # 残りを送らずに捨てる合図（Ctrl-C）
+
+    def unsent_chars(self, sent_bytes: int) -> int:
+        """送れなかった文字数（lead は利用者の入力ではないので数えない）"""
+        return _unsent_chars(self.data, max(0, sent_bytes - len(self.lead)))
+
+
+class _SentTail:
+    """機器へ送った入力の終わりの様子（途中でやめたあと、Ctrl-C の前に送る後始末を決める）
+
+    どこで切れるかは機器の受信ウィンドウで決まり、こちらでは選べない。文字や制御シーケンスの途中で切れていたら残りを送って
+    完結させ、括弧つき貼り付けの中なら終わりの印を足す（足さないと、機器が Ctrl-C まで貼り付けの文字として扱う）
+    """
+
+    def __init__(self) -> None:
+        self.last = b""  # 最後に送った数バイト（印が入力の境目をまたぐときのため）
+        self.in_paste = False  # 括弧つき貼り付けの始まりを送って、終わりをまだ送っていない
+        self.rest = b""  # 途中で切れた文字・印の残り
+
+    def sent(self, payload: bytes, n: int) -> None:
+        """payload の先頭 n バイトを送った（n が全体より小さいのは、途中でやめたとき）"""
+        buf = self.last + payload
+        n += len(self.last)
+        start, end = buf.rfind(PASTE_START, 0, n), buf.rfind(PASTE_END, 0, n)
+        if start != end:  # どちらも無ければ -1 どうし
+            self.in_paste = start > end
+        self.last = buf[max(0, n - len(PASTE_START) + 1):n]
+        stop = n
+        while stop < len(buf) and buf[stop] & 0xC0 == 0x80:  # UTF-8 の 2 バイト目以降
+            stop += 1
+        for mark in (PASTE_START, PASTE_END):
+            at = buf.find(mark, max(0, n - len(mark) + 1), n + len(mark) - 1)
+            if 0 <= at < n:
+                stop = at + len(mark)
+        self.rest = buf[n:stop]
+
+    def closing(self) -> bytes:
+        """Ctrl-C の前に送るもの（要らなければ空）"""
+        in_paste = self.in_paste
+        for mark, opens in ((PASTE_START, True), (PASTE_END, False)):
+            if self.rest and (self.last + self.rest).endswith(mark):
+                in_paste = opens
+        return self.rest + (PASTE_END if in_paste else b"")
 
 
 def _unsent_chars(data: str, sent_bytes: int) -> int:
@@ -456,7 +506,9 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
     # 送信は、受け取った順に専用のスレッド 1 本で行う。機器が受け取るのを待つ間も、WebSocket の受信（切断の検出）を止めず、
     # 共用のスレッド（ほかの人の接続・後片付け）もふさがないため
     inputs: asyncio.Queue[_Input] = asyncio.Queue()
-    waiting = 0  # inputs にたまっている文字数（すぐ送り始めるものは除く）
+    queued = 0  # inputs にたまっている文字数
+    queued_ctrl_c = 0  # そのうち、Ctrl-C の数
+    waiting = 0  # そのうち、上限（MAX_WAITING_INPUT）に数えるもの（_Input.waiting）
     current: _Input | None = None  # 送信中のもの
     sending: asyncio.Future | None = None  # その送信（スレッド）
     failed = False  # 送信をやめた（以後の入力は捨てる）
@@ -464,15 +516,30 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
     send_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="terminal-send")
 
     def drop_waiting() -> int:
-        """送信待ちの入力をすべて捨てる。捨てた文字数を返す"""
-        nonlocal waiting, unsent
-        n = 0
+        """送信待ちの入力をすべて捨てる。画面に出す、捨てた文字数を返す
+
+        捨てる入力が Ctrl-C なら、それが捨てた文字数（まだ画面に出していない）も含める。unsent には数え済み
+        """
+        nonlocal queued, queued_ctrl_c, waiting, unsent
+        shown = 0
         while not inputs.empty():
-            n += len(inputs.get_nowait().data)
+            item = inputs.get_nowait()
+            shown += len(item.data) + item.dropped
+            unsent += len(item.data)
             inputs.task_done()
-        waiting = 0
-        unsent += n
-        return n
+        queued = queued_ctrl_c = waiting = 0
+        return shown
+
+    def ctrl_c_discards() -> bool:
+        """いま届いた Ctrl-C で、残り（送信待ちと、送信中の残り。捨てる合図を出したものは除く）を捨てるか"""
+        left, ctrl_c = queued, queued_ctrl_c
+        if left <= CTRL_C_KEEP_CHARS and current is not None and not current.abort.is_set():
+            rest = current.unsent_chars(session.sent_bytes)
+            left += rest
+            if current.data == CTRL_C:
+                ctrl_c += rest
+        # 残りが Ctrl-C だけなら、取り消すものは無い
+        return left > CTRL_C_KEEP_CHARS or 0 < ctrl_c < left
 
     async def give_up(kind: str, text: str | None) -> None:
         """送信をやめて、理由を出して切る"""
@@ -492,7 +559,8 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
             return stop.is_set() or live.revoked is not None or failed or item.abort.is_set()
 
         session.sent_bytes, session.moved_at = 0, time.monotonic()
-        sending = loop.run_in_executor(send_pool, session.send, item.data, cancelled)
+        data = item.lead + item.data.encode("utf-8") if item.lead else item.data
+        sending = loop.run_in_executor(send_pool, session.send, data, cancelled)
         sending.add_done_callback(lambda f: f.cancelled() or f.exception())  # 待たずに終わるときに、例外の警告を出さない
         while not (await asyncio.wait({sending}, timeout=1))[0]:
             # TCP の送信まで詰まると、send の中で止まって戻らないので、ここでも進みを見る
@@ -501,12 +569,17 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
         return sending.result()
 
     async def send_inputs() -> None:
-        nonlocal waiting, current, unsent
+        nonlocal queued, queued_ctrl_c, waiting, current, unsent
         aborted = 0  # 直前の、Ctrl-C で途中でやめた送信の残り
+        tail = _SentTail()
         while True:
             item = await inputs.get()
+            queued -= len(item.data)
+            queued_ctrl_c -= item.data == CTRL_C
             if item.waiting:
                 waiting -= len(item.data)
+            if item.discards:
+                item.lead = tail.closing()
             current = item
             session.sent_bytes = 0
             if not failed:
@@ -519,7 +592,8 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
                 except Exception:  # noqa: BLE001
                     logger.exception("ターミナルの入力を送信できませんでした user=%s device=%s", user.username, device.name)
                     await give_up(terminal_end.INTERNAL_ERROR, None)
-            rest = _unsent_chars(item.data, session.sent_bytes)
+            rest = item.unsent_chars(session.sent_bytes)
+            tail.sent(item.lead + item.data.encode("utf-8", "replace"), session.sent_bytes)
             unsent += rest
             aborted = rest if item.abort.is_set() else 0
             current = None
@@ -540,15 +614,20 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
             if kind == "input" and isinstance(msg.get("data"), str):
                 data = msg["data"]
                 dropped = 0
-                if data == CTRL_C:
+                discards = data == CTRL_C and ctrl_c_discards()
+                if discards:
                     # 流し込みを止める: 送信待ちと送信中の残りを捨ててから、Ctrl-C を送る（機器が受信済みの分は戻せない）
                     dropped = drop_waiting()
                     if current is not None:
                         current.abort.set()
-                wait = current is not None or not inputs.empty()
+                # 上限に数えるか: ほかに待っているものが無ければ、すぐ送り始めるもの・1 件で上限を超えるもの（1 回の貼り付け）は
+                # 数えない（待っているものがあれば必ず数えるので、大きなものを続けて送っても、たまる量には上限がある）
+                wait = not inputs.empty() or (current is not None and len(data) <= MAX_WAITING_INPUT)
+                queued += len(data)
+                queued_ctrl_c += data == CTRL_C
                 if wait:
                     waiting += len(data)
-                inputs.put_nowait(_Input(data, wait, dropped))
+                inputs.put_nowait(_Input(data, wait, discards, dropped))
                 if waiting > MAX_WAITING_INPUT and not failed:
                     await give_up(terminal_end.CONNECTION_LOST, _TOO_MUCH_INPUT_TEXT)
             elif kind == "resize":
@@ -581,7 +660,7 @@ async def _session(websocket: WebSocket, device_id: str, user: User, token: str,
                 logger.exception("SSH の切断に失敗しました user=%s device=%s", user.username, device.name)
             if sending is not None:
                 await asyncio.wait({sending}, timeout=2)  # どこまで送れたかが決まるのを待つ
-            left = _unsent_chars(current.data, session.sent_bytes) if current is not None else 0
+            left = current.unsent_chars(session.sent_bytes) if current is not None else 0
             drop_waiting()
             await loop.run_in_executor(None, reader.join, 2)  # 出力の書き込みが終わるのを待つ
             recorder.close()

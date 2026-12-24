@@ -391,7 +391,7 @@ function DevicesTab({ onOpen }: { onOpen: (deviceId: string) => void }) {
       {rows && !rows.length && <p className="topo-muted">脆弱性を判定できた機器がありません（OS バージョンが読み取れている Palo Alto・Fortinet の機器が対象です）。</p>}
       {rows && rows.length > 0 && (
         <table className="data-table">
-          <thead><tr><th>機器</th><th>OS バージョン</th><th>重大</th><th>高</th><th>中</th><th>低</th><th>悪用確認済み</th><th>確認済み</th><th /></tr></thead>
+          <thead><tr><th>機器</th><th>OS バージョン</th><th>重大</th><th>高</th><th>中</th><th>低</th><th>悪用確認済み</th><th>確認済み</th><th aria-label="操作" /></tr></thead>
           <tbody>
             {rows.map((d) => (
               <tr key={d.device_id}>

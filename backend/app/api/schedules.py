@@ -23,7 +23,7 @@ from app.core.permissions import Perm
 from app.models.device import Device, DeviceGroup, Schedule, ScheduleTag
 from app.services import device_tags, login_limit
 from app.services.audit import Audit, get_audit
-from app.worker import SCHEDULE_CHECKED_KEY
+from app.worker import SCHEDULE_CHECKED_KEY, next_fire
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -116,8 +116,7 @@ def _to_response(s: Schedule, tags: list[tuple[str, str]] | None = None) -> Sche
     resp.tag_names = [n for _, n in tags or []]
     if s.is_active:
         try:
-            now = datetime.now(ZoneInfo(settings.TIMEZONE))
-            resp.next_run = croniter(s.cron_expression, now).get_next(datetime).isoformat()
+            resp.next_run = next_fire(s.cron_expression, datetime.now(ZoneInfo(settings.TIMEZONE))).isoformat()
         except (ValueError, KeyError):
             resp.next_run = None
     return resp

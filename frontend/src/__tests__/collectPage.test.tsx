@@ -12,6 +12,7 @@ vi.mock("../api/client", () => ({
   errorMessage: (e: unknown) => (e instanceof Error ? e.message : String(e)),
 }));
 
+import { POLL_TIMEOUT_MS, pollTimeoutMs } from "../collectRun";
 import CollectPage from "../pages/CollectPage";
 
 type Last = Record<string, { status: string; at: string; message: string | null }>;
@@ -275,13 +276,53 @@ describe("収集: 要求の数・15 分のタイムアウト", () => {
     expect(taskCalls()).toBeLessThanOrEqual(500 * 4.5);
   }, 60000);
 
-  it("PENDING が続くと、15 分までは「キュー投入済み」。16 分で「失敗 — タイムアウト」になり、開始ボタンが戻る", async () => {
+  it("PENDING が続くと、15 分までは「キュー投入済み」。16 分で確認を打ち切り、開始ボタンが戻る", async () => {
     await start();
     await advance(14 * 60 * 1000);
     expect(logOf()).toContain("キュー投入済み");
     expect((screen.getByRole("button", { name: "収集中..." }) as HTMLButtonElement).disabled).toBe(true);
     await advance(2 * 60 * 1000);
-    expect(logOf()).toContain("失敗 — タイムアウト（結果を確認できませんでした）");
+    expect(logOf()).toContain("確認を打ち切りました（まだ始まっていません。システム状態で worker の稼働を確認）");
+    expect(logOf()).not.toContain("失敗");
     expect((screen.getByRole("button", { name: "▶ 収集開始" }) as HTMLButtonElement).disabled).toBe(false);
   }, 60000);
+});
+
+describe("収集: 確認の打ち切り", () => {
+  it("期限は台数に応じて延び、上限は 60 分", () => {
+    expect(pollTimeoutMs(0)).toBe(POLL_TIMEOUT_MS);
+    expect(pollTimeoutMs(180)).toBe(30 * 60 * 1000);
+    expect(pollTimeoutMs(10000)).toBe(60 * 60 * 1000);
+  });
+
+  it("24 台は 17 分まで確認を続け、打ち切った機器は失敗・完了の件数に数えない", async () => {
+    devices = makeDevices(24);
+    await start();
+    await advance(16 * 60 * 1000);
+    expect(screen.getByRole("button", { name: "収集中..." })).toBeTruthy(); // 15 分では打ち切らない（15 分 + 120 秒）
+    await advance(2 * 60 * 1000);
+    expect(logOf(23)).toContain("確認を打ち切りました");
+    expect(screen.getByText("確認を打ち切り 24 件")).toBeTruthy();
+    expect(screen.getByText("0/24")).toBeTruthy();
+    expect(screen.queryByText(/失敗/)).toBeNull();
+  }, 60000);
+
+  it("一度でも実行中を見た機器は「続いている可能性」、一度も始まっていない機器は「まだ始まっていません」", async () => {
+    devices = makeDevices(2);
+    await start();
+    tasks[tid(0)] = { state: "STARTED", result: null };
+    status = st({ active: { [devices[0].id]: { state: "running" } } });
+    await advance(5000);
+    status = st(); // 状態のキーが消えても、実行中を見たことは残る
+    tasks[tid(0)] = PENDING;
+    await advance(17 * 60 * 1000);
+    expect(logOf(0)).toContain("収集は続いている可能性があります");
+    expect(logOf(1)).toContain("まだ始まっていません。システム状態で worker の稼働を確認");
+  }, 60000);
+
+  it("機器のチェックボックスと全選択に名前がある", async () => {
+    render(<MemoryRouter><CollectPage /></MemoryRouter>);
+    await waitFor(() => expect(screen.getByLabelText(`${devices[0].name} を収集の対象にする`)).toBeTruthy());
+    expect(screen.getByLabelText("表示している機器をすべて選ぶ")).toBeTruthy();
+  });
 });

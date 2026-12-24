@@ -52,6 +52,13 @@ const PERM_LABELS: Record<string, string> = {
   "ping:write": "Ping監視の対象IPの追加・編集",
   "notify:self": "変更通知（自分の設定）",
   "activity:read": "アクティビティの閲覧",
+  "monitor:read": "モニタリング（FW ルールのヒット数・帯域）の閲覧",
+  "system:read": "システム状態の閲覧",
+  "vuln:read": "脆弱性・サポート期限の閲覧",
+  "vuln:write": "脆弱性の確認済み・サポート終了日の入力",
+  "maintenance:read": "メンテナンス時間帯の閲覧",
+  "maintenance:write": "メンテナンス時間帯の登録・編集",
+  "hostkey:admin": "SSH ホスト鍵の一覧・削除",
 };
 
 function UserModal({

@@ -751,3 +751,24 @@ def test_missing_env_file_keeps_old_backups(env):
     r = run(e, BACKUP_COPY_DIR=str(dest), BACKUP_COPY_REQUIRE_MOUNT="false")
     assert r.returncode == 0, r.stdout + r.stderr
     assert all(old.exists() for old in olds) and "保存日数の設定も読めていない" in r.stdout
+
+
+@pytest.mark.parametrize("label, expected", [("actualname", "actualname"), ("", "install")])
+def test_project_name_comes_from_container_label(env, label, expected):
+    """PROJECT_NAME の指定が無ければ、コンテナの label のプロジェクト名（取れなければ設置場所の名前）で探す"""
+    tmp_path, e = env
+    wrapper = tmp_path / "podman-label"
+    wrapper.write_text(f"""#!/bin/bash
+printf '%s\\n' "$*" >> "{tmp_path}/ps.log"
+if [ "$1" = inspect ]; then
+  [[ "$*" == *State.Running* ]] && echo true || echo "{label}"; exit 0
+fi
+exec "{e['CONTAINER_CMD']}" "$@"
+""")
+    wrapper.chmod(0o755)
+    e = {k: v for k, v in e.items() if k != "PROJECT_NAME"}
+    r = run({**e, "CONTAINER_CMD": f"env {wrapper}"})  # 引数つきの指定でも label を読める
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"compose のプロジェクト名: {expected}" in r.stdout
+    log = (tmp_path / "ps.log").read_text()
+    assert f"ps -q --filter label=com.docker.compose.project={expected} --filter label=com.docker.compose.service=db" in log

@@ -350,3 +350,29 @@ def test_offset_has_upper_limit(ctx):
     assert c.get("/api/audit/logs", params={"offset": 100_000}, headers=admin).status_code == 200
     assert c.get("/api/audit/logs", params={"offset": 100_001}, headers=admin).status_code == 422
     assert c.get("/api/audit/terminal-sessions", params={"offset": 100_001}, headers=admin).status_code == 422
+
+
+def test_記録が止まった理由は_終了時刻の近くの操作履歴だけから読む(ctx):
+    """途中までの行が離れた日時にあっても、間の期間の操作履歴は読まない。行が多くても、すべての行の理由が出る"""
+    from app.api.audit import STOP_REASON_BATCH
+    c, tag, base, n = ctx["c"], uuid.uuid4().hex[:6], utcnow() - timedelta(days=300), STOP_REASON_BATCH * 2 + 5
+    ids = [str(uuid.uuid4()) for _ in range(n)]
+
+    def close(i, at, why):
+        return AuditLog(at=at, action="terminal.close", target_type="device", target_id=f"dev-{tag}", success=True,
+                        detail=json.dumps({"session_id": ids[i], "recording": why}))
+
+    async def seed():
+        async with AsyncSessionLocal() as db:
+            for i in range(n):
+                end = base + timedelta(days=i)
+                db.add(TerminalSession(id=ids[i], username="u", device_id=f"dev-{tag}", device_name=f"stop-{tag}",
+                                       started_at=end - timedelta(minutes=1), ended_at=end, bytes_out=1, truncated=True))
+                if i:  # 最初の行だけ、近くに理由の記録が無い
+                    db.add(close(i, end + timedelta(seconds=1), "limit"))
+            db.add(close(0, base + timedelta(hours=12), "write_failed"))  # 終了時刻から離れた記録
+            await db.commit()
+    asyncio.run(seed())
+    r = c.get("/api/audit/terminal-sessions", params={"device": f"stop-{tag}", "limit": 500}, headers=ctx["admin"])
+    got = {x["id"]: x["recording_stopped"] for x in r.json()["items"]}
+    assert got == {ids[0]: None, **dict.fromkeys(ids[1:], "limit")}

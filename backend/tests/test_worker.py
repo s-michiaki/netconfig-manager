@@ -474,3 +474,154 @@ def test_missed_record_does_not_repeat_while_submitting_keeps_failing(disp, monk
     assert missed == [("02:00", "04:00"), ("05:00", "05:00")]
     monkeypatch.setattr(worker, "_record", ok)
     assert disp.at(6, 31, 0) == ["s1"]
+
+
+# ---------------------------------------------------------------- 「次回の実行」の表示・未実行の記録のまとめ・世代の行の補い
+
+
+@pytest.mark.parametrize("expr,at,want", [
+    ("30 1 * * *", datetime(2027, 3, 14, 1, 54), "2027-03-15T01:30:00-04:00"),  # 夏時間の開始の直前
+    ("30 2 * * *", datetime(2027, 3, 14, 1, 54), "2027-03-14T03:30:00-04:00"),  # 存在しない時刻は 1 時間後
+    ("30 2 * * *", datetime(2027, 3, 14, 3, 10), "2027-03-14T03:30:00-04:00"),
+    ("30 1 * * *", datetime(2026, 11, 1, 1, 45), "2026-11-01T01:30:00-05:00"),  # 2 回ある時刻の 2 回目
+    ("30 1 * * *", datetime(2026, 11, 1, 1, 45, fold=1), "2026-11-02T01:30:00-05:00"),
+])
+def test_next_fire_across_dst(expr, at, want):
+    assert worker.next_fire(expr, at.replace(tzinfo=ZoneInfo("America/New_York"))).isoformat() == want
+
+
+@pytest.mark.parametrize("zone,start", [("America/New_York", (2027, 3, 14, 4)), ("America/New_York", (2026, 11, 1, 3)),
+                                        ("Australia/Lord_Howe", (2027, 4, 3, 12)), ("Asia/Tokyo", (2026, 11, 1, 3))])
+@pytest.mark.parametrize("expr", ["30 1 * * *", "30 2 * * *", "*/20 * * * *", "10,50 1-3 * * *"])
+def test_next_fire_matches_dispatch(zone, start, expr):
+    """表示する「次回の実行」と、worker の判定が実際に発火とみなす時刻が一致する"""
+    tz, begin = ZoneInfo(zone), datetime(*start, tzinfo=UTC)
+    minutes = [(begin + timedelta(minutes=m)).astimezone(tz) for m in range(1, 7 * 60)]
+    fires = [t for t in minutes if worker._last_fire(expr, t).timestamp() == t.timestamp()]
+    at, got = begin.astimezone(tz), []
+    while (at := worker.next_fire(expr, at)).timestamp() <= minutes[-1].timestamp():
+        got.append(at)
+    assert [t.timestamp() for t in got] == [t.timestamp() for t in fires]
+
+
+@pytest.mark.parametrize("zone,at,want", [
+    ("America/New_York", datetime(2027, 3, 14, 1, 54), "2027-03-15T01:30:00-04:00"),
+    ("Asia/Tokyo", datetime(2027, 3, 14, 1, 54), "2027-03-15T01:30:00+09:00"),
+    ("UTC", datetime(2027, 3, 14, 1, 54), "2027-03-15T01:30:00+00:00")])
+def test_schedule_and_dashboard_show_the_real_next_run(r, monkeypatch, zone, at, want):
+    from app.api import dashboard, schedules
+    from app.core.config import settings
+
+    class Fixed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at.replace(tzinfo=tz)
+    with TestClient(app) as c:
+        tok = c.post("/api/auth/token", data={"username": "admin", "password": "initial-pass-123"}).json()["access_token"]
+        h = {"Authorization": f"Bearer {tok}"}
+        sid = c.post("/api/schedules/", json={"name": "dst", "cron_expression": "30 1 * * *"}, headers=h).json()["id"]
+        try:
+            monkeypatch.setattr(settings, "TIMEZONE", zone)
+            monkeypatch.setattr(schedules, "datetime", Fixed)
+            monkeypatch.setattr(dashboard, "datetime", Fixed)
+            assert next(s for s in c.get("/api/schedules/", headers=h).json() if s["id"] == sid)["next_run"] == want
+            up = c.get("/api/dashboard", headers=h).json()["schedules"]["upcoming"]
+            assert next(s for s in up if s["id"] == sid)["next_run"] == want
+        finally:
+            c.delete(f"/api/schedules/{sid}", headers=h)
+
+
+def _missed(disp):
+    return [(kw["detail"]["first"][11:16], kw["detail"]["last"][11:16], kw["detail"]["count"], m)
+            for e, m, kw in disp.records if e == "schedule.missed"]
+
+
+def test_missed_records_are_merged_to_one_per_hour(disp, monkeypatch):
+    """投入の前の失敗が 1 時間を超えて続く間、毎分のスケジュールの「未実行」の記録は 1 時間に 1 件（回数つき）にまとめる"""
+    disp.rows = [("s1", "* * * * *", "all", "毎分", "collect")]
+    assert disp.at(1, 0, 10) == ["s1"]
+    ok = worker._record
+
+    async def fail(event, message, **kw):
+        if event == "schedule.run":
+            raise OSError("DB に接続できません")
+        await ok(event, message, **kw)
+    monkeypatch.setattr(worker, "_record", fail)
+    for m in range(1, 4 * 60):  # 1:01〜4:59 の間、毎分の判定が失敗し続ける
+        with pytest.raises(OSError):
+            disp.at(1 + m // 60, m % 60, 10)
+    got = _missed(disp)
+    assert [g[:3] for g in got] == [("01:01", "01:01", 1), ("01:02", "02:01", 60), ("02:02", "03:01", 60)]
+    assert "（60 回分。" in got[1][3]
+    # 直ったあとも、まとめている分は次の 1 時間の区切りで記録する（失わない・早めない）
+    monkeypatch.setattr(worker, "_record", ok)
+    assert disp.at(5, 0, 10) == ["s1"] and disp.at(5, 1, 10) == ["s1"]
+    disp.at(5, 2, 10)
+    got = _missed(disp)
+    assert len(got) == 4 and got[3][:3] == ("03:02", "04:00", 59)
+    disp.at(5, 59, 10), disp.at(6, 5, 10)
+    assert len(_missed(disp)) == 4
+
+
+def test_missed_count_is_not_doubled_when_the_record_failed(disp, monkeypatch):
+    """記録に失敗してやり直しても、回数を二重に数えない。長く止まっていたときは数えるのを途中でやめる"""
+    disp.rows = [("s1", "0 * * * *", "all", "毎時", "collect")]
+    disp.at(0, 30, 0)
+    ok = worker._record
+
+    async def fail(*a, **kw):
+        raise OSError("DB に接続できません")
+    monkeypatch.setattr(worker, "_record", fail)
+    for minute in (0, 1, 2):
+        with pytest.raises(OSError):
+            disp.at(7, minute, 0)
+    monkeypatch.setattr(worker, "_record", ok)
+    disp.at(7, 3, 0)
+    assert [g[:3] for g in _missed(disp)] == [("01:00", "06:00", 6)]
+    disp.rows = [("s2", "* * * * *", "all", "毎分", "collect")]
+    disp.at(0, 0, 0)
+    disp.at(0, 0, 0, day=30)
+    assert f"（{worker.MISSED_COUNT_MAX} 回以上分。" in _missed(disp)[-1][3]
+
+
+def test_unchanged_collect_restores_a_lost_snapshot_row(r):
+    """コミットのあと DB への保存に失敗した世代は、次の「変更なし」の収集で世代の行を補う（1 回だけ。通知はしない）"""
+    port, _state, _ = fake_sshd.start()
+    c, did = _client_device(port)
+    try:
+        def rows():
+            with sqlite3.connect(f"{TMP}/t.db") as db:
+                return db.execute("select commit_hash, triggered_by, lines_added, collected_at from config_snapshots"
+                                  " where device_id=?", (did,)).fetchall()
+
+        async def broken(*a, **kw):
+            raise OSError("DB に接続できません")
+        with mock.patch.object(worker, "_save_result", broken), pytest.raises(OSError):
+            worker.collect_device_config.apply(args=(did, "schedule"), throw=True).get()
+        assert rows() == []
+        with mock.patch.object(worker.send_change_notification, "delay") as notify:
+            for _ in range(2):
+                res = worker.collect_device_config.apply(args=(did, "manual")).get()
+                assert res["success"] and res["commit_hash"] is None
+        assert not notify.called
+        got = rows()
+        commit = git.Repo(f"{TMP}/configs/{did}").head.commit
+        assert len(got) == 1 and got[0][:2] == (commit.hexsha, "schedule") and got[0][2] > 0
+        assert got[0][3][:19] == f"{commit.committed_datetime.astimezone(UTC):%Y-%m-%d %H:%M:%S}"
+        with sqlite3.connect(f"{TMP}/t.db") as db:
+            ev = [e for (e,) in db.execute("select event from activity_logs where device_id=? and category='collect' order by at", (did,))]
+        assert ev == ["collect.first", "collect.unchanged"]
+    finally:
+        c.__exit__(None, None, None)
+
+
+def test_missed_fires_are_kept_while_the_record_lock_is_held(disp, r):
+    """未実行を数えるロックが取れない回は、判定の時刻を進めず、次の回で記録する（その回の投入は行い、繰り返さない）"""
+    disp.rows = [("s1", "0 * * * *", "all", "毎時", "collect")]
+    disp.at(0, 30, 0)
+    lock = r.lock(worker.SCHEDULE_MISSED_PREFIX + "s1:lock", timeout=600)
+    assert lock.acquire(blocking=False)
+    assert disp.at(5, 20, 0) == ["s1"] and disp.at(5, 21, 0) == [] and _missed(disp) == []
+    lock.release()
+    assert disp.at(5, 22, 0) == []
+    assert [g[:3] for g in _missed(disp)] == [("01:00", "04:00", 4)]

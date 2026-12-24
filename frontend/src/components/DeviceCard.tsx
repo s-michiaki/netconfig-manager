@@ -186,7 +186,7 @@ function DeviceCardInner({
         </p>
       )}
       {d.tags.length > 0 && (
-        <div className="tag-chips" aria-label="タグ">
+        <div role="group" className="tag-chips" aria-label="タグ">
           {d.tags.slice(0, 3).map((t) => (
             <button key={t} type="button" className="tag-chip tag-chip-btn" title={`タグ「${t}」で絞り込む`}
               onClick={(e) => { e.stopPropagation(); onTagClick(t); }}>{t}</button>

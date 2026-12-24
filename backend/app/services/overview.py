@@ -4,22 +4,19 @@
 """
 from collections.abc import Iterable
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.models.compliance import ComplianceResult, ComplianceRule
 from app.models.device import CollectLog, Device
+from app.services import collect_state
 from app.services.config_service import PLATFORMS
 
 
 async def latest_collect_logs(db: AsyncSession) -> dict[str, CollectLog]:
     """機器ごとの最新の収集結果（収集の記録が無い機器は含まない）"""
-    latest_at = select(CollectLog.device_id, func.max(CollectLog.started_at).label("at")).group_by(
-        CollectLog.device_id).subquery()
-    logs = (await db.execute(select(CollectLog).join(
-        latest_at, (CollectLog.device_id == latest_at.c.device_id) & (CollectLog.started_at == latest_at.c.at)
-    ))).scalars().all()
+    logs = (await db.execute(collect_state.latest_logs_query())).scalars().all()
     return {log.device_id: log for log in logs}
 
 

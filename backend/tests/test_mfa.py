@@ -233,6 +233,10 @@ def test_same_code_sent_twice_at_once_passes_once(monkeypatch):
         code = {"code": _now_code(s["secret"])}
         codes, rs = asyncio.run(twice("/api/auth/mfa/enable", [code, code], h))
         assert codes == [200, 409], [r.text for r in rs]
+        # 断った側も、失敗として 1 件残る
+        rows = c.get("/api/audit/logs", params={"action": "auth.mfa_enable", "username": name}, headers=admin).json()["items"]
+        assert sorted(x["success"] for x in rows) == [False, True]
+        assert "ほかの操作で有効になった" in next(x["detail"] for x in rows if not x["success"])
         enabled = next(r for r in rs if r.status_code == 200).json()
         recovery = enabled["recovery_codes"]
         h = {"Authorization": "Bearer " + enabled["access_token"]}
@@ -369,6 +373,10 @@ def test_setup_during_enable_does_not_leave_pending(monkeypatch):
         setup, enable = asyncio.run(run())
         assert enable.status_code == 200, enable.text
         assert setup.status_code == 409, setup.text
+        rows = c.get("/api/audit/logs", params={"action": "auth.mfa_enable", "username": name}, headers=admin).json()["items"]
+        assert sorted(x["success"] for x in rows) == [False, True]  # 断ったことは、失敗として 1 件残る
+        failed = next(x for x in rows if not x["success"])
+        assert failed["target_id"] == uid and "ほかの操作で有効になった" in failed["detail"] and s["secret"] not in failed["detail"]
 
         async def pending():
             async with AsyncSessionLocal() as db:

@@ -154,10 +154,11 @@ function ProfileModal({ profile, options, onClose, onSaved }: {
           )}
         </div>
         <div className="form-group">
-          <label className="form-label">
+          <label className="form-label" htmlFor="cp-key">
             SSH秘密鍵（OpenSSH / PEM 形式）{isEdit && profile.has_private_key ? `— 設定済み: ${profile.key_info ?? ""}` : "（任意）"}
           </label>
           <textarea
+            id="cp-key"
             className="mono"
             rows={4}
             value={form.private_key}
@@ -185,8 +186,8 @@ function ProfileModal({ profile, options, onClose, onSaved }: {
         </div>
         {(form.private_key || (isEdit && profile.has_private_key && !form.clear_private_key)) && (
           <div className="form-group">
-            <label className="form-label">鍵のパスフレーズ（鍵が保護されている場合）</label>
-            <input type="password" autoComplete="new-password" value={form.key_passphrase}
+            <label className="form-label" htmlFor="cp-passphrase">鍵のパスフレーズ（鍵が保護されている場合）</label>
+            <input type="password" id="cp-passphrase" autoComplete="new-password" value={form.key_passphrase}
               onChange={(e) => set("key_passphrase", e.target.value)} />
           </div>
         )}
@@ -194,10 +195,10 @@ function ProfileModal({ profile, options, onClose, onSaved }: {
           <p className="form-error">パスワードとSSH秘密鍵の少なくとも一方が必要です</p>
         )}
         <div className="form-group">
-          <label className="form-label">
+          <label className="form-label" htmlFor="cp-enable">
             Enableシークレット（任意{isEdit && profile.has_enable_secret ? "・設定済み。変更時のみ入力" : ""}）
           </label>
-          <input type="password" autoComplete="new-password" value={form.enable_secret}
+          <input type="password" id="cp-enable" autoComplete="new-password" value={form.enable_secret}
             onChange={(e) => set("enable_secret", e.target.value)} disabled={form.clear_enable_secret} />
           {isEdit && profile.has_enable_secret && (
             <label className="form-check" style={{ marginTop: 6 }}>

@@ -11,7 +11,9 @@
 #   -d HOST[:PORT]     収集・ターミナルの対象機器（複数指定可。PORT 省略時は 22）
 #   -j HOST[:PORT]     踏み台サーバ（複数指定可）
 #   -f FILE            機器を1行1台で列挙したファイル（"HOST[:PORT]"、# 以降はコメント）
-#   -m prod|dev        構成（prod: 80・443番を使用 / dev: 3000・8000番を使用。既定 prod）
+#   -m prod|dev        構成（prod: HTTP・HTTPS のポートを使用 / dev: 3000・8000番を使用。既定 prod）
+#   -p PORT            prod の HTTP のポート（省略時は .env の HTTP_PORT、無ければ 80）
+#   -s PORT            prod の HTTPS のポート（省略時は .env の HTTPS_PORT、無ければ 443）
 #   -r                 hello-world コンテナを実際に起動して確認する（イメージを取得します）
 #   -c FILE            追加で信頼する CA（PEM。.env の OUTBOUND_CA_FILE より後。初回の導入で setup.sh が渡す）
 #   -h                 このヘルプ
@@ -30,6 +32,8 @@ MODE="prod"
 RUN_CONTAINER=0
 DEVICES=()
 JUMPS=()
+OPT_HTTP_PORT=""
+OPT_HTTPS_PORT=""
 
 # ---------------------------------------------------------------- 表示
 if [ -t 1 ]; then
@@ -75,7 +79,7 @@ NCM_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/os.sh"
 # shellcheck source=lib/os.sh
 . "$NCM_LIB"
 
-usage() { sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+usage() { sed -n '3,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
 
 # ---------------------------------------------------------------- 引数
 # 宛先がどこから来たか（形式の誤りを、値ではなく出どころで示すため。値には制御文字などが入りうる）
@@ -90,8 +94,12 @@ add_from_file() {
   done < "$1"
 }
 
-while getopts ":d:j:f:m:c:rh" opt; do
+valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && [ "$((10#$1))" -ge 1 ] && [ "$((10#$1))" -le 65535 ]; }
+
+while getopts ":d:j:f:m:c:p:s:rh" opt; do
   case "$opt" in
+    p) valid_port "$OPTARG" || { echo "-p には 1〜65535 を指定してください" >&2; exit 2; }; OPT_HTTP_PORT="$OPTARG" ;;
+    s) valid_port "$OPTARG" || { echo "-s には 1〜65535 を指定してください" >&2; exit 2; }; OPT_HTTPS_PORT="$OPTARG" ;;
     c) export OUTBOUND_CA_FILE="$OPTARG" ;;
     d) N_D=$((N_D + 1)); DEVICES+=("$OPTARG"); DEVICE_SRC+=("-d の $N_D 個目") ;;
     j) N_J=$((N_J + 1)); JUMPS+=("$OPTARG"); JUMP_SRC+=("-j の $N_J 個目") ;;
@@ -313,8 +321,6 @@ check_url "GitHub"       "https://github.com/"
 # =============================================================================
 section "5. 使用ポート"
 # =============================================================================
-if [ "$MODE" = "prod" ]; then PORTS=(80 443); else PORTS=(3000 8000); fi
-
 # 導入済み（.env がある）のサーバーでは、ポートを使っているのが NetConfig Manager 自身（自分のコンテナ）のことがある。
 # コンテナが公開しているポートを調べ、自分のものと確かめられたときだけ OK にする（確かめられなければ今までどおり NG）。
 #   NCM_PORTS      自分のコンテナが公開しているホスト側のポート（" 80 443 " の形）
@@ -323,6 +329,26 @@ NCM_INSTALL_DIR="${INSTALL_DIR:-$(cd "$(dirname "$NCM_LIB")/../.." && pwd)}"   #
 NCM_PROJECT="${PROJECT_NAME:-$(basename "$NCM_INSTALL_DIR")}"                     # compose のプロジェクト名（collect_logs.sh と同じ決め方）
 NCM_PORTS=""
 NCM_QUERY="none"
+
+# .env のポート（引数: キー）。読めない（root だけが読める .env を sudo なしで流した）・値が無い・形が違うときは何も出さない
+env_port() {
+  local f="$NCM_INSTALL_DIR/.env" v=""
+  [ -f "$f" ] || return 0
+  if [ -r "$f" ]; then v=$(sed -n "s/^$1=//p" "$f")
+  elif [ -n "$SUDO" ]; then v=$($SUDO sed -n "s/^$1=//p" "$f" 2>/dev/null); fi
+  v=$(printf '%s\n' "$v" | tail -1 | tr -d '\r' | sed -e "s/^[\"']//" -e "s/[\"']\$//")
+  ! valid_port "$v" || printf '%s' "$v"
+}
+if [ "$MODE" = "prod" ]; then
+  HTTP_P="${OPT_HTTP_PORT:-$(env_port HTTP_PORT)}"
+  HTTPS_P="${OPT_HTTPS_PORT:-$(env_port HTTPS_PORT)}"
+  PORTS=("${HTTP_P:-80}" "${HTTPS_P:-443}")
+  if [ -f "$NCM_INSTALL_DIR/.env" ] && [ ! -r "$NCM_INSTALL_DIR/.env" ] && [ -z "$SUDO" ]; then
+    info ".env を読めないため、指定の無いポートは 80・443 として調べます（sudo を付けて流すと .env の値を使います）"
+  fi
+else
+  PORTS=(3000 8000)
+fi
 ncm_query_own_ports() {
   [ -f "$NCM_INSTALL_DIR/.env" ] || return 0   # 導入済み（setup.sh が .env を作った）と分かるときだけ調べる
   NCM_QUERY="failed"
@@ -377,8 +403,8 @@ fi
 # rootless の注意は、導入済みで自分のコンテナがポートを使っているときは出さない（root のコンテナが動いている）
 if [ "$MODE" = "prod" ] && [ "$RUNTIME" = "podman" ] && [ "$(id -u)" -ne 0 ] && [ "$NCM_OWNS_PORT" -eq 0 ]; then
   START="$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start 2>/dev/null || echo 1024)"
-  if [ "$START" -gt 80 ]; then
-    warn "rootless Podman は既定で 80・443番を開けません（HTTP_PORT=8080・HTTPS_PORT=8443 等に変更するか、sysctl net.ipv4.ip_unprivileged_port_start=80）（setup.sh は root で導入するので、setup.sh を使う場合は関係ありません）"
+  if [ "$START" -gt "${PORTS[0]}" ] || [ "$START" -gt "${PORTS[1]}" ]; then
+    warn "rootless Podman は既定で ${PORTS[0]}・${PORTS[1]}番を開けません（HTTP_PORT=8080・HTTPS_PORT=8443 等に変更するか、sysctl net.ipv4.ip_unprivileged_port_start=80）（setup.sh は root で導入するので、setup.sh を使う場合は関係ありません）"
   fi
 fi
 
@@ -495,7 +521,7 @@ if [ "$N_NG" -gt 0 ]; then
 fi
 if [ -n "$COMPOSE" ]; then
   if [ "$MODE" = "prod" ]; then
-    echo "  → インストール可能です。次の手順: cp .env.example .env（値を設定）→ $COMPOSE -f docker-compose.prod.yml up -d --build"
+    echo "  → インストール可能です。導入は bash scripts/setup.sh で行います（setup.sh から流した場合は、このまま続きます）"
   else
     echo "  → インストール可能です。次の手順: cp .env.example .env（値を設定）→ $COMPOSE up -d --build"
   fi

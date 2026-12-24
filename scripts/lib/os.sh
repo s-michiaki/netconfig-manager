@@ -199,6 +199,29 @@ ncm_env_get() {
   printf '%s\n' "$raw" | sed -e "s/^[\"']//" -e "s/[\"']\$//"
 }
 
+# 通知のリンク先（PUBLIC_URL）の自動の値（引数: http|https URL に入れる形のホスト ポート）
+ncm_public_url() {
+  if { [ "$1" = http ] && [ "$3" = 80 ]; } || { [ "$1" = https ] && [ "$3" = 443 ]; }; then printf '%s://%s\n' "$1" "$2"
+  else printf '%s://%s:%s\n' "$1" "$2" "$3"; fi
+}
+# 自動で設定した PUBLIC_URL を控える（引数: 控えの置き場 URL）。IP アドレスを変えたあとでも、手で変えた値と区別できるように。
+# 失敗しても続ける（控えが無ければ、IP 欄の既定・検出した IP アドレスと変更前のポートから作った値とだけ比べる）
+ncm_public_url_remember() {
+  printf '%s\n' "$2" | sudo tee "$1/public-url-auto" >/dev/null 2>&1 || echo "[WARN] $1/public-url-auto を書けませんでした"
+}
+# 今の PUBLIC_URL が自動で作った値か（引数: 今の値 控えの置き場 変更前の HTTP_PORT 変更前の HTTPS_PORT ホスト...）
+#   変更前の HTTPS_PORT が空（HTTPS が有効でない）なら https の候補とは比べない（前段で TLS を終端する手書きの https を下げないため）
+ncm_public_url_is_auto() {
+  local cur="$1" rec="$2/public-url-auto" http="$3" https="$4" h
+  shift 4
+  [ "$cur" != "$(sudo cat "$rec" 2>/dev/null || true)" ] || return 0
+  for h in "$@"; do
+    [ "$cur" != "$(ncm_public_url http "$h" "$http")" ] || return 0
+    [ -z "$https" ] || [ "$cur" != "$(ncm_public_url https "$h" "$https")" ] || return 0
+  done
+  return 1
+}
+
 # .env のバックアップ（引数: .env 保存先ディレクトリ 名前に付ける時刻）。root のみ読める場所へ（setup.sh と import_cert.sh が共通で使う）
 #   控えは更新のたびに 1 つ増えるので、取ったあとに古いものを消す（ncm_prune_env_backups。残す数は .env の ENV_BACKUP_KEEP、既定 10）
 ncm_backup_env() {

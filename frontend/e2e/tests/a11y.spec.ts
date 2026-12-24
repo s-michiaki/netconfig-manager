@@ -76,6 +76,72 @@ test("モーダルを開いた状態（ユーザー追加・メンテナンス�
   await scan(page, "モーダル: ルールの追加");
 });
 
+/** 画面を開いて、読み込みが落ち着いてから検査する */
+async function openAndScan(page: Page, path: string, name: string) {
+  await openNav(page, path);
+  await expect(page).toHaveURL(new RegExp(`${path}$`));
+  await expect(page.locator(".page-title").first()).toBeVisible();
+  await page.waitForLoadState("networkidle");
+  await scan(page, name);
+}
+
+/** タブを順に開いて検査する */
+async function scanTabs(page: Page, screen: string, tabs: (string | RegExp)[]) {
+  for (const t of tabs) {
+    const tab = page.getByRole("tab", { name: t, exact: typeof t === "string" });
+    await tab.click();
+    await expect(tab).toHaveAttribute("aria-selected", "true");
+    await page.waitForLoadState("networkidle");
+    await scan(page, `${screen}: ${String(t)}`);
+  }
+}
+
+test("そのほかの画面", async ({ page }) => {
+  test.setTimeout(180_000);
+  await login(page);
+  // モニタリング（既定で無効）と構成図（描画のライブラリが中心）は対象外
+  const screens: [string, string][] = [
+    ["/search", "コンフィグ検索"], ["/activity", "アクティビティ"], ["/maintenance", "メンテナンス時間帯"],
+    ["/jump-hosts", "踏み台サーバ"], ["/credential-profiles", "認証情報プロファイル"], ["/commands", "コマンド実行"],
+    ["/collect", "コンフィグ収集"], ["/schedules", "スケジュール"], ["/terminal", "ターミナル"],
+    ["/reviews", "変更の確認"], ["/ignore-rules", "無視する行"], ["/hostkeys", "SSH ホスト鍵"],
+  ];
+  for (const [path, name] of screens) await openAndScan(page, path, name);
+});
+
+test("タブのある画面（監査ログ・Ping監視・コンプライアンス・脆弱性・通知設定）", async ({ page }) => {
+  test.setTimeout(180_000);
+  await login(page);
+  await openAndScan(page, "/audit", "監査ログ");
+  await scanTabs(page, "監査ログ", ["ターミナルの記録"]);
+  await openAndScan(page, "/ping", "Ping監視");
+  await scanTabs(page, "Ping監視", ["常時監視"]);
+  await openAndScan(page, "/compliance", "コンプライアンス");
+  await scanTabs(page, "コンプライアンス", ["機器別", /^ルール（/, /^例外（/]);
+  await openAndScan(page, "/vulns", "脆弱性・サポート期限");
+  await scanTabs(page, "脆弱性・サポート期限", ["機器別", "サポート期限", /^判定できない機器/]);
+  await openAndScan(page, "/notifications", "通知設定");
+  await scanTabs(page, "通知設定", ["ユーザーグループ", "メールサーバー"]);
+});
+
+test("モーダルを開いた状態（デバイス・踏み台サーバ・認証情報プロファイル・スケジュールの追加）", async ({ page }) => {
+  test.setTimeout(120_000);
+  await login(page);
+  const modals: [string, string][] = [
+    ["/devices", "デバイス追加"], ["/jump-hosts", "踏み台サーバ追加"],
+    ["/credential-profiles", "認証情報プロファイル追加"], ["/schedules", "スケジュール追加"],
+  ];
+  for (const [path, title] of modals) {
+    await openNav(page, path);
+    await page.getByRole("button", { name: "＋ 追加" }).click();
+    const dlg = page.getByRole("dialog", { name: title });
+    await expect(dlg).toBeVisible();
+    await scan(page, `モーダル: ${title}`);
+    await page.keyboard.press("Escape");
+    await expect(dlg).toHaveCount(0);
+  }
+});
+
 test("モーダルは Esc で閉じ、フォーカスを開いたボタンへ戻す。Tab はダイアログの中で回る", async ({ page }) => {
   await login(page);
   await openNav(page, "/users");

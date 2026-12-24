@@ -1,7 +1,10 @@
 """ログインの失敗回数の制限"""
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 from redis.exceptions import ConnectionError as RedisConnectionError
+from test_tools_clean_exit import REDIS, real_redis  # noqa: F401 - real_redis は fixture
 
 from app.core.config import settings
 from app.main import app
@@ -115,6 +118,85 @@ def test_concurrent_attempts_are_limited(monkeypatch):
     # ユーザー名を変えても、照合の合計は「接続元」の上限（6 回）を超えない
     assert [r.status_code for r in rs2].count(429) >= 27
     assert len(calls) <= 6
+
+
+async def _forward(ms):
+    """時間を進めたことにする（すべてのキーの残り時間を減らし、過ぎたものは消す）"""
+    r = login_limit.client()
+    for k in [k async for k in r.scan_iter("*")]:
+        left = await r.pttl(k) - ms
+        await (r.pexpire(k, left) if left > 0 else r.delete(k))
+
+
+def test_停止が明けたら_正しいパスワードで入れる(c, monkeypatch):
+    """停止の時間が数える期間より短い設定では、期間の終わりまで止める。明けた次の 1 回目で再び止まらない"""
+    import asyncio
+    monkeypatch.setattr(settings, "LOGIN_LOCK_MIN", 1)
+    monkeypatch.setattr(settings, "LOGIN_FAILURE_WINDOW_MIN", 60)
+    for _ in range(3):
+        assert _login(c, "admin", "wrong-pass").status_code == 401
+    asyncio.run(_forward(20 * 60_000))
+    r = _login(c, "admin", "initial-pass-123")
+    assert r.status_code == 429 and 39 * 60 < int(r.headers["Retry-After"]) <= 40 * 60
+    detail = json.loads(next(x for x in _audit(c, "auth.login_locked") if x["ip"] == "10.0.0.1")["detail"])
+    assert detail["minutes"] == 40  # 実際に止める時間
+    asyncio.run(_forward(39 * 60_000))
+    assert _login(c, "admin", "initial-pass-123").status_code == 429
+    asyncio.run(_forward(60_000))
+    assert _login(c, "admin", "initial-pass-123").status_code == 200
+
+
+# 右の数は、停止のときに回数を消していなかった v1.84.0 で、同じ模擬をしたときの回数
+@pytest.mark.parametrize(("lock", "window", "before"), [(1, 10, 30), (5, 10, 30), (10, 60, 5), (15, 10, 20)])
+def test_停止の時間を短くしても_1_時間に照合まで進める回数は増えない(monkeypatch, lock, window, before):
+    import asyncio
+    monkeypatch.setattr(settings, "LOGIN_LOCK_MIN", lock)
+    monkeypatch.setattr(settings, "LOGIN_FAILURE_WINDOW_MIN", window)
+
+    async def run():
+        passed = 0
+        for _ in range(360):  # 10 秒ごとに、止まるまで試す
+            while (await login_limit.begin_attempt("u", "192.0.2.1"))[0] == 0:
+                passed += 1
+            await _forward(10_000)
+        return passed
+    assert 0 < asyncio.run(run()) <= before
+
+
+def test_API_トークンの失敗も_数える期間の終わりまで止める(monkeypatch):
+    import asyncio
+    monkeypatch.setattr(settings, "LOGIN_MAX_FAILURES_PER_IP", 2)
+    monkeypatch.setattr(settings, "LOGIN_LOCK_MIN", 1)
+
+    async def run():
+        fails = [await login_limit.token_failure("192.0.2.9") for _ in range(4)]
+        await _forward(10 * 60_000)
+        return fails, await login_limit.token_failure("192.0.2.9")
+    assert asyncio.run(run()) == ([(0, False), (0, False), (600, True), (600, False)], (0, False))
+
+
+@pytest.mark.skipif(REDIS is None, reason="redis-server が必要")
+def test_停止の開始と同時の試行でも_上限を超えて通らない(real_redis, monkeypatch):  # noqa: F811
+    """停止中かの確認・加算・停止の開始・回数の消去は不可分（本物の Redis に、別々の接続から同時に送る）
+
+    偽の Redis では試行が順に進み、確認と加算の間に、ほかの試行の停止の開始が入り込まないので確かめられない
+    """
+    import asyncio
+
+    import redis.asyncio as aioredis
+
+    async def run():
+        r = aioredis.from_url(f"redis://127.0.0.1:{real_redis}/0")
+        monkeypatch.setattr(login_limit, "_client", r)
+        try:
+            out = []
+            for i in range(20):
+                res = await asyncio.gather(*[login_limit.begin_attempt(f"u{i}", f"192.0.2.{i}") for _ in range(100)])
+                out.append((sum(wait == 0 for wait, _ in res), [n for _, n in res if n]))
+            return out
+        finally:
+            await r.aclose()
+    assert asyncio.run(run()) == [(settings.LOGIN_MAX_FAILURES, [["user"]])] * 20
 
 
 def test_counters_have_expiry():

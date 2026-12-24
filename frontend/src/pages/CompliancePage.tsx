@@ -938,7 +938,7 @@ export default function CompliancePage() {
             <RedactedNote kind="rules" style={{ margin: "0 0 6px" }} />
             <div className="table-scroll">
               <table className="data-table">
-                <thead><tr><th>重要度</th><th>機器</th><th>ルール</th><th>違反箇所</th><th>検査</th><th /></tr></thead>
+                <thead><tr><th>重要度</th><th>機器</th><th>ルール</th><th>違反箇所</th><th>検査</th><th aria-label="操作" /></tr></thead>
                 <tbody>
                   {shown.map((x) => {
                     const key = `${x.device_id}:${x.rule_id}`;
@@ -1037,7 +1037,7 @@ export default function CompliancePage() {
           <RedactedNote kind="rules" style={{ margin: "0 0 6px" }} />
           <div className="table-scroll">
             <table className="data-table">
-              <thead><tr><th>ルール</th><th>重要度</th><th>対象</th><th>結果</th>{canWrite && <th />}</tr></thead>
+              <thead><tr><th>ルール</th><th>重要度</th><th>対象</th><th>結果</th>{canWrite && <th aria-label="操作" />}</tr></thead>
               <tbody>
                 {rules.map((r) => (
                   <tr key={r.id} style={{ opacity: r.enabled ? 1 : 0.55 }}>
@@ -1084,7 +1084,7 @@ export default function CompliancePage() {
             </p>
             <div className="table-scroll">
               <table className="data-table">
-                <thead><tr><th>ルール</th><th>機器</th><th>除外する箇所</th><th>理由</th><th>期限</th><th>登録</th>{canWrite && <th />}</tr></thead>
+                <thead><tr><th>ルール</th><th>機器</th><th>除外する箇所</th><th>理由</th><th>期限</th><th>登録</th>{canWrite && <th aria-label="操作" />}</tr></thead>
                 <tbody>
                   {exceptions.map((x) => (
                     <tr key={x.id} style={{ opacity: x.expired ? 0.6 : 1 }}>

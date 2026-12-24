@@ -1,7 +1,9 @@
+import re
 from collections.abc import Callable, Coroutine
 from typing import Any
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, WebSocketException, status
+from fastapi.requests import HTTPConnection
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,6 +36,42 @@ PASSWORD_CHANGE_ALLOWED = frozenset({
     ("POST", "/api/auth/logout-all"),
     ("POST", "/api/auth/activity"),  # 無操作のログアウトの数え直し（変更の画面を開いたまま切れないように）
 })
+
+
+# JSON の中の NUL（\u0000）。前の \ が偶数個のものだけ（\\u0000 は「\u0000」という 6 文字で、NUL ではない）
+_JSON_NUL = re.compile(rb"(?<!\\)(?:\\\\)*\\u0000")
+_FORM_TYPES = ("multipart/form-data", "application/x-www-form-urlencoded")
+# 本文を調べない API。ログインの NUL を含むユーザー名は、存在しないユーザー名と同じ 401 にし、回数も数える（api/auth.py）
+_NUL_BODY_EXEMPT = frozenset({"/api/auth/token"})
+
+
+async def reject_nul(conn: HTTPConnection) -> None:
+    """URL のパス・クエリ・本文のどこかに NUL があれば 422 にする（main.py で、すべての API の最初に付ける）。
+
+    NUL は PostgreSQL の文字列に入れられず、検索・保存のどちらでも DB のエラー（500）になる。
+    本文は FastAPI が読み終えたもの（request に残っている）を見るだけで、読み直さない。JSON は解釈せずにバイト列のまま探すので、
+    大きな本文でも遅くならない。アップロードしたファイルの中身は見ない（CSV の取り込みは、文字コードの誤りとして自分で断る）
+    """
+    query = conn.scope.get("query_string", b"")
+    found = "\x00" in conn.scope["path"] or b"%00" in query or b"\x00" in query
+    if conn.scope["type"] == "websocket":
+        if found:
+            raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION)
+        return
+    # 本文を使わない API（body_field が無い）では、本文を読まない
+    if not found and getattr(conn.scope.get("route"), "body_field", None) and conn.scope["path"] not in _NUL_BODY_EXEMPT:
+        found = await _body_has_nul(conn)
+    if found:
+        raise HTTPException(status_code=422, detail="使えない文字（NUL）が含まれています")
+
+
+async def _body_has_nul(request: Request) -> bool:
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() in _FORM_TYPES:
+        return any("\x00" in key or "\x00" in (v if isinstance(v, str) else v.filename or "")
+                   for key, v in (await request.form()).multi_items())
+    body = await request.body()
+    # そのままの NUL は JSON では使えない（UTF-16 の本文も、ここで断る）
+    return b"\x00" in body or (b"\\u0000" in body and _JSON_NUL.search(body) is not None)
 
 
 class IdleExpired(Exception):
@@ -105,7 +143,7 @@ async def _load_api_token_user(request: Request, db: AsyncSession, value: str) -
         wait, newly = await login_limit.token_failure(ip)
         if newly:
             await record_now(db, make_log("auth.login_locked", ip=ip, success=False,
-                                          detail={"unit": "接続元（API トークン）", "minutes": settings.LOGIN_LOCK_MIN}))
+                                          detail={"unit": "接続元（API トークン）", "minutes": -(-wait // 60)}))
         if wait:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,

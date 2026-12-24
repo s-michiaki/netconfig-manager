@@ -1092,7 +1092,8 @@ def test_import_cert_normal_run_commands_are_only_the_backup_beyond_before(alma_
     assert (b.install / ".env").read_text() == HTTPS_ENV  # 同じ値なので .env は変わらない（控えは取る）
     backup_calls = [c for c in calls if "netconfig-manager-backup" in c or "rootbackup" in c]
     # 控え（mkdir・chmod・install）と、古い控えの一覧（find。10 個以下なので消すものは無い）だけ
-    assert [c.split()[1] for c in backup_calls if c.startswith("sudo")] == ["mkdir", "chmod", "install", "find"]
+    # public-url-auto の読み取り（sudo cat）は、何も変えないので除く
+    assert [c.split()[1] for c in backup_calls if c.startswith("sudo") and not c.startswith("sudo cat ")] == ["mkdir", "chmod", "install", "find"]
 
 
 def test_import_cert_reloads_podman_network_after_firewalld_reload_before_restart(alma_import):
@@ -2073,3 +2074,164 @@ def test_first_install_continues_when_pending_mark_cannot_be_removed(alma):
     r = alma.run(stdin="\n" * 8, FAKE_RM_MARK_FAIL="1")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "消せませんでした" in r.stdout and "■ 停止" in r.stdout
+
+
+# ------------------------------------------------------------------ PUBLIC_URL の追従・手入力の値
+def reconfigure(b, ip="", http="", https=""):
+    """--reconfigure: INSTALL_DIR・IP・HTTP_PORT・HTTPS_PORT・Redis の順に入力する"""
+    r = b.run(["--reconfigure"], stdin=f"\n{ip}\n{http}\n{https}\nn\n")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert_safe(b)
+    return r, (b.install / ".env").read_text()
+
+
+def test_reconfigure_updates_automatic_public_url(alma):
+    all_installed(alma)
+    alma.env_file()  # PUBLIC_URL=http://192.0.2.10（自動の値。控えは無い）
+    _, env = reconfigure(alma, http="8080")
+    assert "PUBLIC_URL=http://192.0.2.10:8080\n" in env
+    # IP アドレスを変えても、控えがあるので自動の値と分かる
+    _, env = reconfigure(alma, ip="192.0.2.20")
+    assert "PUBLIC_URL=http://192.0.2.20:8080\n" in env
+    r, env = reconfigure(alma, ip="192.0.2.30", http="80")
+    assert "PUBLIC_URL=http://192.0.2.30\n" in env and "PUBLIC_URL を http://192.0.2.30 に更新しました" in r.stdout
+
+
+def test_reconfigure_continues_when_public_url_record_cannot_be_written(alma):
+    """控え（public-url-auto）を書けなくても、警告だけで続ける"""
+    all_installed(alma)
+    alma.env_file()
+    (alma.backup_dir / "public-url-auto").mkdir(parents=True)  # ディレクトリがあると書けない（root でも）
+    r, env = reconfigure(alma, http="8080")
+    assert "PUBLIC_URL=http://192.0.2.10:8080\n" in env and "public-url-auto を書けませんでした" in r.stdout
+
+
+def test_public_url_record_holds_only_the_url(alma):
+    all_installed(alma)
+    alma.env_file()
+    reconfigure(alma, http="8080")
+    assert (alma.backup_dir / "public-url-auto").read_text() == "http://192.0.2.10:8080\n"
+
+
+def test_reconfigure_keeps_manual_public_url_and_warns(alma):
+    all_installed(alma)
+    alma.env_file(OLD_ENV.replace("PUBLIC_URL=http://192.0.2.10", "PUBLIC_URL=http://ncm.example.test"))
+    r, env = reconfigure(alma, http="8080")
+    assert "PUBLIC_URL=http://ncm.example.test\n" in env
+    assert "[WARN] PUBLIC_URL（http://ncm.example.test）は自動で設定した値と違うため、変えません" in r.stdout
+
+
+@pytest.mark.parametrize("old, changed", [("https://192.0.2.10", True), ("https://ncm.example.test", False)])
+def test_import_cert_follows_https_port_only_for_automatic_url(tmp_path, old, changed):
+    b = import_box(tmp_path, env=OLD_ENV.replace("PUBLIC_URL=http://192.0.2.10", f"PUBLIC_URL={old}"))
+    put_certs(b)  # 前から HTTPS が有効
+    r = run_import(b, stdin="\n\n\n\n\n8443\n")  # 6 番目が HTTPS_PORT
+    assert r.returncode == 0, r.stdout + r.stderr
+    env = (b.install / ".env").read_text()
+    assert "HTTPS_PORT=8443\n" in env
+    assert f"PUBLIC_URL={'https://192.0.2.10:8443' if changed else old}\n" in env
+    assert ("自動で設定した値と違うため、変えません" in r.stdout) is not changed
+
+
+@pytest.mark.parametrize("bad", ["Passw0rd #12345", "abc${HOME}123", '"quoted-password', "back\\slash-pass", " lead-space-pass"])
+def test_first_install_asks_again_for_password_that_env_would_change(alma, bad):
+    from dotenv import dotenv_values
+
+    good = "Passw0rd#12345!"
+    # INSTALL_DIR・IP・HTTP・HTTPS・ADMIN_USERNAME（1 回目は空白入り）・ADMIN_PASSWORD（1 回目は使えない値）・POLICY
+    r = alma.run(stdin=f"\n\n\n\nnet admin\nnetadmin\n{bad}\n{good}\n\n")
+    assert r.returncode == 0, r.stdout + r.stderr
+    values = dotenv_values(alma.install / ".env")
+    assert values["ADMIN_PASSWORD"] == good and values["ADMIN_USERNAME"] == "netadmin"
+    assert "ADMIN_PASSWORD は使えません" in r.stdout and "ADMIN_USERNAME は使えません" in r.stdout
+    assert bad not in r.stdout + r.stderr
+
+
+def test_first_install_checks_chosen_ports(alma):
+    r = alma.run(stdin="\n\n8080\n8443\n\n\n\n")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert any("check_env.sh -m prod -p 8080 -s 8443" in c for c in alma.calls())
+
+
+def put_certs(b):
+    (b.install / "certs").mkdir(exist_ok=True)
+    (b.install / "certs" / "server.crt").write_text("crt")
+    (b.install / "certs" / "server.key").write_text("key")
+
+
+def test_typed_hostname_survives_next_reconfigure(alma):
+    """IP 欄に入れたホスト名の PUBLIC_URL は、次の --reconfigure（全部 Enter）で IP の URL に戻らない"""
+    all_installed(alma)
+    alma.env_file()
+    _, env = reconfigure(alma, ip="ncm.example.test")
+    assert "PUBLIC_URL=http://ncm.example.test\n" in env
+    r, env = reconfigure(alma)
+    assert "PUBLIC_URL=http://ncm.example.test\n" in env and "[WARN] PUBLIC_URL" not in r.stdout
+    _, env = reconfigure(alma, http="8080")  # ポートだけ変えたときは、ホスト名を保ったまま更新
+    assert "PUBLIC_URL=http://ncm.example.test:8080\n" in env
+
+
+def test_import_cert_twice_keeps_typed_hostname(tmp_path):
+    b = import_box(tmp_path)
+    # SAN にホスト名が無いので、警告の確認（y）にも答える
+    for stdin in ("\n\n\n\nncm.example.test\n\ny\n", "\n" * 6 + "y\n"):
+        r = run_import(b, stdin=stdin)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "PUBLIC_URL=https://ncm.example.test\n" in (b.install / ".env").read_text()
+
+
+def test_reconfigure_keeps_handwritten_https_url_without_https(alma):
+    """控えが無く HTTPS が無効: 手で書いた https://<IP>（前段で TLS を終端）は、ポートを変えても http に下げない"""
+    all_installed(alma)
+    alma.env_file(OLD_ENV.replace("PUBLIC_URL=http://192.0.2.10", "PUBLIC_URL=https://192.0.2.10"))
+    r, env = reconfigure(alma, http="8080")
+    assert "PUBLIC_URL=https://192.0.2.10\n" in env and "変えません" in r.stdout
+
+
+def test_import_cert_keeps_handwritten_https_url_without_certificate(tmp_path):
+    b = import_box(tmp_path, env=HTTPS_ENV)
+    r = run_import(b, stdin="\n\n\n\n\n8443\n")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "PUBLIC_URL=https://192.0.2.10\n" in (b.install / ".env").read_text() and "変えません" in r.stdout
+
+
+IP_NOTICE = "今の設定のホスト: 192.0.2.99 ／ 検出した IP: 192.0.2.10。IP アドレスが変わった場合は 192.0.2.10 を入力してください"
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_reconfigure_shows_detected_ip_when_it_differs(alma, recorded):
+    all_installed(alma)
+    alma.env_file(OLD_ENV.replace("192.0.2.10", "192.0.2.99"))
+    if recorded:
+        alma.backup_dir.mkdir(parents=True)
+        (alma.backup_dir / "public-url-auto").write_text("http://192.0.2.99\n")
+    r, env = reconfigure(alma)
+    assert IP_NOTICE in r.stdout and "PUBLIC_URL=http://192.0.2.99\n" in env
+    # 控えが無いと最後のアクセス URL は検出した IP になるので、通知のリンク先との違いを知らせる
+    assert ("[INFO] 通知のリンクは .env の PUBLIC_URL（http://192.0.2.99）を使います" in r.stdout) is not recorded
+
+
+def test_import_cert_shows_detected_ip_when_it_differs(tmp_path):
+    b = import_box(tmp_path, env=HTTPS_ENV.replace("192.0.2.10", "192.0.2.99"))
+    r = run_import(b)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert IP_NOTICE in r.stdout
+
+
+def test_reconfigure_all_enter_keeps_env_bytes(alma):
+    all_installed(alma)
+    alma.env_file()
+    reconfigure(alma, ip="ncm.example.test")
+    before = (alma.install / ".env").read_bytes()
+    reconfigure(alma)
+    assert (alma.install / ".env").read_bytes() == before
+
+
+def test_import_cert_second_run_keeps_env_bytes(tmp_path):
+    b = import_box(tmp_path)
+    r = run_import(b, stdin="\n\n\n\nncm.example.test\n\ny\n")
+    assert r.returncode == 0, r.stdout + r.stderr
+    before = (b.install / ".env").read_bytes()
+    r = run_import(b, stdin="\n" * 6 + "y\n")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (b.install / ".env").read_bytes() == before

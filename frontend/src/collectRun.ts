@@ -14,13 +14,20 @@ import { api, errorMessage } from "./api/client";
 import { isCollectStatus, judgeCollect, type CollectStatusData } from "./collectJudge";
 import { runLimited } from "./limitConcurrency";
 
-export type JobState = "queued" | "running" | "retry" | "success" | "unchanged" | "failed";
+/** abandoned: 画面の確認を打ち切った（収集は続いている。成功でも失敗でもない） */
+export type JobState = "queued" | "running" | "retry" | "success" | "unchanged" | "failed" | "abandoned";
 export interface JobPatch { state?: JobState; message?: string; taskId?: string }
 
 export const POST_CONCURRENCY = 10; // 収集の依頼を同時に出す数
 export const TASK_CONCURRENCY = 10; // /tasks/{id} の確認を同時に出す数
 export const POLL_INTERVAL_MS = 2000;
-export const POLL_TIMEOUT_MS = 15 * 60 * 1000;
+export const POLL_TIMEOUT_MS = 15 * 60 * 1000; // 結果を確認し続ける時間の基本
+export const POLL_TIMEOUT_PER_DEVICE_MS = 5000; // 1 台あたりの追加の目安（worker は同時 4 本・1 台 20 秒ほど）
+export const POLL_TIMEOUT_MAX_MS = 60 * 60 * 1000;
+/** 台数に応じた、結果を確認し続ける時間 */
+export const pollTimeoutMs = (count: number) => Math.min(POLL_TIMEOUT_MAX_MS, POLL_TIMEOUT_MS + count * POLL_TIMEOUT_PER_DEVICE_MS);
+export const ABANDONED_STARTED_MESSAGE = "確認を打ち切りました（収集は続いている可能性があります。結果はデバイス管理・アクティビティで確認）";
+export const ABANDONED_NOT_STARTED_MESSAGE = "確認を打ち切りました（まだ始まっていません。システム状態で worker の稼働を確認）";
 export const AMBIGUOUS_GRACE_MS = 90_000; // 依頼の応答が無かった機器を、動いている印も新しい結果も無いまま待つ時間
 export const RECHECK_MS = 15_000; // 待ち・収集中が続く機器の /tasks/{id} を確かめ直す最短の間隔
 export const RECHECK_PER_DEVICE_MS = 40; // 台数が多いときは、間隔を台数 × この値まで延ばす（500 台で 20 秒）
@@ -41,13 +48,13 @@ export interface RunHooks {
 }
 
 interface Track {
-  taskId?: string; posted: boolean; postFailedAt?: number; seenActive: boolean; failSeen: boolean; done: boolean; lastChecked: number;
+  taskId?: string; posted: boolean; postFailedAt?: number; seenActive: boolean; started: boolean; failSeen: boolean; done: boolean; lastChecked: number;
   candGap: number; gapCap: number; errs: number; // 終わったかもしれない機器の確認間隔（PENDING などが返るたびに倍にする）・その上限・続けた 5xx の回数
 }
 interface TaskResult { success?: boolean; skipped?: boolean; commit_hash?: string | null; added?: number; removed?: number; error?: string | null }
 
 export async function runCollect(targets: { id: string }[], hooks: RunHooks): Promise<void> {
-  const track = new Map<string, Track>(targets.map((d) => [d.id, { posted: false, seenActive: false, failSeen: false, done: false, lastChecked: 0, candGap: CANDIDATE_MIN_MS, gapCap: RECHECK_MS, errs: 0 }]));
+  const track = new Map<string, Track>(targets.map((d) => [d.id, { posted: false, seenActive: false, started: false, failSeen: false, done: false, lastChecked: 0, candGap: CANDIDATE_MIN_MS, gapCap: RECHECK_MS, errs: 0 }]));
   const buf = new Map<string, JobPatch>();
   let postedCount = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -62,7 +69,9 @@ export async function runCollect(targets: { id: string }[], hooks: RunHooks): Pr
   };
   const flushSoon = () => { if (timer === undefined) timer = setTimeout(flush, FLUSH_MS); };
   const put = (id: string, patch: JobPatch) => {
-    if (track.get(id)?.done) return;
+    const t = track.get(id);
+    if (t?.done) return;
+    if (t && (patch.state === "running" || patch.state === "retry")) t.started = true; // 一度でも実行中を見た
     buf.set(id, { ...buf.get(id), ...patch });
     flushSoon();
   };
@@ -119,9 +128,10 @@ export async function runCollect(targets: { id: string }[], hooks: RunHooks): Pr
 
   let posting = true;
   const poller = (async () => {
-    const deadline = Date.now() + POLL_TIMEOUT_MS;
+    const deadline = Date.now() + pollTimeoutMs(targets.length);
     let bad = 0;
-    while (hooks.isAlive() && (posting || pending().length > 0) && Date.now() < deadline) {
+    // 依頼を出し終えるまでは打ち切らない（まだ依頼していない機器を「収集は続いています」にしないため）
+    while (hooks.isAlive() && (posting || (pending().length > 0 && Date.now() < deadline))) {
       await sleep(POLL_INTERVAL_MS);
       if (!hooks.isAlive()) return;
       let status: CollectStatusData | null = null;
@@ -178,7 +188,7 @@ export async function runCollect(targets: { id: string }[], hooks: RunHooks): Pr
       await runLimited(checks, TASK_CONCURRENCY, checkTask, () => !hooks.isAlive());
       flush();
     }
-    if (hooks.isAlive()) pending().forEach((d) => finish(d.id, { state: "failed", message: "タイムアウト（結果を確認できませんでした）" }));
+    if (hooks.isAlive()) pending().forEach((d) => finish(d.id, { state: "abandoned", message: track.get(d.id)!.started ? ABANDONED_STARTED_MESSAGE : ABANDONED_NOT_STARTED_MESSAGE }));
     flush();
   })();
 

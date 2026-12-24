@@ -260,3 +260,146 @@ def test_collect_task_ignores_unknown_kwargs(shared_redis):
         assert res["skipped"] is True
     finally:
         shared_redis.delete(config_history.stuck_key(did))
+
+
+# ---------------------------------------------------------------- 最後の収集の結果・保持期間
+
+
+def _add_logs(rows):
+    """(device_id, status, 何日前か) の収集ログを足し、id を返す"""
+    import asyncio
+    from datetime import timedelta
+
+    from app.core.database import AsyncSessionLocal
+    from app.core.timeutil import utcnow
+    from app.models import CollectLog
+
+    async def go():
+        async with AsyncSessionLocal() as db:
+            logs = [CollectLog(id=str(uuid.uuid4()), device_id=d, status=s, message=None if s == "success" else "x",
+                               started_at=utcnow() - timedelta(days=n), finished_at=utcnow() - timedelta(days=n))
+                    for d, s, n in rows]
+            db.add_all(logs)
+            await db.commit()
+            return [x.id for x in logs]
+    return asyncio.run(go())
+
+
+def _log_ids(*device_ids):
+    import asyncio
+
+    from sqlalchemy import select
+
+    from app.core.database import AsyncSessionLocal
+    from app.models import CollectLog
+
+    async def go():
+        async with AsyncSessionLocal() as db:
+            return set((await db.execute(select(CollectLog.id).where(CollectLog.device_id.in_(device_ids)))).scalars())
+    return asyncio.run(go())
+
+
+def test_collect_status_reads_the_latest_log_with_the_index(shared_redis):
+    """機器ごとの最新の 1 件を返す。問い合わせは全行を読まず、索引で引く"""
+    import sqlite3
+
+    from conftest import TMP
+    from sqlalchemy import event
+
+    from app.core.database import engine
+    seen = []
+
+    def watch(conn, cursor, statement, params, *a):
+        if "collect_logs" in statement and statement.startswith("SELECT"):
+            seen.append((statement, params))
+    with TestClient(app) as c:
+        admin = login(c)
+        a, b, never = (_new_device(c, admin, "cst-last") for _ in range(3))
+        try:
+            _add_logs([(a, "success", 1), (a, "failed", 3), (b, "success", 9), (b, "failed", 2)])
+            event.listen(engine.sync_engine, "before_cursor_execute", watch)
+            try:
+                last = c.get("/api/devices/collect-status", headers=admin).json()["last"]
+            finally:
+                event.remove(engine.sync_engine, "before_cursor_execute", watch)
+            assert (last[a]["status"], last[b]["status"]) == ("success", "failed") and never not in last
+            assert len(seen) == 1
+            plan = [r[3] for r in sqlite3.connect(f"{TMP}/t.db").execute("explain query plan " + seen[0][0], seen[0][1])]
+            assert any("ix_collect_logs_device_id_started_at" in p for p in plan)
+            assert not [p for p in plan if p.startswith("SCAN") and "collect_logs" in p], plan
+        finally:
+            for d in (a, b, never):
+                c.delete(f"/api/devices/{d}", headers=admin)
+
+
+def test_purge_keeps_last_success_and_failure_of_each_device(shared_redis, monkeypatch):
+    """毎日の掃除で期間を過ぎた収集ログを消す。機器ごとの最後の成功・最後の失敗は残す。0 なら消さない"""
+    from app.core.config import settings
+    with TestClient(app) as c:
+        admin = login(c)
+        a, b = _new_device(c, admin, "cst-pa"), _new_device(c, admin, "cst-pb")
+        try:
+            ids = _add_logs([(a, "success", 1), (a, "success", 400), (a, "failed", 401), (a, "failed", 500),
+                             (b, "success", 600), (b, "success", 700), (b, "success", 800)])
+            monkeypatch.setattr(settings, "COLLECT_LOG_RETENTION_DAYS", 0)
+            assert worker.purge_audit_logs.apply().get()["collect_logs"] == 0 and _log_ids(a, b) == set(ids)
+            monkeypatch.setattr(settings, "COLLECT_LOG_RETENTION_DAYS", 365)
+            assert worker.purge_audit_logs.apply().get()["collect_logs"] == 4
+            assert _log_ids(a, b) == {ids[0], ids[2], ids[4]}
+            last = c.get("/api/devices/collect-status", headers=admin).json()["last"]
+            assert last[a]["status"] == last[b]["status"] == "success"
+        finally:
+            for d in (a, b):
+                c.delete(f"/api/devices/{d}", headers=admin)
+
+
+def test_collect_logs_are_kept_by_default():
+    """更新しただけで古い収集ログが消えないよう、保持期間の既定は 0（消さない）"""
+    from app.core.config import Settings
+    assert Settings.model_fields["COLLECT_LOG_RETENTION_DAYS"].default == 0
+
+
+def test_latest_log_is_decided_for_the_same_start_time_and_shared_with_overview(shared_redis):
+    """開始が同じ時刻なら終了の新しい行を最新とする（終了が無い行は後回し）。ダッシュボード・監視の出力も同じ問い合わせを使い、
+    開始が重ならない機器では、以前の集計（機器ごとの MAX）と同じ結果になる"""
+    import asyncio
+    from datetime import datetime, timedelta
+
+    from sqlalchemy import event, func, select
+
+    from app.core.database import AsyncSessionLocal, engine
+    from app.models import CollectLog
+    from app.services import overview
+    seen = []
+
+    def watch(conn, cursor, statement, *a):
+        seen.append(statement)
+    with TestClient(app) as c:
+        admin = login(c)
+        a, b = _new_device(c, admin, "cst-ta"), _new_device(c, admin, "cst-tb")
+        at = datetime(2026, 1, 1)
+        try:
+            async def go():
+                async with AsyncSessionLocal() as db:
+                    for i, sec in (("1", 5), ("2", 9), ("3", None), ("4", 7)):
+                        db.add(CollectLog(id=a[:30] + i, device_id=a, status="success", started_at=at,
+                                          finished_at=at + timedelta(seconds=sec) if sec else None))
+                    await db.commit()
+                    old = select(CollectLog.device_id, func.max(CollectLog.started_at).label("at")).group_by(
+                        CollectLog.device_id).subquery()
+                    rows = (await db.execute(select(CollectLog.device_id, CollectLog.id).join(
+                        old, (CollectLog.device_id == old.c.device_id) & (CollectLog.started_at == old.c.at)))).all()
+                    event.listen(engine.sync_engine, "before_cursor_execute", watch)
+                    try:
+                        new = await overview.latest_collect_logs(db)
+                    finally:
+                        event.remove(engine.sync_engine, "before_cursor_execute", watch)
+                    return rows, {d: x.id for d, x in new.items()}
+            _add_logs([(b, "success", 3), (b, "failed", 1)])
+            rows, new = asyncio.run(go())
+            assert new[a] == a[:30] + "2"
+            assert {d: i for d, i in rows if d != a} == {d: i for d, i in new.items() if d != a} and b in new
+            assert len(seen) == 1 and "max(" not in seen[0].lower()  # 全行の集計をしない
+        finally:
+            for d in (a, b):
+                c.delete(f"/api/devices/{d}", headers=admin)

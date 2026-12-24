@@ -131,11 +131,14 @@ export default function MailServerTab() {
   };
   const removeSecret = async (field: "password" | "ms_client_secret" | "google_client_secret" | "google_sa_json", label: string) => {
     if (!confirm(`${label}を削除しますか？`)) return;
+    setBusy(true);
     try {
       apply((await api.put<MailServer>("/mail/server", { ...body(), enabled: false, [field]: "" })).data);
       setMsg(`${label}を削除しました（メール送信は無効にしました）`);
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setBusy(false);
     }
   };
   const sendTest = async () => {
@@ -159,21 +162,27 @@ export default function MailServerTab() {
     }
   };
   const completeGoogle = async () => {
-    setError("");
+    setBusy(true); setError("");
     try {
-      apply((await api.post<MailServer>("/mail/google/complete", { url: pasted })).data);
+      // 同意の状態の表示だけを更新する（未保存の入力は残す）
+      setData((await api.post<MailServer>("/mail/google/complete", { url: pasted })).data);
       setAuthUrl(""); setPasted("");
       setMsg("Google アカウントの同意を保存しました");
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setBusy(false);
     }
   };
   const revokeGoogle = async () => {
     if (!confirm("保存している Google アカウントの同意（更新用トークン）を削除しますか？")) return;
+    setBusy(true);
     try {
-      apply((await api.delete<MailServer>("/mail/google")).data);
+      setData((await api.delete<MailServer>("/mail/google")).data); // 表示だけを更新する
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -194,6 +203,8 @@ export default function MailServerTab() {
         </div>
       )}
 
+      {/* 保存の通信中は入力できないようにする（保存中に入れた値が、応答で上書きされないように）。display: contents で見た目は変えない */}
+      <fieldset disabled={busy} style={{ display: "contents" }}>
       <label className="form-check" style={{ marginBottom: 12 }}>
         <input type="checkbox" checked={form.enabled} onChange={(e) => set("enabled", e.target.checked)} />
         <b>メール送信を有効にする</b>
@@ -365,10 +376,12 @@ export default function MailServerTab() {
         </p>
       </div>
 
+      </fieldset>
+
       {error && <p className="form-error">{error}</p>}
       {msg && <p className="ntf-ok">{msg}</p>}
       <div className="btn-row">
-        {data.has_password && form.auth !== "password" && <button className="btn btn-sm" onClick={() => removeSecret("password", "パスワード")}>保存済みのパスワードを削除</button>}
+        {data.has_password && form.auth !== "password" && <button className="btn btn-sm" onClick={() => removeSecret("password", "パスワード")} disabled={busy}>保存済みのパスワードを削除</button>}
         <button className="btn btn-primary" onClick={save} disabled={busy}>保存</button>
       </div>
 

@@ -44,7 +44,7 @@ def test_legacy_db_is_stamped_and_upgraded(monkeypatch, with_users):
     migrate.run_migrations()  # 2回目は何もしない（冪等）
 
     con = sqlite3.connect(path)
-    assert con.execute("select version_num from alembic_version").fetchone()[0] == "0051_monthly_maintenance"
+    assert con.execute("select version_num from alembic_version").fetchone()[0] == "0052_collect_logs_index"
     cols = [r[1] for r in con.execute("pragma table_info(devices)")]
     assert "jump_host_id" in cols and "private_key" in cols and "credential_profile_id" in cols
     # 既存の機器はプロファイルなし・ユーザー名はそのまま（今までどおり機器側の認証情報で接続する）
@@ -578,5 +578,148 @@ def test_0051_on_postgresql(monkeypatch):
         cols = asyncio.run(run(lambda c: [r[0] for r in c.execute(text(
             "select column_name from information_schema.columns where table_name = 'maintenance_windows'"))]))
         assert "month_rule_json" not in cols and "kind" in cols
+    finally:
+        stop()
+
+
+IX_0052 = "ix_collect_logs_device_id_started_at"
+
+
+def test_0052_collect_logs_index_sqlite(monkeypatch):
+    """0052: 収集ログの索引 (device_id, started_at)。行は変わらず、戻して上げ直せる"""
+    from alembic import command
+
+    path = f"{TMP}/m0052.db"
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{path}")
+    cfg = migrate._alembic_config()
+    command.upgrade(cfg, "0051_monthly_maintenance")
+    con = sqlite3.connect(path)
+    con.execute("insert into collect_logs (id, device_id, status, started_at) values ('l1', 'd1', 'success', '2026-01-01')")
+    con.commit()
+
+    def indexes():
+        return {r[1] for r in con.execute("pragma index_list(collect_logs)")}
+    command.upgrade(cfg, "0052_collect_logs_index")
+    assert IX_0052 in indexes()  # 別の接続で変わった表の定義を、ここで読み直す
+    assert [r[2] for r in con.execute(f"pragma index_info({IX_0052})")] == ["device_id", "started_at"]
+    command.downgrade(cfg, "0051_monthly_maintenance")
+    assert IX_0052 not in indexes()
+    command.upgrade(cfg, "0052_collect_logs_index")
+    assert IX_0052 in indexes() and con.execute("select id from collect_logs").fetchall() == [("l1",)]
+    con.close()
+
+
+def test_0052_on_postgresql(monkeypatch):
+    """0052 を PostgreSQL 16 でも。空の DB から一度に上げても通り、前回の失敗で残った使えない索引は作り直す。
+    作っている間も書き込みを止めない（CONCURRENTLY）"""
+    import asyncio
+
+    from alembic import command
+    from sqlalchemy import event, text
+    from sqlalchemy.engine import Engine
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from test_metrics import _pg_server
+
+    port, stop = _pg_server()
+    url = f"postgresql+asyncpg://pg@127.0.0.1:{port}/postgres"
+    seen = []
+
+    def watch(conn, cursor, statement, *a):
+        if IX_0052 in statement and "INDEX" in statement:
+            seen.append(statement)
+
+    async def sql(q):
+        engine = create_async_engine(url)
+        try:
+            async with engine.begin() as conn:
+                r = await conn.execute(text(q))
+                return [tuple(x) for x in r] if r.returns_rows else None
+        finally:
+            await engine.dispose()
+
+    def valid():
+        return asyncio.run(sql("select i.indisvalid from pg_index i join pg_class c on c.oid = i.indexrelid"
+                               f" where c.relname = '{IX_0052}'"))
+    event.listen(Engine, "before_cursor_execute", watch)
+    try:
+        monkeypatch.setattr(settings, "DATABASE_URL", url)
+        cfg = migrate._alembic_config()
+        command.upgrade(cfg, "head")
+        assert valid() == [(True,)]
+        assert seen and all("CONCURRENTLY" in s for s in seen)
+        command.downgrade(cfg, "0051_monthly_maintenance")
+        assert valid() == []
+        # 途中で失敗したときに残る形（使えない索引）から、もう一度上げる
+        asyncio.run(sql(f"create index {IX_0052} on collect_logs (device_id)"))
+        asyncio.run(sql(f"update pg_index set indisvalid = false where indexrelid = '{IX_0052}'::regclass"))
+        command.upgrade(cfg, "0052_collect_logs_index")
+        assert valid() == [(True,)]
+        assert "started_at" in asyncio.run(sql(f"select indexdef from pg_indexes where indexname = '{IX_0052}'"))[0][0]
+        assert asyncio.run(sql("select version_num from alembic_version")) == [("0052_collect_logs_index",)]
+    finally:
+        event.remove(Engine, "before_cursor_execute", watch)
+        stop()
+
+
+@pytest.mark.parametrize("sqlstate,fails,calls", [("40P01", 2, 3), ("40P01", 9, 4), ("42P07", 9, 1)])
+def test_upgrade_retries_only_on_deadlock(monkeypatch, sqlstate, fails, calls):
+    """適用が重なってデッドロックになったときだけ、3 回までやり直す（ほかの失敗はそのまま）"""
+    from sqlalchemy.exc import DBAPIError
+    seen, waits = [], []
+
+    def upgrade(cfg, rev):
+        seen.append(rev)
+        if len(seen) <= fails:
+            orig = Exception("x")
+            orig.sqlstate = sqlstate
+            raise DBAPIError("CREATE INDEX", None, orig)
+    monkeypatch.setattr(migrate.command, "upgrade", upgrade)
+    monkeypatch.setattr(migrate.time, "sleep", waits.append)
+    if fails < calls:
+        migrate._upgrade(None)
+    else:
+        with pytest.raises(DBAPIError):
+            migrate._upgrade(None)
+    assert len(seen) == calls and len(waits) == calls - 1
+
+
+def test_overlapping_upgrades_on_postgresql(monkeypatch):
+    """索引の作成中に別の適用が重なっても、どちらも落ちずに終わる（PostgreSQL 16。デッドロックは SQLSTATE で見分ける）"""
+    import asyncio
+    import os
+    import subprocess
+    import sys
+
+    from alembic import command
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from test_metrics import _pg_server
+
+    port, stop = _pg_server()
+    url = f"postgresql+asyncpg://pg@127.0.0.1:{port}/postgres"
+
+    async def sql(q):
+        engine = create_async_engine(url)
+        try:
+            async with engine.begin() as conn:
+                r = await conn.execute(text(q))
+                return [tuple(x) for x in r] if r.returns_rows else None
+        finally:
+            await engine.dispose()
+    try:
+        monkeypatch.setattr(settings, "DATABASE_URL", url)
+        command.upgrade(migrate._alembic_config(), "0051_monthly_maintenance")
+        asyncio.run(sql("insert into devices (id, name, hostname, platform, port, username, password, is_active, created_at,"
+                        " updated_at) values ('d1', 'n', '192.0.2.1', 'cisco_ios', 22, 'u', 'p', true, now(), now())"))
+        asyncio.run(sql("insert into collect_logs (id, device_id, status, started_at) select g::text, 'd1', 'success',"
+                        " now() - g * interval '1 second' from generate_series(1, 300000) g"))
+        procs = [subprocess.Popen([sys.executable, "-m", "app.core.migrate"], cwd=migrate.BACKEND_DIR,
+                                  env={**os.environ, "DATABASE_URL": url}, stderr=subprocess.PIPE, text=True)
+                 for _ in range(2)]
+        errs = [p.communicate(timeout=120)[1] for p in procs]
+        assert [p.returncode for p in procs] == [0, 0], errs
+        assert asyncio.run(sql("select i.indisvalid from pg_index i join pg_class c on c.oid = i.indexrelid"
+                               f" where c.relname = '{IX_0052}'")) == [(True,)]
+        assert asyncio.run(sql("select version_num from alembic_version")) == [("0052_collect_logs_index",)]
     finally:
         stop()

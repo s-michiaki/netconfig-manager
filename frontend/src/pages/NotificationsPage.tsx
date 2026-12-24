@@ -311,6 +311,10 @@ function EmailVerifyPanel({ items, sending, onChanged }: {
     <div className="ntf-section" data-testid="email-verify">
       <span className="form-label">メールの宛先の確認</span>
       <table className="data-table">
+        {/* 見出しは読み上げ用。高さ 0 で表のレイアウトに残す */}
+            <thead><tr>{["アドレス", "状態", "確認のメール", "操作"].map((h) => (
+              <th key={h} style={{ padding: 0, border: "none" }}><span className="sr-only">{h}</span></th>
+            ))}</tr></thead>
         <tbody>
           {items.map((i) => (
             <tr key={i.address}>
@@ -476,6 +480,8 @@ function MyTab({ deviceGroups }: { deviceGroups: DeviceGroup[] }) {
   return (
     <div className="card ntf-card">
       <p className="ntf-lead">機器のコンフィグの変更・コンプライアンス違反の発生・収集の失敗・機器情報の変化・Ping監視の応答なし・基準からのずれ・保存し忘れ・脆弱性とサポート期限を、Discord / Slack / Teams・メールに要約と画面へのリンクで送ります（差分やコンフィグの中身は送りません）。送る内容は通知設定ごとに選べます。</p>
+      {/* 保存の通信中は入力できないようにする（保存後の読み直しで、入れた値が上書きされないように） */}
+      <fieldset disabled={busy} style={{ display: "contents" }}>
       <div className="ntf-modes" role="radiogroup">
         {([
           ["inherit", "所属グループの設定を使う", "管理者が設定したユーザーグループの通知先・対象で通知します"],
@@ -520,6 +526,7 @@ function MyTab({ deviceGroups }: { deviceGroups: DeviceGroup[] }) {
           <LastResult n={data} />
         </div>
       )}
+      </fieldset>
 
       {error && <p className="form-error">{error}</p>}
       {msg && <p className="ntf-ok">{msg}</p>}
@@ -569,6 +576,7 @@ function GroupModal({
     <div className="modal-overlay">
       <div ref={dlg} className="modal" style={{ width: 620, maxWidth: "95vw" }} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{group ? "ユーザーグループの編集" : "ユーザーグループの作成"}</p>
+        <fieldset disabled={busy} style={{ display: "contents" }}>
         <div className="form-group">
           <label className="form-label" htmlFor="ug-name">名前</label>
           <input id="ug-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="例: ネットワーク運用チーム" autoFocus />
@@ -596,6 +604,7 @@ function GroupModal({
           </label>
           {enabled && <TargetForm current={group?.notification ?? null} form={form} setForm={setForm} deviceGroups={deviceGroups} idPrefix="ug" />}
         </div>
+        </fieldset>
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
           <button className="btn" onClick={onClose} disabled={busy}>キャンセル</button>
@@ -688,7 +697,7 @@ function GroupsTab({ deviceGroups }: { deviceGroups: DeviceGroup[] }) {
       <div className="card ntf-card" style={{ marginTop: 16 }}>
         <p className="ntf-lead"><b>通知先の確認</b> — 機器のグループと内容を選ぶと、その機器で起きたときの送信先を表示します（全ユーザーの設定を反映）</p>
         <div style={{ display: "flex", gap: 8 }}>
-          <select value={previewGroup} onChange={(e) => { setPreviewGroup(e.target.value); setPreview(null); }} style={{ maxWidth: 320 }}>
+          <select value={previewGroup} onChange={(e) => { setPreviewGroup(e.target.value); setPreview(null); }} style={{ maxWidth: 320 }} aria-label="機器のグループ">
             <option value="">未分類の機器</option>
             {deviceGroups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
           </select>

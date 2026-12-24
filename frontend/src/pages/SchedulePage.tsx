@@ -36,6 +36,7 @@ export default function SchedulePage() {
   const [error, setError] = useState("");
   const [formError, setFormError] = useState("");
   const [creating, setCreating] = useState(false);
+  const [timezone, setTimezone] = useState("サーバーの設定の時刻"); // サーバーの TIMEZONE の名前（読めなければこのまま）
 
   const load = () =>
     api.get<Schedule[]>("/schedules/").then((r) => setSchedules(r.data)).catch((e) => setError(errorMessage(e)));
@@ -44,6 +45,10 @@ export default function SchedulePage() {
     api.get<Device[]>("/devices/").then((r) => setDevices(r.data)).catch(() => undefined);
     api.get<{ id: string; name: string }[]>("/device-groups/").then((r) => setGroups(r.data)).catch(() => undefined);
     api.get<TagCount[]>("/devices/tags").then((r) => setTags(r.data)).catch(() => undefined);
+    // メンテナンス時間帯の画面と同じ取り方
+    api.get<{ timezone?: string }>("/maintenance-windows/active")
+      .then((r) => { if (r.data?.timezone) setTimezone(r.data.timezone); })
+      .catch(() => undefined);
   }, []);
 
   const deviceName = (id: string, s?: Schedule) => {
@@ -104,8 +109,8 @@ export default function SchedulePage() {
           <ModalDialog onClose={() => setShowAdd(false)} busy={creating}>
             <p className="modal-title">スケジュール追加</p>
             <div className="form-group">
-              <label className="form-label">名前</label>
-              <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+              <label className="form-label" htmlFor="sch-name">名前</label>
+              <input id="sch-name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
             </div>
             <div className="form-group">
               <label className="form-label" htmlFor="sch-kind">種類</label>
@@ -120,8 +125,9 @@ export default function SchedulePage() {
               </p>
             </div>
             <div className="form-group">
-              <label className="form-label">Cron式（Asia/Tokyo）</label>
+              <label className="form-label" htmlFor="sch-cron">Cron式（{timezone}）</label>
               <input
+                id="sch-cron"
                 value={form.cron_expression}
                 onChange={(e) => setForm({ ...form, cron_expression: e.target.value })}
                 className="mono"
@@ -131,8 +137,8 @@ export default function SchedulePage() {
               </p>
             </div>
             <div className="form-group">
-              <label className="form-label">対象</label>
-              <select value={form.target} onChange={(e) => setForm({ ...form, target: e.target.value })}>
+              <label className="form-label" htmlFor="sch-target">対象</label>
+              <select id="sch-target" value={form.target} onChange={(e) => setForm({ ...form, target: e.target.value })}>
                 <option value="all">全デバイス（有効なもの）</option>
                 <option value="tags">タグ（実行のときに付いている有効な機器）</option>
                 {groups.length > 0 && (

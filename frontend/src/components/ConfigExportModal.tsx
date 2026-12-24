@@ -65,7 +65,7 @@ export default function ConfigExportModal({ devices, onClose }: { devices: Devic
           ))}
         </div>
         {scope === "groups" && (
-          <div className="cmp-platforms" aria-label="機器グループ">
+          <div role="group" className="cmp-platforms" aria-label="機器グループ">
             {groups.map((g) => (
               <label key={g.id} className="form-check">
                 <input type="checkbox" checked={groupIds.includes(g.id)} onChange={() => toggle(groupIds, setGroupIds, g.id)} />
@@ -79,7 +79,7 @@ export default function ConfigExportModal({ devices, onClose }: { devices: Devic
           </div>
         )}
         {scope === "devices" && (
-          <div className="cmp-platforms" aria-label="機器">
+          <div role="group" className="cmp-platforms" aria-label="機器">
             {devices.map((d) => (
               <label key={d.id} className="form-check">
                 <input type="checkbox" checked={deviceIds.includes(d.id)} onChange={() => toggle(deviceIds, setDeviceIds, d.id)} />

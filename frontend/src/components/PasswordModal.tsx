@@ -62,11 +62,11 @@ export default function PasswordModal({ onClose }: { onClose: () => void }) {
             <p className="topo-muted topo-small" style={{ marginTop: 0 }}>変更すると、ほかの端末のログインは切れます（この画面はそのまま使えます）。</p>
             <div className="form-group">
               <label className="form-label">現在のパスワード</label>
-              <input type="password" value={current} onChange={(e) => setCurrent(e.target.value)} />
+              <input type="password" aria-label="現在のパスワード" value={current} onChange={(e) => setCurrent(e.target.value)} />
             </div>
             <div className="form-group">
               <label className="form-label">新しいパスワード（10文字以上）</label>
-              <input type="password" value={next} onChange={(e) => setNext(e.target.value)} />
+              <input type="password" aria-label="新しいパスワード（10文字以上）" value={next} onChange={(e) => setNext(e.target.value)} />
             </div>
             <label className="form-check" style={{ marginBottom: 12 }}>
               <input type="checkbox" checked={revokeTokens} onChange={(e) => setRevokeTokens(e.target.checked)} />

@@ -24,6 +24,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.credential_profiles import max_encrypted_bytes
 from app.api.deps import require
 from app.core.database import get_db
 from app.core.permissions import Perm
@@ -50,8 +51,13 @@ router = APIRouter()
 USER_MODE_LABELS = {"inherit": "所属グループの設定を使う", "custom": "個別に設定", "off": "通知しない"}
 GROUP_MODE_LABELS = {"custom": "有効", "off": "無効", "inherit": "—"}
 
-WebhookUrl = Annotated[str, StringConstraints(strip_whitespace=True, max_length=600)]
-# Teams は sig などを含み長い。長さの上限は notify.teams_url_error で検査する（pydantic の長さ違反の応答は入力値を含むため）
+_c = NotificationSetting.__table__.c
+# 長さは pydantic ではなく _apply で検査する（pydantic の長さ違反の応答は入力値を含み、Webhook の URL は秘密の値のため）
+WebhookUrl = Annotated[str, StringConstraints(strip_whitespace=True)]
+WEBHOOK_MAX_CHARS = 600
+WEBHOOK_MAX_BYTES = min(max_encrypted_bytes(_c.discord_webhook), max_encrypted_bytes(_c.slack_webhook))
+# Teams は sig などを含み長い。長さの上限は notify.teams_url_error で検査する（理由は上と同じ）。
+# 半角だけ・1024 文字までなので、暗号化後も列（2048）に収まる
 TeamsUrl = Annotated[str, StringConstraints(strip_whitespace=True)]
 
 
@@ -225,6 +231,9 @@ async def _apply(db: AsyncSession, owner_type: str, owner_id: str, p: Notificati
             raise HTTPException(status_code=422, detail=f"Teams の Webhook URL が正しくありません: {why}")
         if v and kind == "teams":
             p.teams_webhook = normalize_teams_url(v)  # スキーム・ホストは小文字にそろえて保存
+        elif v and (len(v) > WEBHOOK_MAX_CHARS or len(v.encode("utf-8", "surrogatepass")) > WEBHOOK_MAX_BYTES):
+            raise HTTPException(
+                status_code=422, detail=f"{kind.capitalize()} の Webhook URL が長すぎます（{WEBHOOK_MAX_CHARS} 文字まで）")
         if v and not valid_webhook(kind, v):
             example = "https://discord.com/api/webhooks/…" if kind == "discord" else "https://hooks.slack.com/services/…"
             raise HTTPException(

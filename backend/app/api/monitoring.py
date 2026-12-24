@@ -15,6 +15,7 @@ from pysnmp.error import PySnmpError
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.credential_profiles import fits_encrypted
 from app.api.deps import require
 from app.core.config import settings
 from app.core.database import get_db
@@ -40,7 +41,8 @@ NICE_BUCKETS = (600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400)
 UNUSED_DAYS = 30  # この日数より前から一度も使われていないルールを「未使用」とする
 TOP_FRESH_INTERVALS = 3  # 「使用率の高い順」に出すのは、最後の取得が取得間隔のこの回数分以内のもの
 
-Secret = Annotated[str, StringConstraints(max_length=256)]
+_c = SnmpSetting.__table__.c
+Secret = Annotated[str, StringConstraints(max_length=256), fits_encrypted(_c.community, _c.v3_auth_key, _c.v3_priv_key)]
 
 
 # ---------------------------------------------------------------- SNMP の設定

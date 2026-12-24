@@ -304,7 +304,8 @@ def test_unreadable_data_is_not_overwritten(ctx, column, caplog):
     db.commit()
 
     r = c.get(url, headers=op)
-    assert r.status_code == 500 and "保存データを読めません" in r.json()["detail"]
+    detail = r.json()["detail"]
+    assert r.status_code == 500 and detail["code"] == "topology_unreadable" and "保存データを読めません" in detail["message"]
     assert m["id"] in caplog.text
     assert c.get(f"{url}/status", headers=op).status_code == 500
     for body in ({"data": sample(devs)}, {"logical": sample(devs)}, {"name": name + "-x"}):

@@ -260,6 +260,8 @@ function Editor(props: EditorProps) {
   const [notice, setNotice] = useState("");
   const [saving, setSaving] = useState(false);
   const [editingMeta, setEditingMeta] = useState(false);
+  const [unreadable, setUnreadable] = useState(false); // 保存データを読めず、開けなかった（API の code が topology_unreadable）
+  const [deleteError, setDeleteError] = useState("");
 
   // ---------------------------------------------------------------- 取り消し・やり直し（編集中のみ）
   // 保存しても履歴は残し、保存より前の状態にも戻せる（保存した位置を savedAt に記録し、そこから動くと「未保存」）。
@@ -344,9 +346,13 @@ function Editor(props: EditorProps) {
 
   const load = useCallback(async () => {
     setError("");
+    setUnreadable(false);
     try {
       applyDetail((await api.get<MapDetail>(`/topology/maps/${mapId}`)).data);
     } catch (e) {
+      // ほかの 500（DB の一時的な切断など）では削除を案内しない（削除は戻せないため）
+      const res = (e as { response?: { data?: { detail?: { code?: string } } } }).response;
+      setUnreadable(res?.data?.detail?.code === "topology_unreadable");
       setError(errorMessage(e));
     }
   }, [mapId, applyDetail]);
@@ -868,8 +874,51 @@ img{display:block;max-width:100%;max-height:${landscape ? "250mm" : "370mm"};mar
   const selNodes = nodes.filter((n) => n.selected);
   const selEdges = edges.filter((e) => e.selected);
 
+  /** 開けない構成図があるときの、一覧からの削除 */
+  const deleteFromList = async (m: MapSummary) => {
+    if (!window.confirm(`構成図「${m.name}」を削除しますか？（機器の登録は削除されません）`)) return;
+    setDeleteError("");
+    try {
+      await api.delete(`/topology/maps/${m.id}`);
+      onDeleted();
+    } catch (e) {
+      setDeleteError(errorMessage(e));
+      if ((e as { response?: { status?: number } }).response?.status === 404) onChanged(); // もう無い: 一覧を読み直す
+    }
+  };
+
   if (!detail) {
-    return <div className="page-body">{error ? <p className="form-error">{error}</p> : "読み込み中..."}</div>;
+    if (!error) return <div className="page-body">読み込み中...</div>;
+    // 開けないときも、ほかの構成図へ切り替えられ、読めない構成図は一覧から削除できる
+    return (
+      <>
+        <div className="page-header">
+          <span className="page-title">構成図<HelpLink topic="topology" /></span>
+          <select className="topo-map-select" value={mapId} onChange={(e) => onSwitch(e.target.value)} aria-label="構成図を選択">
+            {maps.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+          </select>
+        </div>
+        <div className="page-body">
+          <p className="form-error">{error}{unreadable && canWrite && "（一覧から削除できます）"}</p>
+          {deleteError && <p className="form-error">{deleteError}</p>}
+          {!unreadable && <button className="btn" onClick={load}>再読み込み</button>}
+          {unreadable && canWrite && (
+            <table className="data-table" aria-label="構成図の一覧">
+              <thead><tr><th>名前</th><th>要素数（物理・論理）</th><th>操作</th></tr></thead>
+              <tbody>
+                {maps.map((m) => (
+                  <tr key={m.id}>
+                    <td>{m.name}{m.id === mapId && <span className="badge badge-warning" style={{ marginLeft: 6 }}>開けません</span>}</td>
+                    <td>{m.id === mapId ? "不明" : `${m.node_count}・${m.logical_node_count}`}</td>
+                    <td>{m.id === mapId && <button className="btn btn-sm btn-danger" aria-label={`「${m.name}」を削除`} onClick={() => deleteFromList(m)}>削除</button>}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </>
+    );
   }
 
   return (

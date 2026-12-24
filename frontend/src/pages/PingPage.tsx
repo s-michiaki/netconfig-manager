@@ -134,22 +134,22 @@ function TargetModal({
         <p className="modal-title">{target ? "監視対象の編集" : "監視対象の追加"}</p>
         <div className="form-group">
           <label className="form-label">名前</label>
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="例: 本社 既定GW" autoFocus />
+          <input aria-label="名前" value={name} onChange={(e) => setName(e.target.value)} placeholder="例: 本社 既定GW" autoFocus />
         </div>
         <div className="form-group">
           <label className="form-label">IP アドレス / ホスト名</label>
-          <input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="例: 192.168.1.1" />
+          <input aria-label="IP アドレス / ホスト名" value={address} onChange={(e) => setAddress(e.target.value)} placeholder="例: 192.168.1.1" />
         </div>
         <div className="form-group">
           <label className="form-label">表示するグループ</label>
-          <select value={groupId} onChange={(e) => setGroupId(e.target.value)}>
+          <select aria-label="表示するグループ" value={groupId} onChange={(e) => setGroupId(e.target.value)}>
             <option value="">（その他）</option>
             {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
           </select>
         </div>
         <div className="form-group">
           <label className="form-label">説明</label>
-          <input value={description} onChange={(e) => setDescription(e.target.value)} />
+          <input aria-label="説明" value={description} onChange={(e) => setDescription(e.target.value)} />
         </div>
         {error && <p className="form-error">{error}</p>}
         <div className="btn-row">
@@ -199,7 +199,7 @@ function CustomManager({
         )}
         <div className="table-scroll" style={{ maxHeight: "55vh", overflowY: "auto" }}>
           <table className="data-table">
-            <thead><tr><th>名前</th><th>アドレス</th><th>グループ</th><th>説明</th><th /></tr></thead>
+            <thead><tr><th>名前</th><th>アドレス</th><th>グループ</th><th>説明</th><th aria-label="操作" /></tr></thead>
             <tbody>
               {targets.length === 0 && (
                 <tr><td colSpan={5} style={{ color: "var(--color-muted)" }}>まだありません。「追加」から IP アドレスやホスト名を登録できます</td></tr>
@@ -254,7 +254,7 @@ function SelectModal({
       <div ref={dlg} className="modal" style={{ width: 640, maxWidth: "95vw" }} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">監視する対象を選ぶ</p>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
-          <input placeholder="名前・アドレスで絞り込み" value={q} onChange={(e) => setQ(e.target.value)} style={{ flex: 1, minWidth: 180 }} />
+          <input aria-label="監視対象を絞り込む" placeholder="名前・アドレスで絞り込み" value={q} onChange={(e) => setQ(e.target.value)} style={{ flex: 1, minWidth: 180 }} />
           <button className="btn btn-sm" onClick={() => setSel(new Set(all))}>すべて</button>
           <button className="btn btn-sm" onClick={() => setSel(new Set(activeOnly))}>有効なものだけ</button>
           <button className="btn btn-sm" onClick={() => setSel(new Set())}>解除</button>
@@ -537,7 +537,7 @@ export default function PingPage() {
         </span>}
         {tab === "live" && <div style={{ marginLeft: "auto", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <label style={{ fontSize: 12, color: "var(--color-muted)" }}>間隔</label>
-          <select value={interval} onChange={(e) => changeInterval(Number(e.target.value))} style={{ width: 80 }}>
+          <select aria-label="PING の間隔" value={interval} onChange={(e) => changeInterval(Number(e.target.value))} style={{ width: 80 }}>
             {INTERVALS.map((s) => <option key={s} value={s}>{s} 秒</option>)}
           </select>
           <button className="btn" onClick={() => setShowSelect(true)}>対象を選ぶ（{selected.size}）</button>
@@ -601,7 +601,7 @@ export default function PingPage() {
                 </colgroup>
                 <thead>
                   <tr>
-                    <th />
+                    <th aria-label="状態" />
                     <th>名前</th>
                     <th>アドレス</th>
                     <th className="num">損失率</th>

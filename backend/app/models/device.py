@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.crypto import EncryptedString, EncryptedText
@@ -300,6 +300,7 @@ class ConfigBaseline(Base):
 
 class CollectLog(Base):
     __tablename__ = "collect_logs"
+    __table_args__ = (Index("ix_collect_logs_device_id_started_at", "device_id", "started_at"),)  # 機器ごとの最新の 1 件を引く
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     device_id: Mapped[str] = mapped_column(String(36), ForeignKey("devices.id"), nullable=False)

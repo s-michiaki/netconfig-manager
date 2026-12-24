@@ -511,8 +511,44 @@ def test_collect_request_is_skipped_while_another_collect_waits(env, r):
     assert worker.collect_device_config.apply(args=(d["id"],)).get()["success"]
 
 
-def test_collect_state_ttl_covers_the_longest_collect():
-    assert worker.collect_state.TTL["running"] > worker.collect_device_config.time_limit
+def test_collect_state_running_ttl_is_short_but_covers_extend_interval():
+    """「収集中」の印は、worker の強制終了のあと 10 分以内に消える。延長が数回続けて失敗しても、収集の途中では消えない"""
+    assert device_lock.EXTEND_INTERVAL * 5 <= worker.collect_state.TTL["running"] <= 600
+
+
+def test_collect_running_mark_survives_a_long_collect(env, r):
+    """「収集中」の印は、期限より長い収集の間も残る（途中で消えたら書き直す）。終わったら消える"""
+    port, _, _ = fake_sshd.start()
+    d = _device(env, port)
+    key = worker.collect_state.key(d["id"])
+    seen = []
+    real = cs.collect_config_sync
+
+    def slow(device, *a, **kw):
+        first = r.get(key)
+        time.sleep(1.8)
+        seen.append(r.get(key) == first)  # 始めた時刻（経過時間の表示）も変わらない
+        r.delete(key)
+        time.sleep(0.6)
+        seen.append(r.get(key) == first)
+        return real(device, *a, **kw)
+
+    with mock.patch.dict(worker.collect_state.TTL, {"running": 1}), \
+            mock.patch.object(device_lock, "EXTEND_INTERVAL", 0.15), \
+            mock.patch.object(worker, "collect_config_sync", side_effect=slow):
+        assert worker.collect_device_config.apply(args=(d["id"],)).get()["success"]
+    assert seen == [True, True]
+    time.sleep(0.4)
+    assert not r.exists(key)
+
+
+def test_running_mark_does_not_touch_marks_of_others(r):
+    mark = worker.collect_state.RunningMark(r, "d1", "manual", "me")
+    worker.collect_state.mark(r, "d1", "retry", owner="other")
+    r.expire(worker.collect_state.key("d1"), 50)
+    mark.reacquire()
+    assert r.ttl(worker.collect_state.key("d1")) <= 50
+    assert worker.collect_state.parse(r.get(worker.collect_state.key("d1")))["state"] == "retry"
 
 
 def test_collect_keeps_locks_during_long_collect(env, r):

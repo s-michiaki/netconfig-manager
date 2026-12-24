@@ -83,30 +83,30 @@ function JumpHostModal({ jump, onClose, onSaved }: { jump: JumpHost | null; onCl
       <div ref={dlg} className="modal" style={{ width: 520 }} onClick={(e) => e.stopPropagation()}>
         <p className="modal-title">{isEdit ? `踏み台サーバ編集: ${jump.name}` : "踏み台サーバ追加"}</p>
         <div className="form-group">
-          <label className="form-label">名前</label>
-          <input value={form.name} onChange={(e) => set("name", e.target.value)} placeholder="例: bastion-tokyo" />
+          <label className="form-label" htmlFor="jh-name">名前</label>
+          <input id="jh-name" value={form.name} onChange={(e) => set("name", e.target.value)} placeholder="例: bastion-tokyo" />
         </div>
         <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 10 }}>
           <div className="form-group">
-            <label className="form-label">IPアドレス / FQDN</label>
-            <input value={form.hostname} onChange={(e) => set("hostname", e.target.value)} />
+            <label className="form-label" htmlFor="jh-host">IPアドレス / FQDN</label>
+            <input id="jh-host" value={form.hostname} onChange={(e) => set("hostname", e.target.value)} />
           </div>
           <div className="form-group">
-            <label className="form-label">SSHポート</label>
-            <input type="number" min={1} max={65535} value={form.port} onChange={(e) => set("port", +e.target.value)} />
+            <label className="form-label" htmlFor="jh-port">SSHポート</label>
+            <input type="number" id="jh-port" min={1} max={65535} value={form.port} onChange={(e) => set("port", +e.target.value)} />
           </div>
         </div>
         <div className="form-group">
-          <label className="form-label">ユーザー名</label>
-          <input value={form.username} onChange={(e) => set("username", e.target.value)} autoComplete="off" />
+          <label className="form-label" htmlFor="jh-user">ユーザー名</label>
+          <input id="jh-user" value={form.username} onChange={(e) => set("username", e.target.value)} autoComplete="off" />
         </div>
 
         <p className="section-label" style={{ marginTop: 6 }}>認証（パスワード・秘密鍵のどちらか、または両方）</p>
         <div className="form-group">
-          <label className="form-label">
+          <label className="form-label" htmlFor="jh-pw">
             パスワード{isEdit && jump.has_password ? "（設定済み。変更時のみ入力）" : ""}
           </label>
-          <input type="password" autoComplete="new-password" value={form.password}
+          <input type="password" id="jh-pw" autoComplete="new-password" value={form.password}
             onChange={(e) => set("password", e.target.value)} disabled={form.clear_password} />
           {isEdit && jump.has_password && (
             <label className="form-check" style={{ marginTop: 6 }}>
@@ -116,10 +116,11 @@ function JumpHostModal({ jump, onClose, onSaved }: { jump: JumpHost | null; onCl
           )}
         </div>
         <div className="form-group">
-          <label className="form-label">
+          <label className="form-label" htmlFor="jh-key">
             秘密鍵（OpenSSH / PEM 形式）{isEdit && jump.has_private_key ? `— 設定済み: ${jump.key_info ?? ""}` : ""}
           </label>
           <textarea
+            id="jh-key"
             className="mono"
             rows={5}
             value={form.private_key}
@@ -146,13 +147,13 @@ function JumpHostModal({ jump, onClose, onSaved }: { jump: JumpHost | null; onCl
           </div>
         </div>
         <div className="form-group">
-          <label className="form-label">鍵のパスフレーズ（鍵が保護されている場合）</label>
-          <input type="password" autoComplete="new-password" value={form.key_passphrase}
+          <label className="form-label" htmlFor="jh-passphrase">鍵のパスフレーズ（鍵が保護されている場合）</label>
+          <input type="password" id="jh-passphrase" autoComplete="new-password" value={form.key_passphrase}
             onChange={(e) => set("key_passphrase", e.target.value)} disabled={form.clear_private_key} />
         </div>
         <div className="form-group">
-          <label className="form-label">説明（任意）</label>
-          <input value={form.description} onChange={(e) => set("description", e.target.value)} />
+          <label className="form-label" htmlFor="jh-desc">説明（任意）</label>
+          <input id="jh-desc" value={form.description} onChange={(e) => set("description", e.target.value)} />
         </div>
         {!(willHavePassword || willHaveKey) && (
           <p className="form-error">パスワードと秘密鍵の少なくとも一方が必要です</p>

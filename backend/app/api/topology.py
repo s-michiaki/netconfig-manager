@@ -211,7 +211,12 @@ def _parse(m: TopologyMap, raw: str | None, label: str) -> TopologyData:
         logger.error("構成図の保存データを読めません: id=%s %s: %s", m.id, label, _error_summary(e))
         raise HTTPException(
             status_code=500,
-            detail=f"構成図の{label}の保存データを読めません（データは変更していません。サーバーのログを確認してください）",
+            # code: 画面が「読めない構成図」（削除を案内する）と、ほかの 500 を区別するための印
+            detail={
+                "code": "topology_unreadable",
+                "message": f"構成図の{label}の保存データを読めません"
+                           "（データは変更していません。サーバーのログを確認してください）",
+            },
         ) from e
 
 

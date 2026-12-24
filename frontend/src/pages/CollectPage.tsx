@@ -11,10 +11,10 @@ const UNGROUPED = "__none__";
 
 interface Job { device: Device; taskId?: string; state: JobState; message?: string; }
 
-const FINISHED: JobState[] = ["success", "unchanged", "failed"];
+const FINISHED: JobState[] = ["success", "unchanged", "failed"]; // abandoned（確認の打ち切り）は、終わった件数に数えない
 
 const ICON: Record<JobState, string> = {
-  queued: "⏳", running: "🔄", retry: "🔁", success: "✅", unchanged: "➖", failed: "❌",
+  queued: "⏳", running: "🔄", retry: "🔁", success: "✅", unchanged: "➖", failed: "❌", abandoned: "⌛",
 };
 
 function describe(job: Job): string {
@@ -25,6 +25,7 @@ function describe(job: Job): string {
     case "success": return job.message ? `完了 — 新しい世代を保存 ${job.message}` : "完了";
     case "unchanged": return "完了 — 変更なし";
     case "failed": return `失敗 — ${job.message ?? "不明なエラー"}`;
+    case "abandoned": return job.message ?? "確認を打ち切りました";
   }
 }
 
@@ -37,6 +38,7 @@ const DeviceRow = memo(function DeviceRow({ d, checked, running, platformLabel, 
       <td>
         <input
           type="checkbox"
+          aria-label={`${d.name} を収集の対象にする`}
           checked={checked}
           onChange={() => onToggle(d.id)}
           disabled={running || !d.is_active}
@@ -149,6 +151,10 @@ export default function CollectPage() {
   const finished = jobs.filter((j) => FINISHED.includes(j.state)).length;
   const progress = jobs.length ? Math.round((finished / jobs.length) * 100) : 0;
   const failed = jobs.filter((j) => j.state === "failed").length;
+  const abandoned = jobs.filter((j) => j.state === "abandoned").length;
+  const doneText = abandoned
+    ? `確認を打ち切り ${abandoned} 件${failed ? `（失敗 ${failed} 件）` : ""}`
+    : failed ? `完了（失敗 ${failed} 件）` : "完了";
 
   return (
     <div className="page">
@@ -164,7 +170,7 @@ export default function CollectPage() {
         {jobs.length > 0 && (
           <div className="card" style={{ marginBottom: 16, display: "flex", alignItems: "center", gap: 12 }}>
             <span style={{ fontSize: 12, color: "var(--color-muted)", whiteSpace: "nowrap" }}>
-              {running && posted.done < posted.total ? `依頼済み ${posted.done} / ${posted.total} 台` : running ? "収集中..." : failed ? `完了（失敗 ${failed} 件）` : "完了"}
+              {running && posted.done < posted.total ? `依頼済み ${posted.done} / ${posted.total} 台` : running ? "収集中..." : doneText}
             </span>
             <div className="progress-wrap">
               <div className="progress-bar" style={{ width: `${progress}%` }} />
@@ -193,6 +199,7 @@ export default function CollectPage() {
                   <th>
                     <input
                       type="checkbox"
+                      aria-label="表示している機器をすべて選ぶ"
                       checked={shown.some((d) => d.is_active) && shown.filter((d) => d.is_active).every((d) => selected.has(d.id))}
                       onChange={(e) => toggleAll(e.target.checked)}
                       disabled={running}

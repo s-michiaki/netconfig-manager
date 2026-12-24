@@ -798,7 +798,7 @@ def test_redis_down_does_not_block_tokens(client, ctx, ip, monkeypatch):
     class Down:
         async def ttl(self, *a):
             raise RedisConnectionError("down")
-        set = delete = decrby = ttl
+        set = delete = decrby = eval = ttl
 
         def pipeline(self, **kw):
             raise RedisConnectionError("down")

@@ -130,7 +130,7 @@ function WindowModal({ win, groups, devices, tags, timezone, onClose, onSaved }:
             <option value="all">すべての機器</option>
           </select>
           {form.scope === "groups" && (
-            <div className="ntf-groups" aria-label="対象の機器グループ">
+            <div role="group" className="ntf-groups" aria-label="対象の機器グループ">
               {groups.map((g) => (
                 <label key={g.id} className="form-check">
                   <input type="checkbox" checked={form.group_ids.includes(g.id)} onChange={(e) => toggle("group_ids", g.id, e.target.checked)} />
@@ -143,7 +143,7 @@ function WindowModal({ win, groups, devices, tags, timezone, onClose, onSaved }:
           {form.scope === "devices" && (
             <>
               <input aria-label="機器を絞り込む" value={q} onChange={(e) => setQ(e.target.value)} placeholder="機器名・ホスト名で絞り込み" style={{ marginTop: 8 }} />
-              <div className="ntf-groups mw-devices" aria-label="対象の機器">
+              <div role="group" className="ntf-groups mw-devices" aria-label="対象の機器">
                 {shown.map((d) => (
                   <label key={d.id} className="form-check">
                     <input type="checkbox" checked={form.device_ids.includes(d.id)} onChange={(e) => toggle("device_ids", d.id, e.target.checked)} />

@@ -91,8 +91,14 @@ class TerminalSessionPage(BaseModel):
 
 def naive_utc(dt: datetime) -> datetime:
     """絞り込みの日時を、DB の DateTime（UTC の naive）と比べる形にする。
-    タイムゾーン付き（+09:00 など）は UTC に直してから外す。タイムゾーンなしは今までどおり UTC とみなす"""
-    return dt.astimezone(UTC).replace(tzinfo=None) if dt.tzinfo is not None else dt
+    タイムゾーン付き（+09:00 など）は UTC に直してから外す。タイムゾーンなしは今までどおり UTC とみなす。
+    時差を引くと表せる範囲（1〜9999 年）の外になる日時は 422"""
+    if dt.tzinfo is None:
+        return dt
+    try:
+        return dt.astimezone(UTC).replace(tzinfo=None)
+    except OverflowError as e:
+        raise HTTPException(status_code=422, detail="日時が扱える範囲の外です") from e
 
 
 MAX_OFFSET = 100_000  # 一覧の offset の上限（プロファイルの機器一覧などと同じ）
@@ -214,17 +220,38 @@ async def get_log(log_id: str, db: AsyncSession = Depends(get_db)):
 END_KIND_DESC = "終了の理由の種類（GET /terminal-end-kinds）。none は種類の記録が無いもの（この版より前の記録など）"
 
 
+STOP_REASON_MARGIN = timedelta(minutes=5)  # terminal.close は、終了時刻のすぐあとに記録される
+STOP_REASON_BATCH = 50  # 1 回の問い合わせに並べる日時の範囲の数（一覧の 1 ページは最大 500 行なので、最大 10 回）
+
+
+def _close_ranges(ends: list[datetime]) -> list[tuple[datetime, datetime]]:
+    """終了時刻ごとの前後の短い範囲。重なるものは 1 つにまとめる"""
+    out: list[tuple[datetime, datetime]] = []
+    for end in sorted(ends):
+        first, last = end - STOP_REASON_MARGIN, end + STOP_REASON_MARGIN
+        if out and first <= out[-1][1]:
+            out[-1] = (out[-1][0], last)
+        else:
+            out.append((first, last))
+    return out
+
+
 async def _stop_reasons(db: AsyncSession, rows: list[TerminalSession]) -> dict[str, str]:
-    """途中までの記録が止まった理由（セッション ID → limit / write_failed）。操作履歴の terminal.close から読む"""
+    """途中までの記録が止まった理由（セッション ID → limit / write_failed）。操作履歴の terminal.close から読む
+
+    読むのは、途中までの行ごとの終了時刻の前後だけ（ページの最初から最後までの範囲だと、絞り込みによっては何か月分も読む）
+    """
     cut = {r.id: r for r in rows if r.truncated and r.ended_at}
     if not cut:
         return {}
-    ends = [r.ended_at for r in cut.values()]
-    margin = timedelta(minutes=5)  # terminal.close は、終了時刻のすぐあとに記録される
-    details = (await db.execute(select(AuditLog.detail).where(
-        AuditLog.action == "terminal.close", AuditLog.at >= min(ends) - margin, AuditLog.at <= max(ends) + margin,
-        AuditLog.target_id.in_({r.device_id for r in cut.values()}), AuditLog.detail.like('%"recording"%'),
-    ))).scalars().all()
+    ranges = _close_ranges([r.ended_at for r in cut.values()])
+    details: list[str] = []
+    for i in range(0, len(ranges), STOP_REASON_BATCH):
+        details += (await db.execute(select(AuditLog.detail).where(
+            AuditLog.action == "terminal.close",
+            or_(*[AuditLog.at.between(a, b) for a, b in ranges[i:i + STOP_REASON_BATCH]]),
+            AuditLog.target_id.in_({r.device_id for r in cut.values()}), AuditLog.detail.like('%"recording"%'),
+        ))).scalars()
     out = {}
     for text in details:
         try:

@@ -13,7 +13,7 @@
 #
 # 環境変数（どれも省略できる）:
 #   RESTORE_YES=1                 確認（yes の入力・.env の扱いの選択）を省く（自動で実行するとき）
-#   RESTORE_ENV=all|keys          .env の扱い（下の 5.）。指定が無ければ、違いを表示して聞く
+#   RESTORE_ENV=all|keys          .env の扱い（下の 7.）。指定が無ければ、違いを表示して聞く
 #                                 （RESTORE_YES=1 のときは、注意が要るキーが変わらなければ all、変わるなら止める）
 #   RESTORE_ALLOW_UNENCRYPTED=1   暗号化を使っている環境（BACKUP_ENCRYPT_PASSPHRASE_FILE あり）で、暗号化していない
 #                                 バックアップを RESTORE_YES=1 で戻すとき（対話なら、注意を表示して yes で確かめる）
@@ -24,6 +24,7 @@
 #      絶対パス・..・デバイスなどを含むものは止める）、.env の違いの表示と確認、DB のダンプを pg_restore -l で読めるか、
 #      ダンプの版（alembic）がこのコードの backend/migrations/versions と、動いている backend のコンテナの中にもあるか
 #      （どちらかに無ければ、先に setup.sh で更新。コンテナを見られないときはコードだけ）
+#      順番は、復号・中身の一覧・.env の違いの確認 → 続けるかの確認（yes）→ DB のコンテナの起動・ダンプとその版の確認
 #   2. 今の .env と証明書の控えを /root/netconfig-manager-backup/ に取る（取れなければここで止める）
 #   3. アプリのコンテナ（backend / worker / beat / frontend）を止める（db と redis は動かしたまま）
 #   4. DB を作り直してダンプを流し込む（Redis の rotate_key の最後の結果も消す。戻したデータには当てはまらないため）
@@ -38,7 +39,7 @@
 #              （Redis の認証）は今の .env の値のまま（Redis は復元の対象ではないため）
 #        keys: 今の .env のまま、DEVICE_ENCRYPTION_KEY・DEVICE_ENCRYPTION_KEY_OLD・SECRET_KEY だけをバックアップの値にする
 #              （バックアップに DEVICE_ENCRYPTION_KEY_OLD が無ければ、今の .env の値のまま）
-#      DB ユーザーのパスワードを（戻した）.env に合わせる
+#      .env を書き換える前に、DB ユーザーのパスワードをこれから使う .env の値に合わせる（.env を戻さないときも、今の値に合わせる）
 #   8. コンテナを起動する（.env を変えたときは作り直す。起動時にマイグレーションが適用される）。
 #      /api/health の応答を最長 5 分待ち、応答が無ければログの見方を出して終了コード 1
 #
@@ -56,8 +57,10 @@ INSTALL_DIR="${INSTALL_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 # shellcheck source=lib/compose.sh
 [ -f "$SCRIPT_DIR/lib/compose.sh" ] && . "$SCRIPT_DIR/lib/compose.sh"
 gpg_hint() { if declare -F ncm_install_hint >/dev/null; then ncm_install_hint gpg; else echo "dnf install gnupg2"; fi; }
-PROJECT_NAME="${PROJECT_NAME:-$(basename "$INSTALL_DIR")}"
 CONTAINER_CMD="${CONTAINER_CMD:-podman}"
+# compose のプロジェクト名: PROJECT_NAME の指定 → 設置場所の名前。データを置き換えるので、label からは自動で選ばない
+PROJECT_EXPLICIT="${PROJECT_NAME:+1}"
+PROJECT_NAME="${PROJECT_NAME:-$(basename "$INSTALL_DIR")}"
 COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.prod.yml}"
 ENV_BACKUP_DIR="${ENV_BACKUP_DIR:-/root/netconfig-manager-backup}"
 RESTORE_WORK_DIR="${RESTORE_WORK_DIR:-/var/tmp}"
@@ -148,6 +151,21 @@ parse_env() {
 # 今の .env の値（.env が無ければ空。set -e で止まらないよう、必ず 0 で終わる）
 cur_env_value() { [ -f "$INSTALL_DIR/.env" ] || return 0; env_value "$INSTALL_DIR/.env" "$1"; }
 
+# コンテナのプロジェクト名が設置場所の名前と違う・複数あるときは、何も変えずに止める（指定したときは、指定のとおり進む）。
+# 動いている backend が無ければ、止まっているものも調べる（失敗した復元のあとは backend が止まっている）
+if [ -z "$PROJECT_EXPLICIT" ] && declare -F ncm_project_names >/dev/null; then
+  FOUND_PROJECTS=$(ncm_project_names "$INSTALL_DIR" running)
+  [ -n "$FOUND_PROJECTS" ] || FOUND_PROJECTS=$(ncm_project_names "$INSTALL_DIR")
+  if [ -n "$FOUND_PROJECTS" ] && [ "$FOUND_PROJECTS" != "$PROJECT_NAME" ]; then
+    if [[ "$FOUND_PROJECTS" == *" "* ]]; then
+      die "この設置場所のコンテナに、複数のプロジェクト名があります（${FOUND_PROJECTS}）。戻す対象を確かめて、次のように実行してください（何も変えていません）: sudo PROJECT_NAME=<名前> bash $INSTALL_DIR/scripts/restore.sh $FILE"
+    fi
+    die "実際のプロジェクト名は ${FOUND_PROJECTS} のようです。次のように実行してください（何も変えていません）: sudo PROJECT_NAME=${FOUND_PROJECTS} bash $INSTALL_DIR/scripts/restore.sh $FILE"
+  fi
+fi
+# 失敗したときの案内に出すコマンド。指定したプロジェクト名は、案内にも付ける（付けずに打つと、別の DB が対象になりうる）
+RESTORE_CMD="sudo ${PROJECT_EXPLICIT:+PROJECT_NAME=$PROJECT_NAME }bash $SCRIPT_DIR/restore.sh"
+
 umask 077
 [ -d "$RESTORE_WORK_DIR" ] || mkdir -p "$RESTORE_WORK_DIR"
 WORK=$(mktemp -d "$RESTORE_WORK_DIR/netconfig-restore.XXXXXXXX")
@@ -186,21 +204,21 @@ on_exit() {
     stopped)
       echo "  データ（DB・ボリューム・証明書・.env）はまだ変えていません。アプリを起動するだけで元に戻ります:"
       echo "     $UP_CMD   （または bash $SCRIPT_DIR/setup.sh）"
-      echo "  原因を直してから、もう一度復元できます: sudo bash $SCRIPT_DIR/restore.sh $FILE" ;;
+      echo "  原因を直してから、もう一度復元できます: $RESTORE_CMD $FILE" ;;
     data)
       echo "  DB・ボリュームを変えた後です（.env はまだ変えていません）。このまま起動しないでください（空・途中のデータで動きます）。"
-      echo "  1. 原因を直して、もう一度同じバックアップで復元する: sudo bash $SCRIPT_DIR/restore.sh $FILE"
-      echo "  2. 別のバックアップで復元する: sudo bash $SCRIPT_DIR/backup.sh --list で選んで、sudo bash $SCRIPT_DIR/restore.sh <ファイル>"
+      echo "  1. 原因を直して、もう一度同じバックアップで復元する: $RESTORE_CMD $FILE"
+      echo "  2. 別のバックアップで復元する: sudo bash $SCRIPT_DIR/backup.sh --list で選んで、$RESTORE_CMD <ファイル>"
       echo "  （復元が終われば、アプリは作り直して起動されます）" ;;
     env)
       echo "  データの復元は済み、DB のパスワードをこれから使う .env に合わせている途中です（.env はまだ書き換えていません）。"
       echo "  このまま起動しないでください（DB のパスワードが今の .env と合わない可能性があります）。"
-      echo "  1. 原因を直して、もう一度同じバックアップで復元する: sudo bash $SCRIPT_DIR/restore.sh $FILE"
-      echo "  2. 別のバックアップで復元する: sudo bash $SCRIPT_DIR/backup.sh --list で選んで、sudo bash $SCRIPT_DIR/restore.sh <ファイル>" ;;
+      echo "  1. 原因を直して、もう一度同じバックアップで復元する: $RESTORE_CMD $FILE"
+      echo "  2. 別のバックアップで復元する: sudo bash $SCRIPT_DIR/backup.sh --list で選んで、$RESTORE_CMD <ファイル>" ;;
     *)
       echo "  データの復元は済み、DB のパスワード・.env をこれから使うものに合わせた後です（起動の段階で止まりました）。"
       echo "  1. 作り直して起動する: bash $SCRIPT_DIR/setup.sh（更新も行います）、または $UP_CMD"
-      echo "  2. うまくいかなければ、もう一度同じバックアップで復元する（最後に作り直して起動します）: sudo bash $SCRIPT_DIR/restore.sh $FILE"
+      echo "  2. うまくいかなければ、もう一度同じバックアップで復元する（最後に作り直して起動します）: $RESTORE_CMD $FILE"
       [ -z "$ENV_SAVED" ] || [ "$ENV_STATE" = "変えていません" ] \
         || echo "  ※ 復元の前の .env（$ENV_SAVED）に戻すのは、DB も別のバックアップで戻すときだけにしてください（今の DB の暗号化の鍵と DB のパスワードは、今の .env に合っています）" ;;
   esac
@@ -235,7 +253,7 @@ too_large() {
   echo "   必要な大きさの目安: $LIMIT バイト（$(human "$LIMIT")）より大きい（展開しきるまで分からないため、少なくともこれ以上）"
   [ -z "$same" ] || echo "   $same"
   echo "   空きのある場所を RESTORE_WORK_DIR に指定するか、上限を上げてください（空きが足りることを確かめたうえで）:"
-  echo "     RESTORE_MAX_BYTES=$((LIMIT * 2)) RESTORE_WORK_DIR=/空きのある場所 bash $SCRIPT_DIR/restore.sh $FILE   （上限はバイトで書く）"
+  echo "     ${PROJECT_EXPLICIT:+sudo PROJECT_NAME=$PROJECT_NAME }RESTORE_MAX_BYTES=$((LIMIT * 2)) RESTORE_WORK_DIR=/空きのある場所 bash $SCRIPT_DIR/restore.sh $FILE   （上限はバイトで書く）"
   exit 1
 }
 
@@ -558,6 +576,10 @@ else ca_missing_warn "$(ca_name_of "$(cur_env_value OUTBOUND_CA_FILE)")" "" back
 
 echo ""
 echo "現在のデータ（DB・コンフィグ履歴など）をすべてこのバックアップの内容に置き換えます。"
+TARGET_DB=$(container_of db || true)
+TARGET_DB_NAME=""
+[ -z "$TARGET_DB" ] || TARGET_DB_NAME=$($CONTAINER_CMD inspect -f '{{.Name}}' "$TARGET_DB" 2>/dev/null || true)
+echo "対象: compose のプロジェクト名 ${PROJECT_NAME} ／ DB のコンテナ ${TARGET_DB_NAME:-${TARGET_DB:-（見つかりません）}}"
 if [ "${RESTORE_YES:-}" != "1" ]; then
   read -r -p "続けるには yes と入力してください: " ans
   [ "$ans" = "yes" ] || { echo "中止しました（何も変えていません）"; exit 1; }

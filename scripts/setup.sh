@@ -51,6 +51,7 @@ sudo -v
 IPADD=$(ip -4 -o addr show scope global 2>/dev/null | awk 'NR==1 {split($4,a,"/"); print a[1]}' || true)
 [ -n "$IPADD" ] || IPADD=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
 IPADD="${IPADD:-localhost}"
+if [[ "$IPADD" == *:* ]]; then DETECTED_HOST="[$IPADD]"; else DETECTED_HOST="$IPADD"; fi
 
 # =========================
 # Random PASSWORD Generated
@@ -100,6 +101,13 @@ pull_source() { # $1 = リポジトリ
 # lib/os.sh の ncm_env_get（import_cert.sh が使う）と同じ出力。lib を読む前にも使うので、ここにも置いている
 env_get() { # $1 = キー, $2 = .env
   sudo sed -n "s/^$1=//p" "$2" | tail -1 | tr -d '\r' | sed -e "s/^[\"']//" -e "s/[\"']\$//"
+}
+# URL のホスト（引数: URL。引用符・CR・IPv6 の [ ] は外す）
+url_host() {
+  local v="${1//[$'\r'\"\']/}"
+  v="${v#*://}"; v="${v%%/*}"
+  if [[ "$v" == \[* ]]; then v="${v#\[}"; v="${v%%]*}"; else v="${v%%:*}"; fi
+  printf '%s' "$v"
 }
 file_hash() { sha256sum "$1" 2>/dev/null | cut -d" " -f1 || true; }
 # scripts/lib/*.sh をまとめたハッシュ（引数: 設置場所）
@@ -243,6 +251,20 @@ fi
 # 設置場所を変えたときは、そこの .env のプロキシの設定を読み直す
 setup_proxy "$INSTALL_DIR"
 
+# 聞き直すとき、今の PUBLIC_URL が自動で設定したもの（控えと一致）なら、そのホスト（入力したホスト名など）を IP 欄の既定にする
+if [ "$ASK" -eq 1 ] && [ -f "$INSTALL_DIR/.env" ]; then
+  v=$(env_get PUBLIC_URL "$INSTALL_DIR/.env")
+  cur_host=$(url_host "$v")
+  # 今の設定が IP アドレスで、検出したものと違うときは、質問の前に両方を示す（IP アドレスが変わったことに気づけるように）
+  if { [[ "$cur_host" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$cur_host" == *:* ]]; } && [ "$cur_host" != "$IPADD" ] && [ "$IPADD" != localhost ]; then
+    echo "今の設定のホスト: ${cur_host} ／ 検出した IP: ${IPADD}。IP アドレスが変わった場合は ${IPADD} を入力してください"
+  fi
+  if [ -n "$v" ] && [ "$v" = "$(sudo cat "${NCM_ENV_BACKUP_DIR:-/root/netconfig-manager-backup}/public-url-auto" 2>/dev/null || true)" ]; then
+    [[ ! "$cur_host" =~ ^[A-Za-z0-9.:-]+$ ]] || IPADD="$cur_host"
+  fi
+fi
+if [[ "$IPADD" == *:* ]]; then DEFAULT_URL_HOST="[$IPADD]"; else DEFAULT_URL_HOST="$IPADD"; fi
+
 ask "IP Address Please Enter [${IPADD}]: " Red_IPADD
 if [ -n "${Red_IPADD}" ]; then IPADD="${Red_IPADD}" ; fi
 # URL と .env（sed の置き換え）に入れるので、ホスト名・IPv4・IPv6 の文字だけを許す
@@ -256,6 +278,9 @@ if [ -f "$INSTALL_DIR/.env" ]; then
   v=$(env_get HTTPS_PORT "$INSTALL_DIR/.env"); [ -n "$v" ] && HTTPS_PORT="$v"
 fi
 
+OLD_HTTP_PORT="$HTTP_PORT"   # 変更前のポート（PUBLIC_URL が自動で作った値かを調べる）
+OLD_HTTPS_PORT="$HTTPS_PORT"
+
 ask "HTTP_PORT Please Enter [${HTTP_PORT}]: " Red_HTTP_PORT
 if [ -n "${Red_HTTP_PORT}" ]; then HTTP_PORT="${Red_HTTP_PORT}" ; fi
 [[ "$HTTP_PORT" =~ ^[0-9]+$ ]] && [ "$HTTP_PORT" -ge 1 ] && [ "$HTTP_PORT" -le 65535 ] \
@@ -268,15 +293,37 @@ if [ -n "${Red_HTTPS_PORT}" ]; then HTTPS_PORT="${Red_HTTPS_PORT}" ; fi
   || { echo "HTTPS_PORT が不正です: $HTTPS_PORT"; exit 1; }
 [ "$HTTPS_PORT" != "$HTTP_PORT" ] || { echo "HTTPS_PORT と HTTP_PORT が同じです"; exit 1; }
 
+# .env に引用符なしで書くと別の値として読まれる入力の理由を出す（問題が無ければ何も出さない。値は出さない）
+env_input_problem() {
+  case "$1" in
+    *[[:cntrl:]]*) echo "改行・タブなどの制御文字があります" ;;
+    *[[:space:]]*) echo "空白があります（前後の空白は消え、空白の後ろの # から先はコメントになります）" ;;
+    *'$'*) echo "\$ があります（変数として展開されます）" ;;
+    *\"*|*\'*) echo "引用符（\" '）があります（値の囲みとして扱われます）" ;;
+    *\\*) echo "バックスラッシュ（\\）があります" ;;
+  esac
+}
+
 FIRST_INSTALL=1
 [ -f "$INSTALL_DIR/.env" ] && FIRST_INSTALL=0
 if [ "$FIRST_INSTALL" -eq 1 ]; then
-  read -r -p "ADMIN_USERNAME Please Enter [${ADMIN_USERNAME}]: " Red_ADMIN_USERNAME
+  while :; do
+    read -r -p "ADMIN_USERNAME Please Enter [${ADMIN_USERNAME}]: " Red_ADMIN_USERNAME
+    why=$(env_input_problem "$Red_ADMIN_USERNAME")
+    [ -n "$why" ] || break
+    echo "ADMIN_USERNAME は使えません: ${why}。入力し直してください"
+  done
   if [ -n "${Red_ADMIN_USERNAME}" ]; then ADMIN_USERNAME="${Red_ADMIN_USERNAME}" ; fi
 
   # 初期のパスワードは、最後の案内で 1 回だけ表示する（ここ・途中のログには出さない。入力も画面に出さない）
-  read -r -s -p "ADMIN_PASSWORD Please Enter [Enter で自動生成]: " Red_ADMIN_PASSWORD
-  echo
+  while :; do
+    # IFS= : 前後の空白も受け取って、下の検査で知らせる（黙って取り除かない）
+    IFS= read -r -s -p "ADMIN_PASSWORD Please Enter [Enter で自動生成]: " Red_ADMIN_PASSWORD
+    echo
+    why=$(env_input_problem "$Red_ADMIN_PASSWORD")
+    [ -n "$why" ] || break
+    echo "ADMIN_PASSWORD は使えません: ${why}。入力し直してください"
+  done
   if [ -n "${Red_ADMIN_PASSWORD}" ]; then ADMIN_PASSWORD="${Red_ADMIN_PASSWORD}" ; fi
   [ "${#ADMIN_PASSWORD}" -ge 10 ] || { echo "ADMIN_PASSWORD は10文字以上にしてください"; exit 1; }
 
@@ -422,6 +469,7 @@ elif [ -f scripts/check_env.sh ]; then
   CHECK_ARGS=(-m prod)
   CHECK_CA=$(px ca_path || true)
   [ -z "$CHECK_CA" ] || CHECK_ARGS+=(-c "$CHECK_CA")  # 追加の CA（まだ .env が無いので引数で渡す）
+  CHECK_ARGS+=(-p "$HTTP_PORT" -s "$HTTPS_PORT")  # 実際に使うポートの衝突を調べる
   if ! ncm_sudo_out bash scripts/check_env.sh "${CHECK_ARGS[@]}" | sed 's/^/       /'; then
     read -r -p "チェックで NG がありました。続行しますか？ [y/N]: " Red_CONT
     [ "${Red_CONT}" = "y" ] || [ "${Red_CONT}" = "Y" ] || { echo "中止しました"; exit 1; }
@@ -537,7 +585,7 @@ migrate_owner() {
   OWNER_PROJECT=$(app_project_name)
   if [ "$OWNER_PROJECT" != "$PROJECT_NAME" ]; then
     echo "[WARN] podman-compose のプロジェクト名（$OWNER_PROJECT）が、設置場所の名前（$PROJECT_NAME）と違います。ボリュームは ${OWNER_PROJECT}_config_repo などを使います"
-    echo "       （backup.sh・restore.sh・collect_logs.sh は設置場所の名前でコンテナを探します。手で実行するときは PROJECT_NAME=$OWNER_PROJECT を付けてください）"
+    echo "       （backup.sh はコンテナの label から名前を求めます。restore.sh・collect_logs.sh は設置場所の名前で探すので、手で実行するときは PROJECT_NAME=$OWNER_PROJECT を付けてください）"
   fi
   if ! pending=$(ncm_app_owner_pending "$OWNER_PROJECT"); then
     owner_fail_hint "$state"; return 1
@@ -731,20 +779,46 @@ sudo install -d -m 755 "$INSTALL_DIR/certs"
 HTTPS_ENABLED=0
 sudo test -s "$INSTALL_DIR/certs/server.crt" && sudo test -s "$INSTALL_DIR/certs/server.key" && HTTPS_ENABLED=1
 
-# 通知に付ける画面へのリンク（PUBLIC_URL）。未設定のときだけ、IP アドレスとポートから設定する
+# 通知に付ける画面へのリンク（PUBLIC_URL）。未設定のときは IP アドレスとポートから設定する。設定を聞き直して（--reconfigure）
+# IP アドレスかポートを実際に変えたときは、変更前の設定から自動で作った値なら新しい値にする。手で変えた値は変えずに知らせる。
+# 変えていなければ（全部 Enter）触れない
 if [ "$HTTPS_ENABLED" -eq 1 ]; then
   if [ "$HTTPS_PORT" = "443" ]; then AUTO_URL="https://${URL_HOST}"; else AUTO_URL="https://${URL_HOST}:${HTTPS_PORT}"; fi
 else
   if [ "$HTTP_PORT" = "80" ]; then AUTO_URL="http://${URL_HOST}"; else AUTO_URL="http://${URL_HOST}:${HTTP_PORT}"; fi
 fi
-CUR_URL=$(sudo sed -n 's/^PUBLIC_URL=//p' "$INSTALL_DIR/.env" | tail -1)
-if [ -z "$CUR_URL" ]; then
+remember_url() { ! declare -F ncm_public_url_remember >/dev/null || ncm_public_url_remember "$ENV_BACKUP_DIR" "$AUTO_URL"; }
+set_public_url() {
   if sudo grep -q '^PUBLIC_URL=' "$INSTALL_DIR/.env"; then
     sudo sed -i "s|^PUBLIC_URL=.*|PUBLIC_URL=${AUTO_URL}|" "$INSTALL_DIR/.env"
   else
     ncm_env_append "$INSTALL_DIR/.env" "PUBLIC_URL=${AUTO_URL}"
   fi
+  remember_url
+}
+CUR_URL=$(sudo sed -n 's/^PUBLIC_URL=//p' "$INSTALL_DIR/.env" | tail -1)
+if [ -z "$CUR_URL" ]; then
+  set_public_url
   echo "[INFO] PUBLIC_URL=${AUTO_URL}（通知のリンク先。変更する場合は .env を編集）"
+elif [ "$ASK" -eq 1 ] && declare -F ncm_public_url_is_auto >/dev/null; then
+  CUR_URL=$(env_get PUBLIC_URL "$INSTALL_DIR/.env")
+  URL_INPUT_CHANGED=0
+  if [ "$URL_HOST" != "$DEFAULT_URL_HOST" ] || [ "$HTTP_PORT" != "$OLD_HTTP_PORT" ] || [ "$HTTPS_PORT" != "$OLD_HTTPS_PORT" ]; then
+    URL_INPUT_CHANGED=1
+  fi
+  OLD_AUTO_HTTPS=""   # HTTPS が有効なときだけ、https の URL も自動の値の候補にする
+  [ "$HTTPS_ENABLED" -eq 0 ] || OLD_AUTO_HTTPS="$OLD_HTTPS_PORT"
+  if [ "$CUR_URL" = "$AUTO_URL" ]; then
+    remember_url
+  elif [ "$URL_INPUT_CHANGED" -eq 0 ] || [ -z "$CUR_URL" ]; then
+    :
+  elif ncm_public_url_is_auto "$CUR_URL" "$ENV_BACKUP_DIR" "$OLD_HTTP_PORT" "$OLD_AUTO_HTTPS" "$DEFAULT_URL_HOST" "$DETECTED_HOST"; then
+    set_public_url
+    echo "[INFO] PUBLIC_URL を ${AUTO_URL} に更新しました（通知のリンク先。前の値は自動で設定したもの）"
+  else
+    echo "[WARN] PUBLIC_URL（${CUR_URL}）は自動で設定した値と違うため、変えません（通知のリンク先）。"
+    echo "       今の設定の URL は ${AUTO_URL} です。合わせるときは $INSTALL_DIR/.env を編集して setup.sh を実行してください"
+  fi
 fi
 
 echo "[INFO] Building and starting containers (初回は数分かかります)..."
@@ -1054,6 +1128,9 @@ elif [ "$HTTPS_ENABLED" -eq 1 ]; then
 else
   if [ "$HTTP_PORT" = "80" ]; then echo "http://${URL_HOST}/"; else echo "http://${URL_HOST}:${HTTP_PORT}/"; fi
   echo "（HTTPS 化: bash $INSTALL_DIR/scripts/import_cert.sh で証明書を取り込む）"
+fi
+if [ "$ASK" -eq 1 ] && [ -n "$SHOW_URL" ] && [ "$(url_host "$SHOW_URL")" != "$IPADD" ]; then
+  echo "[INFO] 通知のリンクは .env の PUBLIC_URL（${SHOW_URL%$'\r'}）を使います。変えるなら .env を直すか、--reconfigure で IP 欄に入力してください"
 fi
 echo ""
 if [ "$FIRST_INSTALL" -eq 1 ]; then

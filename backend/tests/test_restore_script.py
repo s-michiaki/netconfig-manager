@@ -1180,3 +1180,62 @@ def test_dump_newer_than_running_image_stops(ev):
     assert r.returncode == 1 and "イメージが古い" in r.stdout and not ev.changed_anything()
     r = ev.restore(f, FAKE_DUMP_REV="0002_users", FAKE_IMAGE_REVS="0001_initial 0002_users")
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def label_podman(ev, label):
+    """コンテナの label のプロジェクト名が label の podman"""
+    wrapper = ev.tmp / "label" / "podman"
+    wrapper.parent.mkdir()
+    wrapper.write_text(f"""#!/bin/bash
+if [ "$1" = inspect ]; then
+  case "$*" in *State.Running*) echo true ;; *.Name*) echo {label}_db_1 ;; *) echo {label} ;; esac; exit 0
+fi
+exec "{ev.podman}" "$@"
+""")
+    wrapper.chmod(0o755)
+    ev.podman = wrapper
+
+
+def test_stops_when_running_project_differs_from_directory_name(ev):
+    """label の名前を自動では選ばない: 設置場所の名前と違えば、何も変えずに止めて PROJECT_NAME を案内する"""
+    f = ev.backup()
+    label_podman(ev, "ncm")
+    r = ev.restore(f, PROJECT_NAME="")
+    assert r.returncode == 1 and f"sudo PROJECT_NAME=ncm bash {ev.install}/scripts/restore.sh {f}" in r.stdout, r.stdout + r.stderr
+    assert "設置場所の名前のほう" not in r.stdout
+    assert not ev.changed_anything()
+
+
+def test_shows_target_and_follows_explicit_project_name(ev):
+    f = ev.backup()
+    label_podman(ev, "other")
+    r = ev.restore(f, PROJECT_NAME="ncm", RESTORE_YES="", stdin="no\n")
+    assert "対象: compose のプロジェクト名 ncm ／ DB のコンテナ other_db_1" in r.stdout, r.stdout + r.stderr
+    assert "中止しました" in r.stdout and not ev.changed_anything()
+
+
+def test_failure_guidance_keeps_explicit_project_name(ev):
+    f = ev.backup()
+    r = ev.restore(f, FAKE_PGRESTORE_FAIL="1")
+    assert r.returncode != 0
+    guide = r.stdout.split("■ 戻し方", 1)[1]
+    commands = [line for line in guide.splitlines() if "restore.sh" in line]
+    assert commands and all("sudo PROJECT_NAME=ncm bash " in line for line in commands), r.stdout
+
+
+def test_stops_when_only_stopped_backend_has_another_name(ev):
+    """backend が止まっていて別のプロジェクト名（DB は稼働）のときも、指定なしでは何も変えずに止まる"""
+    f = ev.backup()
+    label_podman(ev, "ncm")
+    inner = ev.podman
+    wrapper = ev.tmp / "stopped-podman"
+    wrapper.write_text(f"""#!/bin/bash
+[ "$1 $2" = "ps -q" ] && [[ "$*" == *service=backend* ]] && exit 0
+exec "{inner}" "$@"
+""")
+    wrapper.chmod(0o755)
+    ev.podman = wrapper
+    r = ev.restore(f, PROJECT_NAME="")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert f"sudo PROJECT_NAME=ncm bash {ev.install}/scripts/restore.sh {f}" in r.stdout
+    assert not ev.changed_anything()

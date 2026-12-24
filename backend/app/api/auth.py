@@ -136,7 +136,7 @@ async def login(
             make_log(
                 "auth.login_locked", username=log_name, ip=ip, success=False,
                 detail={"unit": "接続元" if newly == ["ip"] else "ユーザー名と接続元" if newly == ["user"] else "両方",
-                        "minutes": settings.LOGIN_LOCK_MIN},
+                        "minutes": -(-wait // 60)},
             ),
         )
     if wait:
@@ -241,7 +241,7 @@ async def mfa_verify(request: Request, payload: MfaVerify, db: AsyncSession = De
     wait, newly = await login_limit.begin_attempt(user.username, ip)
     if newly:
         await record_now(db, make_log("auth.login_locked", username=user.username, ip=ip, success=False,
-                                      detail={"unit": "ワンタイムパスワード", "minutes": settings.LOGIN_LOCK_MIN}))
+                                      detail={"unit": "ワンタイムパスワード", "minutes": -(-wait // 60)}))
     if wait:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -308,7 +308,7 @@ async def begin_step_up(db: AsyncSession, user: User, ip: str | None, what: str)
     wait, newly = await login_limit.begin_attempt(user.username, ip, per_ip=False)
     if newly:
         await record_now(db, make_log("auth.login_locked", user=user, ip=ip, success=False,
-                                      detail={"unit": f"本人の確認（{what}）", "minutes": settings.LOGIN_LOCK_MIN}))
+                                      detail={"unit": f"本人の確認（{what}）", "minutes": -(-wait // 60)}))
     if wait:
         raise _locked(wait)
 
@@ -380,7 +380,11 @@ async def mfa_setup(
     t = User.__table__
     done = await db.execute(update(t).where(t.c.id == user.id, t.c.mfa_enabled == false()).values(mfa_pending=secret))
     if done.rowcount != 1:
+        # rollback のあとは利用者の属性が読めないので、記録は先に作る
+        log = make_log("auth.mfa_enable", user=user, ip=client_ip(request), success=False, **_self_target(user),
+                       detail={"reason": "処理中に、2 段階認証がほかの操作で有効になった", "step": "2 段階認証の設定"})
         await db.rollback()
+        await record_now(db, log)
         raise HTTPException(status_code=409, detail="2 段階認証は設定済みです（設定し直すときは、いったん解除してください）")
     set_committed_value(user, "mfa_pending", secret)
     await db.commit()
@@ -416,7 +420,11 @@ async def mfa_enable(
     t = User.__table__
     done = await db.execute(update(t).where(t.c.id == user.id, t.c.mfa_enabled == false()).values(mfa_enabled=True))
     if done.rowcount != 1:
+        # rollback のあとは利用者の属性が読めないので、記録は先に作る
+        log = make_log("auth.mfa_enable", user=user, ip=ip, success=False, **_self_target(user),
+                       detail={"reason": "処理中に、2 段階認証がほかの操作で有効になった", "step": "2 段階認証の有効化"})
         await db.rollback()
+        await record_now(db, log)
         raise HTTPException(status_code=409, detail="2 段階認証は設定済みです")
     set_committed_value(user, "mfa_enabled", True)
     codes = totp.new_recovery_codes()

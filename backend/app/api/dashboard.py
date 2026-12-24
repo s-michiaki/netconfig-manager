@@ -2,7 +2,6 @@
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from croniter import croniter
 from fastapi import APIRouter, Depends
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,6 +26,7 @@ from app.models.device import (
 )
 from app.models.user import User
 from app.services import device_tags, overview
+from app.worker import next_fire
 
 router = APIRouter()
 VULN_EOL_DAYS = 90  # タイルの「サポート終了まで」の日数
@@ -103,7 +103,7 @@ async def dashboard(db: AsyncSession = Depends(get_db), user: User = Depends(get
     sched_tags = await device_tags.setting_tags(db, ScheduleTag, "schedule_id")
     for s in (await db.execute(select(Schedule).where(Schedule.is_active.is_(True)))).scalars():
         try:
-            nxt = croniter(s.cron_expression, local_now).get_next(datetime)
+            nxt = next_fire(s.cron_expression, local_now)
         except (ValueError, KeyError):
             continue
         if s.target == "all":

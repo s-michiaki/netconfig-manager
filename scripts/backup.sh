@@ -45,9 +45,16 @@ INSTALL_DIR="${INSTALL_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 # OS ごとの案内文（パッケージ名など）。lib が無くても動く
 # shellcheck source=lib/os.sh
 [ -f "$SCRIPT_DIR/lib/os.sh" ] && . "$SCRIPT_DIR/lib/os.sh"
+# コンテナのプロジェクト名を調べる関数。定期バックアップの写し（libexec）には無いが、ユニットが PROJECT_NAME を渡す
+# shellcheck source=lib/compose.sh
+[ -f "$SCRIPT_DIR/lib/compose.sh" ] && . "$SCRIPT_DIR/lib/compose.sh"
 gpg_hint() { if declare -F ncm_install_hint >/dev/null; then ncm_install_hint gpg; else echo "dnf install gnupg2"; fi; }
-PROJECT_NAME="${PROJECT_NAME:-$(basename "$INSTALL_DIR")}"
 CONTAINER_CMD="${CONTAINER_CMD:-podman}"   # 動作確認用に docker も指定できる
+# compose のプロジェクト名: PROJECT_NAME の指定 → この設置場所のコンテナの label → 設置場所の名前
+if [ -z "${PROJECT_NAME:-}" ]; then
+  if declare -F ncm_running_project_name >/dev/null; then PROJECT_NAME=$(ncm_running_project_name "$INSTALL_DIR")
+  else PROJECT_NAME=$(basename "$INSTALL_DIR"); fi
+fi
 
 # .env の値（無ければ既定値）
 env_value() {
@@ -247,6 +254,7 @@ container_of() {
   echo "$id"
 }
 STAGE="コンテナの確認"
+log "[INFO] compose のプロジェクト名: $PROJECT_NAME"
 # backend を先に探す（DB だけが止まっているときも、失敗を画面に伝えられるように）
 BACKEND=$(container_of backend)
 DB=$(container_of db)

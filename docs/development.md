@@ -135,6 +135,7 @@ bash scripts/lock_deps.sh --check
 
 ## スキーマの変更（マイグレーション）
 
+- **大きな表の索引**: 書き込みを止めないよう `CREATE INDEX CONCURRENTLY` で作ります（例: 0052 の収集ログ）。古いトランザクション（長い `pg_dump` など）が残っていると、索引の作成はその終わりまで待ちます（止まったのではなく、待っているだけです。その間 backend は起動の途中のままです）。適用が別の適用と重なってデッドロックになったときは、数秒おいて 3 回までやり直します
 - **スキーマを変更するとき**: モデルを変更したら `docker compose exec backend alembic revision --autogenerate -m "説明"` でマイグレーションを作成し、`backend/migrations/versions/` をコミットしてください
 
 ## ディレクトリ構成
@@ -270,7 +271,7 @@ netconfig-manager/
 │           ├── maintenance.py   # メンテナンス時間帯の判定（期間・対象。夏時間でも壁時計どおり）。通知を止めるのは notify.py・ping_monitor.py
 │           ├── command_run.py   # コマンド実行: 送れるコマンドの検証（機種ごとの許可リスト）・出力の上限・同じ出力のまとめ・保持期間の掃除
 │           ├── baseline.py      # 基準の世代と最新のコンフィグのずれ（追加・削除の行数）の計算
-│           ├── collect_state.py # 収集の進み具合（待ち・収集中・再試行待ち）を Redis に置く
+│           ├── collect_state.py # 収集の進み具合（待ち・収集中・再試行待ち）を Redis に置く。最後の収集の結果の読み取り・古い収集ログの削除
 │           ├── device_lock.py   # 機器ごとのロック（同じ機器への SSH 処理を 1 つずつ）の延長・途中で外れたことの検出
 │           ├── hostkeys.py      # TOFU で新しく登録した SSH ホスト鍵をアクティビティ・監査ログに残す
 │           ├── config_export.py # 最新コンフィグの一括ダウンロード（ZIP。一時ファイルに作る・同時実行と大きさの上限・ファイル名の無害化）

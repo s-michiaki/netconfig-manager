@@ -31,6 +31,7 @@ sudo -v
 IPADD=$(ip -4 -o addr show scope global 2>/dev/null | awk 'NR==1 {split($4,a,"/"); print a[1]}' || true)
 [ -n "$IPADD" ] || IPADD=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
 IPADD="${IPADD:-localhost}"
+if [[ "$IPADD" == *:* ]]; then DETECTED_HOST="[$IPADD]"; else DETECTED_HOST="$IPADD"; fi
 
 echo "=== NetConfig Manager HTTPS Setup Start ==="
 # =========================
@@ -92,7 +93,7 @@ LIB_DIR="$(dirname "$OS_LIB")"
 [ -f "$LIB_DIR/compose.sh" ] && . "$LIB_DIR/compose.sh"
 # shellcheck source=lib/proxy.sh
 [ -f "$LIB_DIR/proxy.sh" ] && . "$LIB_DIR/proxy.sh"
-for fn in ncm_env_get ncm_backup_env ncm_env_append ncm_compose_build ncm_compose_up ncm_proxy_load ncm_env_export_keys ncm_env_export_message; do
+for fn in ncm_env_get ncm_backup_env ncm_env_append ncm_public_url_is_auto ncm_public_url_remember ncm_compose_build ncm_compose_up ncm_proxy_load ncm_env_export_keys ncm_env_export_message; do
   declare -F "$fn" >/dev/null \
     || { echo "❌ $LIB_DIR の部品が古く、$fn がありません（リポジトリを更新して scripts/ ごと同じ版にそろえてください。.env には触れていません）"; exit 1; }
 done
@@ -133,6 +134,20 @@ if [ -n "${Red_KEY_FILE}" ]; then KEY_FILE="${Red_KEY_FILE}" ; fi
 read -r -p "CA_FILE (ルート CA 証明書。無しは -) Please Enter [${CA_FILE}]: " Red_CA_FILE
 if [ -n "${Red_CA_FILE}" ]; then CA_FILE="${Red_CA_FILE}" ; fi
 
+# 今の PUBLIC_URL が自動で設定したもの（控えと一致）なら、そのホスト（入力したホスト名など）を IP 欄の既定にする
+if [ -n "$CUR_URL" ]; then
+  v="${CUR_URL#*://}"; v="${v%%/*}"
+  if [[ "$v" == \[* ]]; then v="${v#\[}"; v="${v%%]*}"; else v="${v%%:*}"; fi
+  # 今の設定が IP アドレスで、検出したものと違うときは、質問の前に両方を示す（IP アドレスが変わったことに気づけるように）
+  if { [[ "$v" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$v" == *:* ]]; } && [ "$v" != "$IPADD" ] && [ "$IPADD" != localhost ]; then
+    echo "今の設定のホスト: ${v} ／ 検出した IP: ${IPADD}。IP アドレスが変わった場合は ${IPADD} を入力してください"
+  fi
+  if [ "$CUR_URL" = "$(sudo cat "$ENV_BACKUP_DIR/public-url-auto" 2>/dev/null || true)" ]; then
+    [[ ! "$v" =~ ^[A-Za-z0-9.:-]+$ ]] || IPADD="$v"
+  fi
+fi
+if [[ "$IPADD" == *:* ]]; then DEFAULT_URL_HOST="[$IPADD]"; else DEFAULT_URL_HOST="$IPADD"; fi
+
 read -r -p "IP Address Please Enter [${IPADD}]: " Red_IPADD
 if [ -n "${Red_IPADD}" ]; then IPADD="${Red_IPADD}" ; fi
 # URL と .env（sed の置き換え）に入れるので、ホスト名・IPv4・IPv6 の文字だけを許す
@@ -140,6 +155,7 @@ if [ -n "${Red_IPADD}" ]; then IPADD="${Red_IPADD}" ; fi
 # URL に入れるときのホストの書き方（IPv6 のアドレスは [ ] で囲む。囲まないと :ポート と区別できず、URL が壊れる）
 if [[ "$IPADD" == *:* ]]; then URL_HOST="[$IPADD]"; else URL_HOST="$IPADD"; fi
 
+OLD_HTTPS_PORT="$HTTPS_PORT"   # 変更前のポート（PUBLIC_URL が自動で作った値かを調べる）
 read -r -p "HTTPS_PORT Please Enter [${HTTPS_PORT}]: " Red_HTTPS_PORT
 if [ -n "${Red_HTTPS_PORT}" ]; then HTTPS_PORT="${Red_HTTPS_PORT}" ; fi
 [[ "$HTTPS_PORT" =~ ^[0-9]+$ ]] && [ "$HTTPS_PORT" -ge 1 ] && [ "$HTTPS_PORT" -le 65535 ] \
@@ -248,8 +264,10 @@ fi
 # 既存の証明書をバックアップ（root のみ読める場所へ）
 # =========================
 CERT_DIR="$INSTALL_DIR/certs"
+HAD_CERT=0   # 1 = この実行の前から証明書があった（HTTPS が有効だった）
 sudo install -d -m 755 "$CERT_DIR"
 if sudo test -f "$CERT_DIR/server.crt" || sudo test -f "$CERT_DIR/server.key"; then
+  HAD_CERT=1
   echo "[INFO] Backing up current certificate..."
   sudo install -d -m 700 "$ENV_BACKUP_DIR" "$ENV_BACKUP_DIR/certs-$TS"
   for f in server.crt server.key ca.crt; do
@@ -283,16 +301,33 @@ if sudo test -f "$INSTALL_DIR/.env"; then
   fi
 fi
 
-# 通知のリンク先（PUBLIC_URL）が未設定、または http のままなら HTTPS の URL にする
+# 通知のリンク先（PUBLIC_URL）が未設定、または http のままなら HTTPS の URL にする。すでに https なら、IP アドレスか
+# HTTPS_PORT を実際に変えたときだけ扱う（変更前の設定から自動で作った値なら新しい値に。手で変えた値は変えずに知らせる）
 PUBLIC_URL_CHANGED=0
 if sudo test -f "$INSTALL_DIR/.env"; then
   if [ "$HTTPS_PORT" = "443" ]; then NEW_URL="https://${URL_HOST}"; else NEW_URL="https://${URL_HOST}:${HTTPS_PORT}"; fi
-  if [ -z "$CUR_URL" ] || [[ "$CUR_URL" == http://* ]]; then
+  URL_UPDATE=0
+  OLD_AUTO_HTTPS=""   # 前から証明書があったときだけ、https の URL を自動の値の候補にする
+  [ "$HAD_CERT" -eq 0 ] || OLD_AUTO_HTTPS="$OLD_HTTPS_PORT"
+  if [ "$CUR_URL" = "$NEW_URL" ]; then
+    :  # 今の値のまま
+  elif [ -z "$CUR_URL" ] || [[ "$CUR_URL" == http://* ]]; then
+    URL_UPDATE=1
+  elif [ "$URL_HOST" != "$DEFAULT_URL_HOST" ] || [ "$HTTPS_PORT" != "$OLD_HTTPS_PORT" ]; then
+    if ncm_public_url_is_auto "$CUR_URL" "$ENV_BACKUP_DIR" "$HTTP_PORT" "$OLD_AUTO_HTTPS" "$DEFAULT_URL_HOST" "$DETECTED_HOST"; then
+      URL_UPDATE=1
+    else
+      echo "[WARN] PUBLIC_URL（${CUR_URL}）は自動で設定した値と違うため、変えません（通知のリンク先）。"
+      echo "       今の設定の URL は ${NEW_URL} です。合わせるときは $INSTALL_DIR/.env を編集して setup.sh を実行してください"
+    fi
+  fi
+  if [ "$URL_UPDATE" -eq 1 ]; then
     if sudo grep -q '^PUBLIC_URL=' "$INSTALL_DIR/.env"; then
       sudo sed -i "s|^PUBLIC_URL=.*|PUBLIC_URL=${NEW_URL}|" "$INSTALL_DIR/.env"
     else
       ncm_env_append "$INSTALL_DIR/.env" "PUBLIC_URL=${NEW_URL}"
     fi
+    ncm_public_url_remember "$ENV_BACKUP_DIR" "$NEW_URL"
     PUBLIC_URL_CHANGED=1
   fi
 fi

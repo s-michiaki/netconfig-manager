@@ -187,6 +187,7 @@ export default function TerminalPage() {
         </div>
         <div style={{ display: "flex", gap: 8 }}>
           <select
+            aria-label="接続するデバイス"
             style={{ width: 200 }}
             value={selectedId}
             onChange={(e) => setSelectedId(e.target.value)}

@@ -927,6 +927,29 @@ def head_commit_hash(device_id: str) -> str | None:
         return None
 
 
+_COLLECT_MESSAGE_RE = re.compile(r"^Collect \((.*)\) \S+ +\+(\d+) -(\d+)$")  # save_config のコミットメッセージ
+
+
+def head_commit_record(device_id: str) -> dict | None:
+    """最新の世代（HEAD）の、世代の行（config_snapshots）に入れる値。読めない・収集のコミットでなければ None
+
+    コミットのあと DB への保存に失敗して行が無いときに、次の収集で補うのに使う
+    """
+    repo = _open_repo(device_id)
+    if repo is None:
+        return None
+    try:
+        commit = repo.head.commit
+        m = _COLLECT_MESSAGE_RE.match(commit.message.strip())
+        first, date = not commit.parents, commit.committed_date
+    except (ValueError, AttributeError, git.BadName, git.BadObject, git.GitCommandError):
+        return None
+    if m is None:
+        return None
+    return {"commit_hash": commit.hexsha, "triggered_by": m[1], "added": int(m[2]), "removed": int(m[3]), "first": first,
+            "collected_at": datetime.fromtimestamp(date, tz=UTC).replace(tzinfo=None)}
+
+
 def resolve_commit_info(device_id: str, commit_hash: str) -> tuple[str, bool] | None:
     """短縮ハッシュを完全な 40 桁にし、最初の世代（親のコミットが無い）かどうかも返す。その機器の世代でなければ None
 

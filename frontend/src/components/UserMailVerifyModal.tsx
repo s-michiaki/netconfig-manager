@@ -56,6 +56,10 @@ export default function UserMailVerifyModal({ userId, username, onClose }: { use
         {data && data.enabled && items.length === 0 && <p className="topo-muted">メールの宛先は登録されていません。</p>}
         {items.length > 0 && (
           <table className="data-table" data-testid="user-mail-verify">
+            {/* 見出しは読み上げ用。高さ 0 で表のレイアウトに残す */}
+            <thead><tr>{["アドレス", "状態", "確認のメール", "操作"].map((h) => (
+              <th key={h} style={{ padding: 0, border: "none" }}><span className="sr-only">{h}</span></th>
+            ))}</tr></thead>
             <tbody>
               {items.map((i) => (
                 <tr key={i.address}>

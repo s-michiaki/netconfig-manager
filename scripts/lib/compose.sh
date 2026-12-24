@@ -159,3 +159,65 @@ ncm_app_containers() {
   done
   return "$rc"
 }
+
+# この設置場所の backend のコンテナの ID（引数: 設置場所 ps の引数 -q（動いているものだけ）か -aq（止まっているものも））。
+#   working_dir の label（設置場所・その実際の場所）で探し、無ければプロジェクト名の label（設置場所の名前とその付け方）で探す。
+#   CONTAINER_CMD は「sudo podman」のような引数つきでもよい（ほかの呼び出しと同じく、囲まずに展開する）
+ncm_backend_ids() {
+  local dir="$1" q="$2" cmd="${CONTAINER_CMD:-podman}" def real ids="" w p dirs
+  def=$(basename "$dir")
+  real=$(cd "$dir" 2>/dev/null && pwd -P || true)
+  dirs=("$dir")
+  [ -z "$real" ] || [ "$real" = "$dir" ] || dirs+=("$real")
+  for w in "${dirs[@]}"; do
+    ids+=$($cmd ps "$q" --filter "label=com.docker.compose.service=backend" \
+             --filter "label=com.docker.compose.project.working_dir=$w" 2>/dev/null || true)$'\n'
+  done
+  if [ -z "${ids//[[:space:]]/}" ]; then
+    for p in "$def" "$(printf '%s' "$def" | tr '[:upper:]' '[:lower:]' | tr -cd -- '-_a-z0-9')" \
+             "$(basename "${real:-$dir}" | tr '[:upper:]' '[:lower:]' | tr -cd -- '-_a-z0-9')"; do
+      [ -n "$p" ] || continue
+      ids=$($cmd ps "$q" --filter "label=com.docker.compose.service=backend" \
+              --filter "label=com.docker.compose.project=$p" 2>/dev/null || true)
+      [ -z "$ids" ] || break
+    done
+  fi
+  printf '%s\n' "$ids"
+}
+# コンテナの label のプロジェクト名（引数: ID。読めない・異常な値なら何も出さない）
+ncm_container_project() {
+  local cmd="${CONTAINER_CMD:-podman}" v
+  v=$($cmd inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$1" 2>/dev/null | tr -d '\r' || true)
+  [[ ! "$v" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || printf '%s' "$v"
+}
+# この設置場所の backend のコンテナのプロジェクト名をすべて、空白区切りで出す（引数: 設置場所 [running: 動いているものだけ]）。
+#   restore.sh が、設置場所の名前と違わないかを確かめるのに使う。無ければ空
+ncm_project_names() {
+  local q=-aq ct v all=""
+  [ "${2:-}" != running ] || q=-q
+  for ct in $(ncm_backend_ids "$1" "$q"); do
+    v=$(ncm_container_project "$ct")
+    [ -z "$v" ] || [[ " $all " == *" $v "* ]] || all="${all:+$all }$v"
+  done
+  printf '%s\n' "$all"
+}
+# この設置場所のコンテナが実際に使っている compose のプロジェクト名を出す（引数: 設置場所。backup.sh 用）。
+#   setup.sh の app_project_name と同じ決め方: backend のコンテナ（止まっているものも）の label を読み、動いているものを優先する。
+#   取れない・名前が 1 つに決まらないときは設置場所の名前
+ncm_running_project_name() {
+  local cmd="${CONTAINER_CMD:-podman}" def ct v running bad=0 run="" all=""
+  def=$(basename "$1")
+  for ct in $(ncm_backend_ids "$1" -aq); do
+    v=$(ncm_container_project "$ct")
+    if [ -z "$v" ]; then bad=1; continue; fi
+    running=$($cmd inspect -f '{{.State.Running}}' "$ct" 2>/dev/null | head -1 || true)
+    [[ " $all " == *" $v "* ]] || all="${all:+$all }$v"
+    [ "$running" != true ] || [[ " $run " == *" $v "* ]] || run="${run:+$run }$v"
+  done
+  [ -z "$run" ] || all="$run"
+  if [ "$bad" -eq 0 ] && [[ "$all" == *" "* ]]; then
+    echo "[WARN] この設置場所の backend のコンテナに、違うプロジェクト名が複数あります（$all）。設置場所の名前（$def）を使います" >&2
+  fi
+  if [ "$bad" -ne 0 ] || [ -z "$all" ] || [[ "$all" == *" "* ]]; then all="$def"; fi
+  printf '%s\n' "$all"
+}

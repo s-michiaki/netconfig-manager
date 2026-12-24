@@ -43,7 +43,7 @@ export function TokenTable({ items, onRevoke }: { items: ApiTokenInfo[]; onRevok
           <th>期限</th>
           <th>最後に使った日時（接続元）</th>
           <th>状態</th>
-          {onRevoke && <th />}
+          {onRevoke && <th aria-label="操作" />}
         </tr>
       </thead>
       <tbody>

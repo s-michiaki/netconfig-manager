@@ -207,7 +207,7 @@ function SeriesPanel({ iface, onClose }: { iface: Iface; onClose: () => void }) 
       {series && <BpsChart series={series} />}
       {series && pts.length > 0 && (
         <table className="data-table mon-stats">
-          <thead><tr><th /><th>平均</th><th>最大</th><th>直近</th></tr></thead>
+          <thead><tr><th aria-label="方向" /><th>平均</th><th>最大</th><th>直近</th></tr></thead>
           <tbody>
             <tr><td>入力</td><td>{fmtBps(avg("in_bps"))}</td><td>{fmtBps(max("in_bps", "in_max"))}</td><td>{fmtBps(pts[pts.length - 1].in_bps)}</td></tr>
             <tr><td>出力</td><td>{fmtBps(avg("out_bps"))}</td><td>{fmtBps(max("out_bps", "out_max"))}</td><td>{fmtBps(pts[pts.length - 1].out_bps)}</td></tr>
@@ -634,7 +634,7 @@ function SnmpTab({ devices, reload }: { devices: SnmpDevice[]; reload: () => voi
       {error && <p className="form-error">{error}</p>}
       <div className="table-scroll">
         <table className="data-table">
-          <thead><tr><th>機器</th><th>グループ</th><th>SNMP</th><th>インタフェース</th><th>最終取得</th><th>状態</th>{canEdit && <th />}</tr></thead>
+          <thead><tr><th>機器</th><th>グループ</th><th>SNMP</th><th>インタフェース</th><th>最終取得</th><th>状態</th>{canEdit && <th aria-label="操作" />}</tr></thead>
           <tbody>
             {rows.map((d) => (
               <tr key={d.device_id}>

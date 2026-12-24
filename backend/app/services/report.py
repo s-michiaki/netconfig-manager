@@ -482,7 +482,8 @@ def _retention_notes(start_local: datetime, now: datetime) -> list[str]:
     notes = []
     s = to_utc(start_local)
     for days, what in ((settings.ACTIVITY_LOG_RETENTION_DAYS, "アクティビティ（収集の失敗・違反・Ping監視）"),
-                       (settings.AUDIT_LOG_RETENTION_DAYS, "監査ログ（ログインの一時停止）")):
+                       (settings.AUDIT_LOG_RETENTION_DAYS, "監査ログ（ログインの一時停止）"),
+                       (settings.COLLECT_LOG_RETENTION_DAYS, "収集ログ（収集の成功の回数）")):
         if days and s < now - timedelta(days=days):
             notes.append(f"{what}の保持期間（{days} 日）より前の期間を含むため、一部しか集計できていません")
     return notes
@@ -880,15 +881,53 @@ async def preview_report(db: AsyncSession, setting: NotificationSetting | None, 
                               Perm.SYSTEM_READ in permissions_for(user.role), to_utc(now_local))
 
 
+async def _save_last(db: AsyncSession, setting_id: str, errors: list[str], sent: bool = True) -> None:
+    """通知設定の最後の送信・最後のエラーを書く（commit は呼び出し側）"""
+    st = await db.get(NotificationSetting, setting_id)
+    if st is not None:
+        if sent:
+            st.last_sent_at = utcnow()
+        st.last_error = " / ".join(errors) or None
+
+
 async def send_now(db: AsyncSession, setting: NotificationSetting, user: User, kind: str,
                    now_local: datetime | None = None) -> dict[str, str | None]:
-    """自分の設定の宛先へ、直前の期間（先週・先月）のレポートを送る。{宛先の種類: エラー or None}（テスト送信と同じ形）"""
-    report = await preview_report(db, setting, user, kind, now_local)
+    """自分の設定の宛先へ、直前の期間（先週・先月）のレポートを送る。{宛先の種類: エラー or None}（テスト送信と同じ形）
+
+    結果は定期の送信と同じ形で、アクティビティと通知設定の最後の送信・最後のエラーに残す（「手動」の印を付ける）。
+    report_sends には書かない（同じ期間の定期の送信が「送信済み」として飛ばされてしまうため）
+    """
+    # rollback のあとは ORM のオブジェクトを読めないので、先に素の値に写す
+    setting_id, actor, via = setting.id, user.username, f"ユーザー: {user.username}"
+    try:
+        report = await preview_report(db, setting, user, kind, now_local)
+    except Exception as e:
+        await db.rollback()
+        msg = f"定期レポートの作成に失敗しました（{type(e).__name__}）"  # 例外の文言は載せない（_send_one と同じ）
+        record_activity(db, "notify.failed", f"{msg}（手動・{via}）", actor=actor,
+                        detail={"via": [via], "error": msg, "manual": True})
+        await _save_last(db, setting_id, [msg], sent=False)
+        await db.commit()
+        raise
     cfg = await mail.load_config(db) if setting.emails else None
     # 確認待ちのメールの宛先には送らず、その旨を結果に入れる（#30）
     targets, blocked = await mail_verify.split_targets(db, setting, notify.setting_targets(setting))
     results = await notify.send_all([(k, url, build_payload(k, report)) for k, url in targets], cfg)
     await mail.record_last([err for (k, _), err in zip(targets, results, strict=True) if k == "email"])
+    errors = []
+    for (k, _), err in zip(targets, results, strict=True):  # 宛先（URL・アドレス）は残さない
+        label = notify.KIND_LABELS[k]
+        detail = {"kind": k, "via": [via], "manual": True}
+        if err:
+            errors.append(f"{label}: {err}")
+            record_activity(db, "notify.failed", f"{label} への定期レポートに失敗しました（手動・{via}）: {err}",
+                            detail={**detail, "error": err}, actor=actor)
+        else:
+            record_activity(db, "notify.sent", f"{label} へ{notify.SENT_MESSAGES['report']}（手動・{via}）",
+                            detail=detail, actor=actor)
+    if targets:
+        await _save_last(db, setting_id, errors)
+    await db.commit()
     out = {(f"email:{url}" if k == "email" else k): err for (k, url), err in zip(targets, results, strict=True)}
     out.update({f"email:{a}": mail_verify.BLOCKED_MESSAGE for a in blocked})
     return out

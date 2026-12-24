@@ -6,7 +6,9 @@
   いずれも LOGIN_FAILURE_WINDOW_MIN 分（既定 10 分）の間の回数
 - パスワードを照合する**前に**数える（begin_attempt）。上限を超えた試行は照合せずに止め、
   LOGIN_LOCK_MIN 分（既定 15 分）その単位でのログインを止める（正しいパスワードでも 429）
-  照合の後に数えると、同時に大量に送られたリクエストがすべて照合まで進んでしまうため
+  照合の後に数えると、同時に大量に送られたリクエストがすべて照合まで進んでしまうため。
+  失敗を数える期間の残りのほうが長ければ、期間が終わるまで止める（LOGIN_LOCK_MIN を短くしても、試せる回数を増やさない）。
+  停止が明けたら 0 から数え直す
 - 成功したら、その試行は数えない（「ユーザー名 × 接続元」の回数は消し、「接続元」は成功した分だけ戻す）。
   同じ接続元（NAT の内側など）から普通にログインする人が多くても止まらないように。
   2 段階認証のログインは、パスワード（/token）と確認コード（/mfa/verify）で 2 回数えるので、成功したら 2 回分戻す
@@ -64,6 +66,50 @@ def _keys(username: str, ip: str | None) -> list[tuple[str, int]]:
     return [(f"user:{user}:{ip}", settings.LOGIN_MAX_FAILURES), (f"ip:{ip}", settings.LOGIN_MAX_FAILURES_PER_IP)]
 
 
+# 試行を数え、上限を超えたら止める。KEYS: 単位ごとのロックのキー、続けて回数のキー。
+# ARGV: 数える期間（秒）・止める時間（秒）・単位ごとの上限（0 以下は制限なし）
+# 戻り値: 1 つ目は止める残り秒数（通すなら 0）、2 つ目からは今回止め始めた単位の番号
+# どれかの単位が停止中なら数えない。止め始めるときは、その単位の回数を消し、停止の時間を「止める時間」と「数える期間の残り」の
+# 長い方にする。回数を残すと、停止の時間が数える期間より短い設定で、停止が明けた次の 1 回目がまた上限を超えて、正しい
+# パスワードでも止まる。消すだけだと、停止が明けるたびに上限まで試せて、総当たりの試行が増える（「上限 - 1」に戻す形でも、
+# 停止のたびに 1 回ずつ増える）。期間の終わりまで止めれば、どちらも起きない（既定の 15 分 / 10 分では、止める時間のまま）。
+# 停止中かの確認・加算・停止の開始・回数の消去は、1 本のスクリプトで不可分に行う（分けると、停止の前に「停止中ではない」と
+# 読んだ試行が、回数を消したあとに数えて、上限を超えて照合まで進める）
+_COUNT_SCRIPT = """
+local n = #KEYS / 2
+local wait = 0
+for i = 1, n do
+  wait = math.max(wait, math.ceil(redis.call('PTTL', KEYS[i]) / 1000))
+end
+if wait > 0 then return {wait} end
+local out = {0}
+for i = 1, n do
+  local fail = KEYS[n + i]
+  local count = redis.call('INCR', fail)
+  if redis.call('TTL', fail) < 0 then redis.call('EXPIRE', fail, ARGV[1]) end
+  local limit = tonumber(ARGV[2 + i])
+  if limit > 0 and count > limit then
+    local lock = tonumber(ARGV[2])
+    if lock > 0 then lock = math.max(lock, math.ceil(redis.call('PTTL', fail) / 1000)) end
+    redis.call('SET', KEYS[i], '1', 'EX', lock)
+    redis.call('DEL', fail)
+    out[1] = math.max(out[1], lock)
+    out[#out + 1] = i
+  end
+end
+return out
+"""
+
+
+async def _count(units: list[tuple[str, int]]) -> tuple[int, list[str]]:
+    """試行を 1 回数える。units は（キーの名前, 上限回数）。（止める残り秒数（通すなら 0）, 今回止め始めた単位のキーの名前）"""
+    names = [k for k, _ in units]
+    wait, *newly = await client().eval(
+        _COUNT_SCRIPT, len(names) * 2, *[f"{PREFIX}:lock:{k}" for k in names], *[f"{PREFIX}:fail:{k}" for k in names],
+        settings.LOGIN_FAILURE_WINDOW_MIN * 60, settings.LOGIN_LOCK_MIN * 60, *[limit for _, limit in units])
+    return int(wait), [names[int(i) - 1] for i in newly]
+
+
 async def begin_attempt(username: str, ip: str | None, per_ip: bool = True) -> tuple[int, list[str]]:
     """照合の前に試行を数える。（止める場合の残り秒数（通すなら 0）, 今回ロックした単位 "user" / "ip"）
 
@@ -73,26 +119,8 @@ async def begin_attempt(username: str, ip: str | None, per_ip: bool = True) -> t
     if not per_ip:
         keys = keys[:1]
     try:
-        r = client()
-        ttls = [await r.ttl(f"{PREFIX}:lock:{k}") for k, _ in keys]
-        wait = max([t for t in ttls if t > 0], default=0)
-        if wait:
-            return wait, []
-        # 数えると同時に期限を付ける（INCR と EXPIRE を1つのトランザクションで。期限の無いカウンタが残らないように）
-        pipe = r.pipeline(transaction=True)
-        for k, _ in keys:
-            pipe.incr(f"{PREFIX}:fail:{k}")
-            pipe.expire(f"{PREFIX}:fail:{k}", settings.LOGIN_FAILURE_WINDOW_MIN * 60, nx=True)
-        counts = (await pipe.execute())[0::2]
-        newly: list[str] = []
-        over = False
-        for (k, limit), n in zip(keys, counts, strict=True):
-            if limit > 0 and n > limit:
-                over = True
-                # nx: 同時に上限を超えた試行が重なっても、ロックの開始（と監査ログの記録）は1回だけ
-                if await r.set(f"{PREFIX}:lock:{k}", "1", ex=settings.LOGIN_LOCK_MIN * 60, nx=True):
-                    newly.append(k.split(":", 1)[0])
-        return (settings.LOGIN_LOCK_MIN * 60 if over else 0), newly
+        wait, newly = await _count(keys)
+        return wait, [k.split(":", 1)[0] for k in newly]
     except RedisError as e:
         logger.warning("ログインの試行回数の確認に失敗しました（制限せずに続行）: %s", e)
         return 0, []
@@ -142,20 +170,9 @@ async def token_failure(ip: str | None) -> tuple[int, bool]:
     ログインの回数・ロックとは別のキー。すでにロック中なら数えずに残り秒数を返す
     """
     key = f"token:ip:{ip or 'unknown'}"
-    limit = settings.LOGIN_MAX_FAILURES_PER_IP
     try:
-        r = client()
-        wait = await r.ttl(f"{PREFIX}:lock:{key}")
-        if wait > 0:
-            return wait, False
-        pipe = r.pipeline(transaction=True)
-        pipe.incr(f"{PREFIX}:fail:{key}")
-        pipe.expire(f"{PREFIX}:fail:{key}", settings.LOGIN_FAILURE_WINDOW_MIN * 60, nx=True)
-        n = (await pipe.execute())[0]
-        if limit > 0 and n > limit:
-            newly = bool(await r.set(f"{PREFIX}:lock:{key}", "1", ex=settings.LOGIN_LOCK_MIN * 60, nx=True))
-            return settings.LOGIN_LOCK_MIN * 60, newly
-        return 0, False
+        wait, newly = await _count([(key, settings.LOGIN_MAX_FAILURES_PER_IP)])
+        return wait, bool(newly)
     except RedisError as e:
         logger.warning("API トークンの失敗の記録に失敗しました（制限せずに続行）: %s", e)
         return 0, False

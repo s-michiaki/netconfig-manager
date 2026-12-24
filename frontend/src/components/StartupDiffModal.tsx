@@ -48,7 +48,7 @@ export default function StartupDiffModal({ deviceId, deviceName, onClose }: { de
               {data.checked_at && ` 最後に比べた日時: ${fmt(data.checked_at)}`}
             </p>
             {data.diff && <RedactedNote />}
-            {data.diff && <div className="diff-view" aria-label="差分">{lines(data.diff)}</div>}
+            {data.diff && <div role="group" className="diff-view" aria-label="差分">{lines(data.diff)}</div>}
           </>
         )}
         <div className="btn-row">

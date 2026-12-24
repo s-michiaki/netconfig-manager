@@ -40,7 +40,6 @@ from app.core.ssh_keys import (
 from app.models.command_run import CommandResult
 from app.models.compliance import ComplianceException, ComplianceResult
 from app.models.device import (
-    CollectLog,
     ConfigBaseline,
     ConfigComment,
     ConfigReview,
@@ -736,10 +735,7 @@ async def collect_status(db: AsyncSession = Depends(get_db)):
             if v:
                 active[device_id] = {"state": v["state"], "seconds": max(0, int(now - float(v.get("since") or now))),
                                      "triggered_by": v.get("triggered_by")}
-    latest = select(CollectLog.device_id, func.max(CollectLog.started_at).label("at")).group_by(
-        CollectLog.device_id).subquery()
-    logs = (await db.execute(select(CollectLog).join(
-        latest, (CollectLog.device_id == latest.c.device_id) & (CollectLog.started_at == latest.c.at)))).scalars().all()
+    logs = (await db.execute(collect_state.latest_logs_query())).scalars().all()
     last = {log.device_id: {"status": log.status, "at": log.finished_at or log.started_at,
                             "message": (log.message or "")[:300] or None} for log in logs}
     return {"active": active, "last": last, "available": available}

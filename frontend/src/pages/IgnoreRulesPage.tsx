@@ -135,7 +135,7 @@ function RuleModal({ rule, devices, onClose, onSaved }: {
           <span className="form-label">保存前に試す（対象の機器の最新の世代に当てます。保存はしません）</span>
           <button className="btn" onClick={test} disabled={busy || !form.pattern || !targetOk}>{busy ? "確認中..." : "試す"}</button>
           {preview && (
-            <div className="ign-preview" aria-label="試した結果">
+            <div role="group" className="ign-preview" aria-label="試した結果">
               <p className="topo-muted topo-small">{PREVIEW_NOTICE}</p>
               {preview.warning && <p className="form-error" role="alert">{preview.warning}</p>}
               {preview.timeout && <p className="form-error">照合が時間切れになった機器があります。正規表現を単純にしてください。</p>}

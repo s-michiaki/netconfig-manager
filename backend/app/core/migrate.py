@@ -7,11 +7,13 @@
 """
 import asyncio
 import logging
+import time
 from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import inspect
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -21,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 LEGACY_BASE_REVISION = "0001_initial"
+DEADLOCK_RETRIES = 3  # 適用が別の適用と重なってデッドロックになったときに、やり直す回数と間隔（秒）
+DEADLOCK_WAIT_SEC = 3.0
 
 
 def _alembic_config() -> Config:
@@ -38,6 +42,27 @@ async def _table_names() -> list[str]:
         await engine.dispose()
 
 
+def _is_deadlock(e: DBAPIError) -> bool:
+    return getattr(e.orig, "sqlstate", None) == "40P01"  # PostgreSQL の deadlock_detected
+
+
+def _upgrade(cfg: Config) -> None:
+    """head まで上げる。デッドロックのときだけ、少し待ってやり直す（適用済みの分は飛ばされる）。
+
+    CREATE INDEX CONCURRENTLY の途中で別の適用（backend の二重の起動・手での実行）が重なると、片方が止められるため
+    """
+    for left in range(DEADLOCK_RETRIES, -1, -1):
+        try:
+            command.upgrade(cfg, "head")
+            return
+        except DBAPIError as e:
+            if not left or not _is_deadlock(e):
+                raise
+            logger.warning("マイグレーションの適用が、ほかの適用と重なって止められました。%.0f 秒後にやり直します（残り %d 回）",
+                           DEADLOCK_WAIT_SEC, left)
+            time.sleep(DEADLOCK_WAIT_SEC)
+
+
 def run_migrations() -> None:
     """同期関数。イベントループ内からは asyncio.to_thread で呼ぶこと"""
     cfg = _alembic_config()
@@ -45,7 +70,7 @@ def run_migrations() -> None:
     if "alembic_version" not in tables and "devices" in tables:
         logger.warning("Alembic 導入前のDBを検出したため、%s として登録してから最新化します", LEGACY_BASE_REVISION)
         command.stamp(cfg, LEGACY_BASE_REVISION)
-    command.upgrade(cfg, "head")
+    _upgrade(cfg)
 
 
 if __name__ == "__main__":

@@ -455,7 +455,7 @@ export default function CommandsPage() {
         </div>
 
         {run && (
-          <div className="card cmd-run" aria-label="実行結果">
+          <div role="group" className="card cmd-run" aria-label="実行結果">
             <div className="cmd-run-head">
               <div>
                 <span className="section-label" style={{ margin: 0 }}>{run.finished ? "実行結果" : "実行中"}</span>
@@ -506,7 +506,7 @@ export default function CommandsPage() {
         <p className="section-label" style={{ marginTop: 20 }}>過去の実行</p>
         <table className="data-table" aria-label="過去の実行">
           <thead>
-            <tr><th>日時</th><th>実行者</th><th>コマンド</th><th>対象</th><th>結果</th><th /></tr>
+            <tr><th>日時</th><th>実行者</th><th>コマンド</th><th>対象</th><th>結果</th><th aria-label="操作" /></tr>
           </thead>
           <tbody>
             {runs.map((r) => (

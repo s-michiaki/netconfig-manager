@@ -5,6 +5,8 @@
 """
 import contextlib
 import json
+import queue
+import re
 import socket
 import threading
 import time
@@ -20,6 +22,8 @@ from app.main import app
 from app.services.terminal_end import ADMIN_LOGOUT, CONNECTION_LOST, INTERNAL_ERROR, USER_CLOSED
 
 WINDOW = 32768  # 機器側の受信ウィンドウ（paramiko の下限に近い値）
+# 機器の偽物はすべて同じ鍵にする（空きポートの番号が前のテストと重なると、ホスト鍵の不一致で接続を断られるため）
+HOST_KEY = paramiko.RSAKey.generate(2048)
 
 
 class _Server(paramiko.ServerInterface):
@@ -35,7 +39,8 @@ class _Server(paramiko.ServerInterface):
     def check_channel_shell_request(self, ch):
         return True
 
-    def check_channel_window_change_request(self, *a):
+    def check_channel_window_change_request(self, ch, width, height, *a):
+        self.on_resize((width, height))
         return True
 
 
@@ -65,6 +70,7 @@ class SlowDevice:
         self.gate = threading.Event()
         self.received = b""
         self.channel = None
+        self.on_resize = lambda size: None
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
         threading.Thread(target=self._run, daemon=True).start()
@@ -73,8 +79,10 @@ class SlowDevice:
         try:
             conn, _ = self.sock.accept()
             t = paramiko.Transport(_Conn(conn, self.frozen), default_window_size=self.window)
-            t.add_server_key(paramiko.RSAKey.generate(2048))
-            t.start_server(server=_Server())
+            t.add_server_key(HOST_KEY)
+            server = _Server()
+            server.on_resize = lambda size: self.on_resize(size)
+            t.start_server(server=server)
             ch = self.channel = t.accept(20)
             ch.send("R1#")
             self.gate.wait(60)
@@ -261,12 +269,218 @@ def test_流し込みは_Ctrl_C_で止まり_残りを捨ててから_Ctrl_C_を
     _input(ws, "after\r")
     device.gate.set()
     _wait(lambda: device.received.endswith(b"after\r"))
-    assert len(device.received) == WINDOW + len("\x03after\r") and b"waiting" not in device.received
+    # ウィンドウは 1 文字の途中で切れる（32768 = 3 × 10922 + 2）が、その 1 文字は残りを送って完結させる
+    sent = WINDOW // 3 + 1
+    assert device.received.decode() == "あ" * sent + "\x03after\r"
     assert _close(ctx, ws, name)["end_kind"] == USER_CLOSED
     detail = _detail(ctx, name)
-    # 文字の途中で切れた 1 文字は、数えても数えなくてもよい
-    assert abs(detail["unsent_chars"] - (WINDOW - WINDOW // 3 + len("waiting\r"))) <= 1
+    assert detail["unsent_chars"] == WINDOW - sent + len("waiting\r")
     assert "waiting" not in json.dumps(detail) and "あ" not in json.dumps(detail, ensure_ascii=False)
+
+
+@pytest.fixture
+def held(monkeypatch):
+    """送信（SSHTerminal.send）を差し替え、1 件ごとに、送ってよいバイト数を渡すまで待たせる（時間に頼らないため）
+
+    started: 送り始めたもの。allow に入れた数だけ送り、足りない分は、捨てる合図を待ってやめる
+    """
+    class Held:
+        def __init__(self):
+            self.started, self.allow, self.received = queue.Queue(), queue.Queue(), b""
+            self.stuck = threading.Event()  # 立てている間は、捨てる合図でも戻らない
+
+        def next(self, n=None):
+            """次に送り始めたものを受け取り、n バイトだけ（省略すれば全部）送らせる"""
+            payload = self.started.get(timeout=10)
+            self.allow.put(len(payload) if n is None else n)
+            return payload
+    h = Held()
+
+    def send(self, data, cancelled=lambda: False):
+        payload = data if isinstance(data, bytes) else data.encode()
+        h.started.put(payload)
+        n = None
+        while n is None and (h.stuck.is_set() or not cancelled()):
+            with contextlib.suppress(queue.Empty):
+                n = h.allow.get(timeout=0.02)
+        n = n or 0
+        h.received += payload[:n]
+        self.sent_bytes = n
+        while n < len(payload) and not cancelled():
+            time.sleep(0.01)
+        return True
+    monkeypatch.setattr(terminal.SSHTerminal, "send", send)
+    yield h
+    h.stuck.clear()
+    for _ in range(50):
+        h.allow.put(1 << 30)  # 待ったままのスレッドを残さない
+
+
+def _sync(ws, device, mark):
+    """ここまでに送った入力を、サーバーが受け取り終えるのを待つ（resize は、受け取った順に機器へ届く）"""
+    seen = threading.Event()
+    device.on_resize = lambda size: size == mark and seen.set()
+    ws.send_text(json.dumps({"type": "resize", "cols": mark[0], "rows": mark[1]}))
+    assert seen.wait(10)
+
+
+def _dropped(ws):
+    return int(re.search(r"まだ送っていなかった入力 (\d+) 文字", ws.receive_text()).group(1))
+
+
+def test_送信中の_Ctrl_C_を次の_Ctrl_C_で捨てても_画面の文字数は合う(ctx, device, held):
+    ws, name = _open(ctx, device)
+    _input(ws, "k")
+    assert held.started.get(timeout=10) == b"k"  # 1 打鍵の送信中で止めておく
+    _input(ws, "a" * 1000)
+    _input(ws, "\x03")  # 「k」の残りと 1,000 文字を捨てる
+    assert _dropped(ws) == 1001
+    assert held.started.get(timeout=10) == b"\x03"  # 1 回目の Ctrl-C の送信中で止めておく
+    _input(ws, "b" * 1000)
+    _input(ws, "\x03")
+    assert _dropped(ws) == 1001  # 送れなかった Ctrl-C も 1 文字
+    assert held.next() == b"\x03"
+    _close(ctx, ws, name)
+    assert _detail(ctx, name)["unsent_chars"] == 2002
+
+
+def test_捨てる入力の中の_Ctrl_C_が持っていた文字数も_画面に出す(ctx, device, held):
+    """1 回目の Ctrl-C が送り始める前（列にある間）に、2 回目が届いたとき"""
+    held.stuck.set()  # 捨てる合図が出ても「k」の送信が戻らない（TCP まで詰まったとき）
+    ws, name = _open(ctx, device)
+    _input(ws, "k")
+    assert held.started.get(timeout=10) == b"k"
+    for data in ("a" * 1000, "\x03", "b" * 300, "\x03"):
+        _input(ws, data)
+    _sync(ws, device, (90, 30))
+    held.stuck.clear()
+    assert _dropped(ws) == 1 + 1000 + 1 + 300
+    assert held.next() == b"\x03"
+    _close(ctx, ws, name)
+    assert _detail(ctx, name)["unsent_chars"] == 1302
+
+
+def test_少ししか残っていないときの_Ctrl_C_は_打鍵を捨てずに順に送る(ctx, device, held):
+    ws, name = _open(ctx, device)
+    for data in ("y", "\r", "x" * 254, "\x03"):  # Ctrl-C の時点で、残りは 256 文字
+        _input(ws, data)
+    _sync(ws, device, (91, 31))
+    assert [held.next() for _ in range(4)] == [b"y", b"\r", b"x" * 254, b"\x03"]
+    _wait(lambda: held.received == b"y\r" + b"x" * 254 + b"\x03")
+    device.channel.send("done")
+    assert ws.receive_text() == "done"  # 捨てた旨は出さない
+    _close(ctx, ws, name)
+    assert "unsent_chars" not in _detail(ctx, name)
+
+
+def test_詰まっているときに続けて押した_Ctrl_C_は_少しの残りでも捨てる(ctx, device, held):
+    ws, name = _open(ctx, device)
+    for data in ("k", "reload\r", "y\r", "\x03", "\x03"):
+        _input(ws, data)
+    assert _dropped(ws) == 1 + 7 + 2 + 1  # 送れなかった 1 回目の Ctrl-C も 1 文字
+    assert held.started.get(timeout=10) == b"k" and held.next() == b"\x03"
+    _wait(lambda: held.received == b"\x03")
+    _close(ctx, ws, name)
+    assert _detail(ctx, name)["unsent_chars"] == 11
+
+
+def test_Ctrl_C_だけを続けて押したときは_順に送る(ctx, device, held):
+    ws, name = _open(ctx, device)
+    for _ in range(3):
+        _input(ws, "\x03")
+    _sync(ws, device, (93, 33))
+    assert [held.next() for _ in range(3)] == [b"\x03"] * 3
+    _wait(lambda: held.received == b"\x03" * 3)
+    _close(ctx, ws, name)
+    assert "unsent_chars" not in _detail(ctx, name)
+
+
+def test_残りが_256_文字を超えたら_Ctrl_C_で捨てる(ctx, device, held):
+    ws, name = _open(ctx, device)
+    for data in ("y", "\r", "x" * 255, "\x03"):
+        _input(ws, data)
+    assert _dropped(ws) == 257
+    assert held.started.get(timeout=10) == b"y" and held.next() == b"\x03"
+    _close(ctx, ws, name)
+
+
+def test_打鍵の送信中に届いた_大きな_1_回の貼り付けは切らない(ctx, device, held, monkeypatch):
+    monkeypatch.setattr(terminal, "MAX_WAITING_INPUT", 1000)
+    ws, name = _open(ctx, device)
+    _input(ws, "k")
+    assert held.started.get(timeout=10) == b"k"
+    _input(ws, "p" * 5000)
+    _input(ws, "z" * 1000)  # 貼り付けのあとの打鍵も、上限までは待てる
+    _sync(ws, device, (92, 32))
+    held.allow.put(1)
+    assert [held.next(), held.next()] == [b"p" * 5000, b"z" * 1000]
+    _wait(lambda: len(held.received) == 6001)
+    assert _close(ctx, ws, name)["end_kind"] == USER_CLOSED
+
+
+def test_待っている貼り付けがあるときの_次の大きな貼り付けは_上限で切る(ctx, device, held, monkeypatch):
+    """数えない貼り付けを続けて送って、いくらでもためることはできない"""
+    monkeypatch.setattr(terminal, "MAX_WAITING_INPUT", 1000)
+    ws, name = _open(ctx, device)
+    _input(ws, "k")
+    assert held.started.get(timeout=10) == b"k"
+    _input(ws, "p" * 5000)
+    _input(ws, "q" * 5000)
+    out, closed = _read_until_closed(ws)
+    assert "送信待ちの入力が多くなりすぎた" in out and closed.reason == CONNECTION_LOST
+    assert _session(ctx, name)["end_kind"] == CONNECTION_LOST
+
+
+BODY = "あ" * 1000
+PASTE = f"\x1b[200~{BODY}\x1b[201~"
+B = PASTE.encode()
+
+
+@pytest.mark.parametrize(("cut", "received"), [
+    (0, b""),  # 何も送っていない
+    (3, B[:6] + B[-6:]),  # 始まりの印の途中
+    (6, B[:6] + B[-6:]),
+    (12, B[:12] + B[-6:]),  # 文字の境目
+    (13, B[:15] + B[-6:]),  # 文字の途中（3 バイトのうち 1 バイト）
+    (len(B) - 2, B),  # 終わりの印の途中
+])
+def test_貼り付けの途中の_Ctrl_C_は_貼り付けを閉じてから送る(ctx, device, held, cut, received):
+    ws, name = _open(ctx, device)
+    _input(ws, PASTE)
+    held.next(cut)
+    _wait(lambda: held.received == B[:cut])
+    _input(ws, "w" * 300)
+    _input(ws, "\x03")
+    assert _dropped(ws) >= 300
+    held.next()
+    _wait(lambda: held.received == received + b"\x03")
+    _close(ctx, ws, name)
+
+
+def test_送り終えた貼り付けのあとの_Ctrl_C_には_何も足さない(ctx, device, held):
+    ws, name = _open(ctx, device)
+    _input(ws, PASTE)
+    held.next()
+    _input(ws, "k")
+    assert held.started.get(timeout=10) == b"k"
+    _input(ws, "w" * 300)
+    _input(ws, "\x03")
+    assert held.next() == b"\x03"
+    _close(ctx, ws, name)
+
+
+def test_後始末は_入力の境目をまたいでも_続けて切れても決まる():
+    t = terminal._SentTail()
+    t.sent(b"\x1b[20", 4)
+    t.sent(b"0~abc", 5)  # 始まりの印が 2 つの入力に分かれた
+    assert t.closing() == b"\x1b[201~"
+    lead = t.closing() + b"\x03"
+    t.sent(lead, 0)  # 後始末そのものも送れなかった
+    assert t.closing() == b"\x1b[201~"
+    t.sent(lead, 2)  # 後始末の途中で切れた
+    assert t.closing() == b"201~"
+    t.sent(t.closing() + b"\x03", 5)
+    assert t.closing() == b""
 
 
 def test_何もたまっていないときの_Ctrl_C_は_そのまま送る(ctx, device):

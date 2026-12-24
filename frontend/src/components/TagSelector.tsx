@@ -42,7 +42,7 @@ export default function TagSelector({ devices, onPick, disabled = false, ready =
       </select>
       {picked.length > 0 && (
         <>
-          <span className="tag-chips tag-filter-active" aria-label="選んだタグ">
+          <span role="group" className="tag-chips tag-filter-active" aria-label="選んだタグ">
             {picked.map((t) => (
               <span key={t} className="tag-chip">
                 {t}
@@ -100,7 +100,7 @@ export function SavedTagSelector({ candidates, value, onChange, disabled = false
           ))}
         </select>
         {value.length > 0 && (
-          <span className="tag-chips tag-filter-active" aria-label={label}>
+          <span role="group" className="tag-chips tag-filter-active" aria-label={label}>
             {value.map((t) => (
               <span key={t.id} className="tag-chip" title={`いま ${count(t.id)} 台に付いています`}>
                 {t.name}
